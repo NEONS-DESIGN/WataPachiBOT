@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use rusqlite::Connection;
-use watapachi_bot::config::{CacheConfig, DbConfig, DefaultsConfig};
+use watapachi_bot::config::{CacheConfig, DbConfig, DefaultsConfig, LimitsConfig};
 use watapachi_bot::db::queue::NewQueueItem;
 use watapachi_bot::db::{cache, history, settings, Database};
 use watapachi_bot::domain::{GuildId, PlaylistMeta, ResolvedStream, TrackMeta, UserId, VideoId};
@@ -142,6 +142,51 @@ fn setting_one_value_keeps_others_null() {
 	);
 	// 他のギルドには影響しない
 	assert_eq!(settings::load(&c, guild(2), &d).unwrap().queue_limit, 50);
+}
+
+/// 上限を下げる前に保存した値は、読むときに今の上限へ収まること。DB の値は変えないこと。
+#[test]
+fn saved_settings_are_bounded_by_current_limits() {
+	let c = conn();
+	settings::set_queue_limit(&c, guild(1), 9000).unwrap();
+	settings::set_playlist_limit(&c, guild(1), 4000).unwrap();
+	settings::set_alone_timeout(&c, guild(1), 600).unwrap();
+	let limits = LimitsConfig {
+		queue_limit_max: 100,
+		playlist_limit_max: 50,
+		alone_timeout_max_secs: 60,
+		actor_mailbox: 64,
+		actor_idle_timeout_secs: 600,
+	};
+	let s = settings::load_bounded(&c, guild(1), &defaults(), &limits).unwrap();
+	assert_eq!(
+		(s.queue_limit, s.playlist_limit, s.alone_timeout_secs),
+		(100, 50, 60)
+	);
+	// 範囲内の値はそのまま
+	settings::set_queue_limit(&c, guild(1), 7).unwrap();
+	let s = settings::load_bounded(&c, guild(1), &defaults(), &limits).unwrap();
+	assert_eq!(s.queue_limit, 7);
+	// 下限を下回る値 (手で書き換えた DB) は下限にする
+	c.execute(
+		"UPDATE guild_settings SET queue_limit = 0, playlist_limit = 0 WHERE guild_id = 1",
+		[],
+	)
+	.unwrap();
+	let s = settings::load_bounded(&c, guild(1), &defaults(), &limits).unwrap();
+	assert_eq!(
+		(s.queue_limit, s.playlist_limit),
+		(settings::QUEUE_LIMIT_MIN, settings::PLAYLIST_LIMIT_MIN)
+	);
+	// DB の値は書き換えない
+	let raw: i64 = c
+		.query_row(
+			"SELECT alone_timeout FROM guild_settings WHERE guild_id = 1",
+			[],
+			|r| r.get(0),
+		)
+		.unwrap();
+	assert_eq!(raw, 600);
 }
 
 #[test]

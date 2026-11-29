@@ -1,6 +1,7 @@
 //! テキストコマンドを `ParsedCommand` に変換する純粋な解析器。入出力は持たない。
 
 use crate::config::LimitsConfig;
+use crate::db::settings;
 use crate::domain::UserId;
 use crate::guild::message::{ClearRange, GuildCommand};
 use crate::guild::query::{self, Query};
@@ -344,16 +345,28 @@ fn parse_setting(args: &str, limits: &LimitsConfig) -> Result<ParsedCommand, Par
 				return usage(USAGE_SETTING);
 			};
 			if *kind == "queue" {
-				SettingCommand::QueueLimit(check_range(value, 1, limits.queue_limit_max)?)
+				SettingCommand::QueueLimit(check_range(
+					value,
+					settings::QUEUE_LIMIT_MIN,
+					limits.queue_limit_max,
+				)?)
 			} else {
-				SettingCommand::PlaylistLimit(check_range(value, 1, limits.playlist_limit_max)?)
+				SettingCommand::PlaylistLimit(check_range(
+					value,
+					settings::PLAYLIST_LIMIT_MIN,
+					limits.playlist_limit_max,
+				)?)
 			}
 		}
 		["autoleave", value] => {
 			let Some(value) = parse_u32(value) else {
 				return usage(USAGE_SETTING);
 			};
-			SettingCommand::AutoLeave(check_range(value, 0, limits.alone_timeout_max_secs)?)
+			SettingCommand::AutoLeave(check_range(
+				value,
+				settings::ALONE_TIMEOUT_MIN_SECS,
+				limits.alone_timeout_max_secs,
+			)?)
 		}
 		["lang", value] => {
 			let Some(lang) = Lang::parse(value) else {
