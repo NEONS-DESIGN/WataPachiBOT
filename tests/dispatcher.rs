@@ -289,17 +289,22 @@ async fn page_timers_extend_on_touch() {
 	let t0 = tokio::time::Instant::now();
 	let first = t0 + Duration::from_secs(120);
 	let later = t0 + Duration::from_secs(180);
-	assert!(timers.touch(target(1), Vec::new(), first));
+	let generation = timers.touch(target(1), Vec::new(), first).unwrap();
 	// 押されたら期限を延ばす。新しい記録ではない
-	assert!(!timers.touch(target(1), Vec::new(), later));
-	assert!(matches!(timers.due(MessageId::new(1), first), Due::Wait(at) if at == later));
-	match timers.due(MessageId::new(1), later) {
+	assert_eq!(timers.touch(target(1), Vec::new(), later), None);
+	assert!(
+		matches!(timers.due(MessageId::new(1), generation, first), Due::Wait(at) if at == later)
+	);
+	match timers.due(MessageId::new(1), generation, later) {
 		Due::Expired { target: t, .. } => assert_eq!(t, target(1)),
 		_ => panic!("期限で Expired にならない"),
 	}
 	// 灰色にする編集を送り終えたら記録を消す
-	assert_eq!(timers.settle(MessageId::new(1)), Settled::Done);
-	assert!(matches!(timers.due(MessageId::new(1), later), Due::Gone));
+	assert_eq!(timers.settle(MessageId::new(1), generation), Settled::Done);
+	assert!(matches!(
+		timers.due(MessageId::new(1), generation, later),
+		Due::Gone
+	));
 }
 
 /// 試験用のボタンの並び (印に使う custom_id のボタン 1 つ)。
@@ -322,13 +327,45 @@ async fn page_timers_forget_drops_armed_entry() {
 	let timers = PageTimers::new();
 	let t0 = tokio::time::Instant::now();
 	let deadline = t0 + Duration::from_secs(120);
-	assert!(timers.touch(target(1), buttons("old"), deadline));
+	let generation = timers.touch(target(1), buttons("old"), deadline).unwrap();
 	timers.forget(MessageId::new(1));
-	assert!(matches!(timers.due(MessageId::new(1), deadline), Due::Gone));
+	assert!(matches!(
+		timers.due(MessageId::new(1), generation, deadline),
+		Due::Gone
+	));
 	// 記録が無ければ何もしない
 	timers.forget(MessageId::new(2));
 	// 消した後の touch は新しい記録 (期限のタスクを起動し直す)
-	assert!(timers.touch(target(1), buttons("new"), deadline));
+	assert!(timers.touch(target(1), buttons("new"), deadline).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn page_timers_old_task_ignores_entry_recreated_after_forget() {
+	// forget の後に同じメッセージへ touch したら、古い期限のタスクは新しい記録に触らずに終わる
+	let timers = PageTimers::new();
+	let t0 = tokio::time::Instant::now();
+	let first = t0 + Duration::from_secs(120);
+	let later = t0 + Duration::from_secs(300);
+	let old = timers.touch(target(1), buttons("old"), first).unwrap();
+	timers.forget(MessageId::new(1));
+	let new = timers.touch(target(1), buttons("new"), later).unwrap();
+	assert_ne!(old, new);
+	// 古いタスクは待ち直さずに終わる
+	assert!(matches!(
+		timers.due(MessageId::new(1), old, first),
+		Due::Gone
+	));
+	assert!(matches!(
+		timers.due(MessageId::new(1), old, later),
+		Due::Gone
+	));
+	assert_eq!(timers.settle(MessageId::new(1), old), Settled::Done);
+	// 新しいタスクの記録は残っている
+	assert!(matches!(timers.due(MessageId::new(1), new, first), Due::Wait(at) if at == later));
+	match timers.due(MessageId::new(1), new, later) {
+		Due::Expired { components, .. } => assert_eq!(components, buttons("new")),
+		_ => panic!("新しい記録が期限で Expired にならない"),
+	}
 }
 
 #[tokio::test(start_paused = true)]
@@ -338,20 +375,25 @@ async fn page_timers_touch_while_sending_restores_new_buttons() {
 	let t0 = tokio::time::Instant::now();
 	let first = t0 + Duration::from_secs(120);
 	let later = t0 + Duration::from_secs(300);
-	assert!(timers.touch(target(1), buttons("old"), first));
+	let generation = timers.touch(target(1), buttons("old"), first).unwrap();
 	assert!(matches!(
-		timers.due(MessageId::new(1), first),
+		timers.due(MessageId::new(1), generation, first),
 		Due::Expired { .. }
 	));
 	// 送信中の touch は新しい記録ではない (今のタスクが続けて扱う)
-	assert!(!timers.touch(target(1), buttons("new"), later));
+	assert_eq!(timers.touch(target(1), buttons("new"), later), None);
 	assert_eq!(
-		timers.settle(MessageId::new(1)),
+		timers.settle(MessageId::new(1), generation),
 		Settled::Resend(buttons("new"))
 	);
 	// 戻した後に変化が無ければ、延ばした期限まで待ち直す
-	assert_eq!(timers.settle(MessageId::new(1)), Settled::Wait(later));
-	assert!(matches!(timers.due(MessageId::new(1), first), Due::Wait(at) if at == later));
+	assert_eq!(
+		timers.settle(MessageId::new(1), generation),
+		Settled::Wait(later)
+	);
+	assert!(
+		matches!(timers.due(MessageId::new(1), generation, first), Due::Wait(at) if at == later)
+	);
 }
 
 #[tokio::test(start_paused = true)]
@@ -360,18 +402,21 @@ async fn page_timers_forget_while_sending_clears_buttons() {
 	let timers = PageTimers::new();
 	let t0 = tokio::time::Instant::now();
 	let deadline = t0 + Duration::from_secs(120);
-	assert!(timers.touch(target(1), buttons("old"), deadline));
+	let generation = timers.touch(target(1), buttons("old"), deadline).unwrap();
 	assert!(matches!(
-		timers.due(MessageId::new(1), deadline),
+		timers.due(MessageId::new(1), generation, deadline),
 		Due::Expired { .. }
 	));
 	timers.forget(MessageId::new(1));
 	assert_eq!(
-		timers.settle(MessageId::new(1)),
+		timers.settle(MessageId::new(1), generation),
 		Settled::Resend(Vec::new())
 	);
-	assert_eq!(timers.settle(MessageId::new(1)), Settled::Done);
-	assert!(matches!(timers.due(MessageId::new(1), deadline), Due::Gone));
+	assert_eq!(timers.settle(MessageId::new(1), generation), Settled::Done);
+	assert!(matches!(
+		timers.due(MessageId::new(1), generation, deadline),
+		Due::Gone
+	));
 }
 
 #[test]
@@ -415,7 +460,7 @@ fn only_bad_request_is_content_rejection() {
 async fn page_timers_unknown_message_is_gone() {
 	let timers = PageTimers::new();
 	assert!(matches!(
-		timers.due(MessageId::new(9), tokio::time::Instant::now()),
+		timers.due(MessageId::new(9), 0, tokio::time::Instant::now()),
 		Due::Gone
 	));
 }

@@ -613,9 +613,9 @@ impl Dispatcher {
 		}
 		let wait = Duration::from_secs(self.config.ui.pagination_timeout_secs);
 		let deadline = tokio::time::Instant::now() + wait;
-		if !self.page_timers.touch(target, components, deadline) {
+		let Some(generation) = self.page_timers.touch(target, components, deadline) else {
 			return;
-		}
+		};
 		let timers = Arc::clone(&self.page_timers);
 		let notifier = Arc::clone(&self.notifier);
 		tokio::spawn(async move {
@@ -623,7 +623,7 @@ impl Dispatcher {
 			loop {
 				tokio::time::sleep_until(at).await;
 				let (target, components) =
-					match timers.due(target.message, tokio::time::Instant::now()) {
+					match timers.due(target.message, generation, tokio::time::Instant::now()) {
 						Due::Wait(next) => {
 							at = next;
 							continue;
@@ -634,7 +634,7 @@ impl Dispatcher {
 				let mut sending = disable_all(&components);
 				loop {
 					notifier.set_components(target, &sending).await;
-					match timers.settle(target.message) {
+					match timers.settle(target.message, generation) {
 						Settled::Done => return,
 						Settled::Resend(components) => sending = components,
 						Settled::Wait(next) => {
