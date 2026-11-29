@@ -3,6 +3,8 @@
 //! - まとめた命令は 1 トランザクションで処理する。ただし実行の経過が `TRANSACTION_TIME_LIMIT` を超えたら
 //!   そこでコミットして結果を返し、残りは次のトランザクションで続ける (先頭の軽い命令が後ろの重い命令を待たない)
 //! - 命令ごとに SAVEPOINT で囲み、1 件の失敗が他へ波及しないようにする
+//! - SQLite がトランザクション全体を巻き戻した (ディスク満杯など) ときは、そこで打ち切って
+//!   そのトランザクションの命令をすべて失敗として返す。まだ実行していない命令は新しいトランザクションで続ける
 //! - 再生位置の更新は同じギルドの未処理分を 1 件にまとめ、結果を待たない
 //! - 終了時は WAL のチェックポイント (TRUNCATE) をしてから接続を閉じる
 
@@ -30,6 +32,9 @@ const TRANSACTION_TIME_LIMIT: Duration = Duration::from_millis(20);
 /// - 超えたらチェックポイントを諦めて閉じる (WAL は次回の起動で取り込まれる)
 /// - 終了処理の上限 (`shutdown.timeout_secs`) に収まるよう、通常の待ち (`BUSY_TIMEOUT_MS`) より短くする
 const SHUTDOWN_CHECKPOINT_BUSY_TIMEOUT: Duration = Duration::from_millis(1000);
+
+/// SQLite がトランザクション全体を巻き戻したときに、そのトランザクションの命令へ返す説明。
+const ROLLED_BACK_MESSAGE: &str = "SQLite がトランザクション全体を巻き戻しました";
 
 /// 結果の通知処理。コミット後に呼ぶ。引数はコミット側のエラー（成功なら None）。
 type Deliver = Box<dyn FnOnce(Option<String>) + Send>;
@@ -262,6 +267,8 @@ impl DbWriter {
 /// - 1 件を待って受け、続けて取れる分を `batch_size` まで集める
 /// - 集めた命令を先頭から 1 トランザクションで実行し、経過が `TRANSACTION_TIME_LIMIT` を超えたら
 ///   そこまでをコミットして結果を返し、残りは新しいトランザクションで続ける
+/// - 命令の後に接続が自動コミットに戻っていたら (SQLite が全体を巻き戻した)、そこで打ち切り、
+///   そのトランザクションの命令をすべて `DbError::Commit` で返す。残りは新しいトランザクションで続ける
 /// - Shutdown を受けたらそこまでを書き切り、チェックポイントと接続の破棄の後に確認を返して終わる
 /// - 全ハンドルが落ちて受信が閉じたときも、チェックポイントをしてから終わる
 fn writer_loop(
@@ -297,19 +304,36 @@ fn writer_loop(
 			};
 			let started = Instant::now();
 			let mut deliveries: Vec<Deliver> = Vec::new();
+			let mut rolled_back = false;
 			for cmd in pending.by_ref() {
 				execute_command(&tx, cmd, &inner, &mut shutdown_ack, &mut deliveries);
+				// 自動コミットに戻っていれば、SQLite がトランザクション全体を巻き戻している。
+				// 続けると後の命令が SAVEPOINT ごとに個別に確定し、最後のコミットの失敗で成否を誤って伝えるため打ち切る
+				if tx.is_autocommit() {
+					rolled_back = true;
+					break;
+				}
 				if started.elapsed() >= TRANSACTION_TIME_LIMIT {
 					break;
 				}
 			}
 			// 結果はコミットの後で通知する。呼び出し側が戻った時点で読み取りから見えること、
 			// コミット失敗を成功として返さないことを保証する
-			let commit_error = match tx.commit() {
-				Ok(()) => None,
-				Err(error) => {
-					tracing::error!(%error, "DB のコミットに失敗しました");
-					Some(error.to_string())
+			let commit_error = if rolled_back {
+				tracing::error!(
+					commands = deliveries.len(),
+					"{ROLLED_BACK_MESSAGE}。このトランザクションの命令を失敗として返します"
+				);
+				// トランザクションは終わっているため、破棄で巻き戻す必要は無い
+				drop(tx);
+				Some(ROLLED_BACK_MESSAGE.to_owned())
+			} else {
+				match tx.commit() {
+					Ok(()) => None,
+					Err(error) => {
+						tracing::error!(%error, "DB のコミットに失敗しました");
+						Some(error.to_string())
+					}
 				}
 			};
 			for deliver in deliveries {

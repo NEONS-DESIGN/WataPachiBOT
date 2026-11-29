@@ -138,6 +138,74 @@ async fn failed_command_does_not_roll_back_others_in_batch() {
 	db.close().await.unwrap();
 }
 
+/// SQLite がトランザクション全体を巻き戻したら、それまでの命令は失敗として返り、
+/// 後の命令は新しいトランザクションで確定して成功として返ること。
+///
+/// - ディスク満杯などによる全体の巻き戻しを、命令の中の `ROLLBACK` で再現する
+#[tokio::test]
+async fn whole_transaction_rollback_fails_earlier_and_keeps_later_commands() {
+	let dir = tempfile::tempdir().unwrap();
+	let db = open_in(&dir);
+	let writer = db.handles.writer.clone();
+	writer
+		.run(|c| Ok(c.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")?))
+		.await
+		.unwrap();
+
+	let (release_tx, release_rx) = mpsc::channel::<()>();
+	let blocker = {
+		let w = writer.clone();
+		tokio::spawn(async move {
+			w.run(move |_| {
+				let _ = release_rx.recv_timeout(Duration::from_secs(10));
+				Ok(())
+			})
+			.await
+		})
+	};
+	tokio::time::sleep(Duration::from_millis(100)).await;
+
+	let w1 = writer.clone();
+	let earlier = tokio::spawn(async move {
+		w1.run(|c| Ok(c.execute("INSERT INTO t (id) VALUES (1)", [])?))
+			.await
+	});
+	let w2 = writer.clone();
+	let rollback = tokio::spawn(async move {
+		w2.run(|c| {
+			c.execute_batch("ROLLBACK")?;
+			Err::<(), _>(DbError::Commit("全体の巻き戻しの再現".to_owned()))
+		})
+		.await
+	});
+	let w3 = writer.clone();
+	let later = tokio::spawn(async move {
+		w3.run(|c| Ok(c.execute("INSERT INTO t (id) VALUES (3)", [])?))
+			.await
+	});
+	tokio::time::sleep(Duration::from_millis(100)).await;
+	release_tx.send(()).unwrap();
+
+	blocker.await.unwrap().unwrap();
+	assert!(matches!(earlier.await.unwrap(), Err(DbError::Commit(_))));
+	assert!(rollback.await.unwrap().is_err());
+	later.await.unwrap().unwrap();
+
+	let ids: Vec<i64> = db
+		.handles
+		.reader
+		.read(|c| {
+			let mut stmt = c.prepare("SELECT id FROM t ORDER BY id")?;
+			let rows = stmt.query_map([], |r| r.get(0))?;
+			Ok(rows.collect::<Result<Vec<i64>, _>>()?)
+		})
+		.await
+		.unwrap();
+	// 返した成否と DB の中身が合う
+	assert_eq!(ids, vec![3]);
+	db.close().await.unwrap();
+}
+
 /// 書き込みスレッドの 1 トランザクションの時間の上限 (writer.rs の TRANSACTION_TIME_LIMIT) より十分長い時間。
 const LONGER_THAN_TRANSACTION_LIMIT: Duration = Duration::from_millis(200);
 
