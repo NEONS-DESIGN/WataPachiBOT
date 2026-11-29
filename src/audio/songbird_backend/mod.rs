@@ -2,7 +2,8 @@
 //!
 //! - 接続は `Songbird::join` で作り、`VoiceSession` の操作は `Call` と `TrackHandle` へ委ねる
 //! - 入力は `InputFactory` が作る。通常は `ChunkedRequest`、`use_pipe` なら `PipeInput`
-//! - Songbird の呼び出しはすべて `tokio::time::timeout` で包み、超えたら `AudioError::Timeout` を返す
+//! - Songbird の呼び出しはすべて `tokio::time::timeout` で包み、超えたら `AudioError::Timeout` を返す。
+//!   上限は `VoiceLimits` (アクターの外側の上限と同じ出どころ) の `call` と `join` を使う
 //!
 //! イベントの契約 (`AudioEvent` の doc) の守り方:
 //! - `TrackId` はバックエンド全体の `AtomicU64` から払い出す。接続をまたいでも重複しない
@@ -57,6 +58,7 @@ use crate::audio::backend::{
 	VoiceSession,
 };
 use crate::audio::chunked::{ChunkCancel, ChunkConfig, ChunkFailure, ChunkedRequest, UrlRefresher};
+use crate::audio::limits::VoiceLimits;
 use crate::audio::pipe::{PipeCancel, PipeInput, PipeSpec};
 use crate::audio::watch::ReadActivity;
 use crate::config::VoiceConfig;
@@ -525,7 +527,8 @@ struct SongbirdSession {
 	call: Arc<Mutex<Call>>,
 	manager: Option<Arc<Songbird>>,
 	inputs: Arc<InputFactory>,
-	voice: VoiceConfig,
+	/// 呼び出しの上限時間 (`call`、`join`)
+	limits: VoiceLimits,
 	track_ids: Arc<AtomicU64>,
 	sink: EventSink,
 	current: Option<Slot>,
@@ -571,7 +574,7 @@ pub fn session_from_call(
 		call,
 		manager,
 		inputs,
-		voice,
+		VoiceLimits::new(&voice),
 		track_ids,
 		EventSink::new(guild, events, event_send_timeout),
 		None,
@@ -586,7 +589,7 @@ impl SongbirdSession {
 		call: Arc<Mutex<Call>>,
 		manager: Option<Arc<Songbird>>,
 		inputs: Arc<InputFactory>,
-		voice: VoiceConfig,
+		limits: VoiceLimits,
 		track_ids: Arc<AtomicU64>,
 		sink: EventSink,
 		owner: Option<(Arc<CallOwners>, u64)>,
@@ -596,7 +599,7 @@ impl SongbirdSession {
 			call,
 			manager,
 			inputs,
-			voice,
+			limits,
 			track_ids,
 			sink,
 			current: None,
@@ -606,14 +609,14 @@ impl SongbirdSession {
 		}
 	}
 
-	/// Songbird の 1 回の呼び出しの上限 (`voice.call_timeout_secs`)。
+	/// Songbird の 1 回の呼び出しの上限 (`VoiceLimits::call`)。
 	fn call_timeout(&self) -> Duration {
-		Duration::from_secs(self.voice.call_timeout_secs)
+		self.limits.call()
 	}
 
-	/// 接続の上限 (`voice.join_timeout_secs`)。
+	/// 接続の上限 (`VoiceLimits::join`)。
 	fn join_timeout(&self) -> Duration {
-		Duration::from_secs(self.voice.join_timeout_secs)
+		self.limits.join()
 	}
 
 	/// 入力を作る。PipeInput は tokio のワーカーを塞がないよう `spawn_blocking` の中で起動する。
@@ -1189,7 +1192,8 @@ impl CallOwners {
 pub struct SongbirdBackend {
 	manager: Arc<Songbird>,
 	inputs: Arc<InputFactory>,
-	voice: VoiceConfig,
+	/// 呼び出しの上限時間 (`call`、`join`)。アクターの外側の上限と同じ設定から導く
+	limits: VoiceLimits,
 	track_ids: Arc<AtomicU64>,
 	event_send_timeout: Duration,
 	owners: Arc<CallOwners>,
@@ -1215,7 +1219,7 @@ impl SongbirdBackend {
 		Self {
 			manager,
 			inputs,
-			voice,
+			limits: VoiceLimits::new(&voice),
 			track_ids: Arc::new(AtomicU64::new(FIRST_TRACK_ID)),
 			event_send_timeout,
 			owners: Arc::new(CallOwners::default()),
@@ -1246,7 +1250,7 @@ impl SongbirdBackend {
 	/// `self.remove_owned_call(guild, guard).await;`
 	async fn remove_owned_call(&self, guild: GuildId, mut guard: OwnedMutexGuard<u64>) {
 		*guard = NO_OWNER;
-		let limit = Duration::from_secs(self.voice.call_timeout_secs);
+		let limit = self.limits.call();
 		match timeout(limit, self.manager.remove(guild)).await {
 			Ok(Ok(())) | Ok(Err(songbird::error::JoinError::NoCall)) => {}
 			Ok(Err(error)) => {
@@ -1265,7 +1269,7 @@ impl AudioBackend for SongbirdBackend {
 	/// ボイスチャンネルへ参加し、セッションを作る。
 	///
 	/// - 参加の前に Call の持ち主になる (`CallOwners::claim`)。前のセッションの `disconnect` は以後 Call に触れない
-	/// - 参加の上限は `join_timeout_secs`。失敗したら Call を消す (Songbird は失敗でも Call を残す)
+	/// - 参加の上限は `VoiceLimits::join`。失敗したら Call を消す (Songbird は失敗でも Call を残す)
 	/// - 参加の後、前の接続の残りのトラックとイベントを消してから、接続・切断・再接続のイベントを登録する
 	/// - 登録の後に Call のチャンネルを確かめる (参加から登録までのイベントはハンドラに届かないため)。
 	///   どこにも居なければ切断 (`Lost`) を、別のチャンネルに居れば移動 (`Moved`) を送る。
@@ -1284,7 +1288,7 @@ impl AudioBackend for SongbirdBackend {
 		events: mpsc::Sender<GuildMessage>,
 	) -> Result<Box<dyn VoiceSession>, AudioError> {
 		let serial = self.owners.claim(guild).await;
-		let join_limit = Duration::from_secs(self.voice.join_timeout_secs);
+		let join_limit = self.limits.join();
 		let call = match timeout(join_limit, self.manager.join(guild, channel)).await {
 			Ok(Ok(call)) => call,
 			Ok(Err(error)) => {
@@ -1308,13 +1312,13 @@ impl AudioBackend for SongbirdBackend {
 		sink.set_voice_channel(channel.get());
 		let observer = sink.clone();
 		let weak_call = Arc::downgrade(&call);
-		let lock_limit = Duration::from_secs(self.voice.call_timeout_secs);
+		let lock_limit = self.limits.call();
 		let session = SongbirdSession::new(
 			guild,
 			call,
 			Some(Arc::clone(&self.manager)),
 			Arc::clone(&self.inputs),
-			self.voice.clone(),
+			self.limits,
 			Arc::clone(&self.track_ids),
 			sink.clone(),
 			Some((Arc::clone(&self.owners), serial)),
