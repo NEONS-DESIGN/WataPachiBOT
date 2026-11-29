@@ -578,11 +578,71 @@ impl GuildActor {
 			self.notify(reply, plain(keys::AUDIO_FAILED));
 			return;
 		}
+		self.alone = None;
+		self.follow_channel(channels, target).await;
+		self.notify(
+			reply,
+			with_args(
+				keys::MOVED,
+				[(keys::ARG_CHANNEL, format!("<#{}>", target.get()))],
+			),
+		);
+	}
+
+	/// Bot が外から (利用者が Discord の画面で) 別のボイスチャンネルへ移された (`AudioEvent::Moved`)。
+	///
+	/// - `?move` の成功と同じく、セッションの宛先と `playback_state` を移動先にし、健全性の猶予を取り直す
+	///   (`follow_channel`)。以後の同じチャンネルの確かめ、回復の再接続の宛先も移動先になる
+	/// - 自動退出の計時はここでは変えない。移動先の聞き手の人数は、Bot 自身のボイスの状態の更新で
+	///   別に届く (この知らせより先に届きうるため、ここで消すと移動先が無人のときの計時を失う)
+	/// - 通知はしない (利用者が自分で移したため)
+	/// - 音声セッションが無い (Idle、接続中、回復中) か、すでに同じチャンネルなら何もしない
+	///
+	/// # 引数
+	/// - `target`: 移動先のボイスチャンネル
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// GuildMessage::Audio(AudioEvent::Moved { channel }) => self.on_moved(channel).await,
+	/// ```
+	pub(super) async fn on_moved(&mut self, target: ChannelId) {
+		let Some(channels) = self.channels.filter(|_| self.voice.is_some()) else {
+			tracing::debug!(guild = self.guild.get(), state = ?self.state, "接続していないため移動の知らせを無視します");
+			return;
+		};
+		if channels.voice == target {
+			return;
+		}
+		tracing::info!(
+			guild = self.guild.get(),
+			from = channels.voice.get(),
+			to = target.get(),
+			"Bot が移されたため、セッションのボイスチャンネルを移動先にします"
+		);
+		self.follow_channel(channels, target).await;
+	}
+
+	/// セッションのボイスチャンネルを移動先にする (`?move` と、外からの移動の共通の部分)。
+	///
+	/// - 以後の同じチャンネルの確かめ、回復の再接続、`playback_state` の宛先を移動先にし、今の `playback_state` も書き換える
+	/// - 健全性の判定の基準と回数を捨てる (移動先で送信の暗号化が始め直されるため)。
+	///   再生を始めた曲なら、猶予の起点を移動した時刻にする (曲の開始のイベントは改めて届かないため)。
+	///   開始が届く前の曲は、開始が届いたときに起点が決まる
+	/// - `playback_state` の書き換えの失敗はログに残すだけ (移動は済んでいる)
+	///
+	/// # 引数
+	/// - `channels`: 今のセッションの宛先
+	/// - `target`: 移動先のボイスチャンネル
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// self.follow_channel(channels, target).await;
+	/// ```
+	async fn follow_channel(&mut self, channels: SessionChannels, target: ChannelId) {
 		self.channels = Some(SessionChannels {
 			voice: target,
 			..channels
 		});
-		self.alone = None;
 		self.sup.judge.reset();
 		if self.sup.started_at.is_some() {
 			self.sup.started_at = Some(Instant::now());
@@ -594,13 +654,6 @@ impl GuildActor {
 		{
 			tracing::error!(guild = guild.get(), %error, "移動先を再生状態に保存できません");
 		}
-		self.notify(
-			reply,
-			with_args(
-				keys::MOVED,
-				[(keys::ARG_CHANNEL, format!("<#{}>", target.get()))],
-			),
-		);
 	}
 
 	/// `?leave`: 退出し、キューと `playback_state` を消す。

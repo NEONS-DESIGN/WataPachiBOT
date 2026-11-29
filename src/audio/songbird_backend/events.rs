@@ -2,7 +2,8 @@
 //!
 //! - `EventSink` はセッションごとの「開いている」印と、メールボックスが満杯のときの待ち行列を持つ
 //! - `ended_event` と `disconnect_kind` は Songbird の状態からアクターへのイベントを決める (純粋)
-//! - `is_left_channel` は、切断が移動の前のチャンネルの接続の終わりかを決める (純粋)
+//! - `is_left_channel` と `disconnect_is_left` は、切断が移動の前のチャンネルの接続の終わりかを決める (純粋)
+//! - `moved_channel` は、新しい接続が外からの移動 (利用者が Bot を別のチャンネルへ移した) かを決める (純粋)
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -40,6 +41,62 @@ const UNKNOWN_CHANNEL: u64 = 0;
 /// `if is_left_channel(sink.voice_channel(), data.channel_id.get()) { /* 切断として扱わない */ }`
 pub fn is_left_channel(current: u64, disconnected: u64) -> bool {
 	current != UNKNOWN_CHANNEL && current != disconnected
+}
+
+/// 切断の時点で Songbird の Call が持っていたチャンネル (`Call::current_channel`) の見え方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallChannel {
+	/// Call を確かめられなかった (Call が無い、ロックが時間内に取れない)
+	Unknown,
+	/// Call がどのチャンネルにも居ない (Discord の操作で切断された)
+	Left,
+	/// Call が居るチャンネル
+	In(u64),
+}
+
+/// 切断が、移動 (`?move`、または利用者が Discord の画面で Bot を別のチャンネルへ移したこと) の前の
+/// チャンネルの接続の終わりかを決める。
+///
+/// - Songbird は Gateway の VoiceStateUpdate を受けた時点で Call のチャンネルを移動先にし、続けて新しい接続を作る。
+///   Call が切断の報告と別のチャンネルに居れば、前のチャンネルの終わりとみなす
+/// - Call が切断の報告と同じチャンネルに居る、またはどこにも居なければ、今の接続の本当の切断
+/// - Call を確かめられなければ、セッションの今のチャンネルで決める (`is_left_channel`)
+///
+/// # 引数
+/// - `sink`: セッションの今のチャンネル (`EventSink::voice_channel`)。0 は不明
+/// - `call`: 切断の時点の Call のチャンネル
+/// - `disconnected`: 切断の報告に付いたチャンネル (`DisconnectData::channel_id`)
+///
+/// # 戻り値
+/// 前のチャンネルの終わりなら true
+///
+/// # 例
+/// `if disconnect_is_left(sink.voice_channel(), CallChannel::In(30), 20) { /* 切断として扱わない */ }`
+pub fn disconnect_is_left(sink: u64, call: CallChannel, disconnected: u64) -> bool {
+	match call {
+		CallChannel::In(channel) => channel != disconnected,
+		CallChannel::Left => false,
+		CallChannel::Unknown => is_left_channel(sink, disconnected),
+	}
+}
+
+/// 新しい接続のチャンネルが、セッションの今のチャンネルと違うか (外から別のチャンネルへ移された)。
+///
+/// - `?move` はセッションの今のチャンネルを参加の前に移動先にするため、ここでは違いにならない
+/// - 今のチャンネルが分からなければ (試験の Call など) 移動とみなさない
+///
+/// # 引数
+/// - `sink`: セッションの今のチャンネル。0 は不明
+/// - `connected`: 接続のイベントに付いたチャンネル (`ConnectData::channel_id`)
+///
+/// # 戻り値
+/// 移されていれば移動先のチャンネル
+///
+/// # 例
+/// `if let Some(channel) = moved_channel(sink.voice_channel(), data.channel_id.get()) { ... }`
+pub fn moved_channel(sink: u64, connected: u64) -> Option<u64> {
+	(sink != UNKNOWN_CHANNEL && connected != UNKNOWN_CHANNEL && sink != connected)
+		.then_some(connected)
 }
 
 /// 終わった曲のイベントを決める。

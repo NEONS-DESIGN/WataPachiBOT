@@ -35,8 +35,9 @@ use watapachi_bot::audio::chunked::{
 use watapachi_bot::audio::limits::{VoiceLimits, OUTER_MARGIN};
 use watapachi_bot::audio::pipe::PipeSpec;
 use watapachi_bot::audio::songbird_backend::{
-	disconnect_kind, effective_position, ended_event, is_left_channel, session_from_call,
-	track_start_ready, CallOwners, EventSink, InputCancel, InputFactory, TrackGate,
+	disconnect_is_left, disconnect_kind, effective_position, ended_event, is_left_channel,
+	moved_channel, session_from_call, track_start_ready, CallChannel, CallOwners, EventSink,
+	InputCancel, InputFactory, TrackGate,
 };
 use watapachi_bot::config::VoiceConfig;
 use watapachi_bot::domain::{GuildId, ResolveError, ResolvedStream, VideoId};
@@ -362,6 +363,34 @@ fn disconnect_of_left_channel_is_recognized() {
 	assert!(!is_left_channel(20, 20));
 	// 今のチャンネルが分からなければ、本当の切断として扱う
 	assert!(!is_left_channel(0, 10));
+}
+
+/// 利用者が Bot を別のチャンネルへ移したとき、Songbird の Call がもう移動先に居れば、
+/// セッションの今のチャンネルが古いままでも、前のチャンネルの終わりとみなすこと。
+#[test]
+fn disconnect_after_user_move_is_left_channel() {
+	// Call は移動先 (30) に居て、切断の報告は前のチャンネル (20)。セッションはまだ 20 のまま
+	assert!(disconnect_is_left(20, CallChannel::In(30), 20));
+	// Call と同じチャンネルの切断は、今の接続の本当の切断 (移動先への接続の失敗を含む)
+	assert!(!disconnect_is_left(20, CallChannel::In(30), 30));
+	assert!(!disconnect_is_left(30, CallChannel::In(30), 30));
+	// Call がどこにも居なければ (追い出された) 本当の切断
+	assert!(!disconnect_is_left(30, CallChannel::Left, 20));
+	// Call を確かめられなければ、セッションの今のチャンネルで決める
+	assert!(disconnect_is_left(30, CallChannel::Unknown, 20));
+	assert!(!disconnect_is_left(20, CallChannel::Unknown, 20));
+}
+
+/// 新しい接続のチャンネルがセッションの今のチャンネルと違えば、外からの移動とみなすこと。
+#[test]
+fn connect_to_other_channel_is_moved() {
+	assert_eq!(moved_channel(20, 30), Some(30));
+	assert_eq!(
+		moved_channel(30, 30),
+		None,
+		"?move の後と、同じチャンネルの接続"
+	);
+	assert_eq!(moved_channel(0, 30), None, "今のチャンネルが分からない");
 }
 
 /// 送り口は今のチャンネルと、送らなかった切断の記録を持つこと。記録は 1 回だけ取り出せること。

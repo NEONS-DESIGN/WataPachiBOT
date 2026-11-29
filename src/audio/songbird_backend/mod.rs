@@ -38,7 +38,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -65,7 +65,10 @@ use crate::platform::job::Job;
 mod events;
 mod gate;
 
-pub use events::{disconnect_kind, ended_event, is_left_channel, EventSink};
+pub use events::{
+	disconnect_is_left, disconnect_kind, ended_event, is_left_channel, moved_channel, CallChannel,
+	EventSink,
+};
 pub use gate::{effective_position, track_start_ready, TrackGate};
 
 /// `watch_url` の中で動画 ID に置き換える部分。
@@ -271,28 +274,75 @@ impl EventHandler for TrackHandler {
 /// 接続のイベント (接続、切断、自動の再接続) のハンドラ。
 struct CoreHandler {
 	sink: EventSink,
+	/// 切断の時点の Call のチャンネルを確かめるための Call。
+	/// Call のイベントの中に置くため弱参照で持つ (強参照だと Call と循環する)
+	call: Weak<Mutex<Call>>,
+	/// Call のロックを待つ上限 (`VoiceLimits::call`)
+	lock_limit: Duration,
+}
+
+impl CoreHandler {
+	/// 今の Call のチャンネルを確かめる。
+	///
+	/// - Call が無い、またはロックが `lock_limit` までに取れなければ `CallChannel::Unknown`
+	///
+	/// # 戻り値
+	/// Call のチャンネルの見え方
+	///
+	/// # 例
+	/// `let call = self.observe_call().await;`
+	async fn observe_call(&self) -> CallChannel {
+		let Some(call) = self.call.upgrade() else {
+			return CallChannel::Unknown;
+		};
+		let observed = match timeout(self.lock_limit, call.lock()).await {
+			Ok(guard) => match guard.current_channel() {
+				Some(channel) => CallChannel::In(channel.get()),
+				None => CallChannel::Left,
+			},
+			Err(_) => CallChannel::Unknown,
+		};
+		observed
+	}
 }
 
 #[async_trait]
 impl EventHandler for CoreHandler {
 	/// `DriverDisconnect` を `Disconnected`、`DriverReconnect` を `Reconnected` にして送る。
 	///
-	/// - `DriverConnect` (自動の再接続でない新しい接続) は接続の状態を戻すだけで、イベントは送らない
+	/// - `DriverConnect` (自動の再接続でない新しい接続) は接続の状態を戻す。セッションの今のチャンネルと
+	///   違うチャンネルの接続なら (利用者が Bot を別のチャンネルへ移した)、今のチャンネルを移動先にして `Moved` を送る
+	/// - `DriverDisconnect` は、移動の前のチャンネルの接続の終わりなら送らない (`disconnect_is_left`)
 	async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
 		match ctx {
-			EventContext::DriverConnect(_) => {
+			EventContext::DriverConnect(data) => {
 				self.sink.set_link_up(true);
+				let connected = data.channel_id.get();
+				if let Some(channel) = moved_channel(self.sink.voice_channel(), connected) {
+					tracing::info!(
+						guild = self.sink.guild().get(),
+						from = self.sink.voice_channel(),
+						to = channel,
+						"Bot が別のボイスチャンネルへ移されました"
+					);
+					self.sink.set_voice_channel(channel);
+					if let Some(channel) = ChannelId::new_checked(channel) {
+						self.sink.emit(AudioEvent::Moved { channel });
+					}
+				}
 			}
 			EventContext::DriverDisconnect(data) => {
 				let reason = disconnect_kind(data.reason);
 				let channel = data.channel_id.get();
-				let left = is_left_channel(self.sink.voice_channel(), channel);
+				let call = self.observe_call().await;
+				let left = disconnect_is_left(self.sink.voice_channel(), call, channel);
 				tracing::info!(
 					guild = self.sink.guild().get(),
 					channel,
 					songbird_reason = ?data.reason,
 					songbird_kind = ?data.kind,
 					kind = ?reason,
+					?call,
 					left,
 					"ボイスの接続が切れました"
 				);
@@ -1139,6 +1189,8 @@ impl AudioBackend for SongbirdBackend {
 		};
 		let sink = EventSink::new(guild, events, self.event_send_timeout);
 		sink.set_voice_channel(channel.get());
+		let weak_call = Arc::downgrade(&call);
+		let lock_limit = Duration::from_secs(self.voice.call_timeout_secs);
 		let session = SongbirdSession::new(
 			guild,
 			call,
@@ -1158,7 +1210,14 @@ impl AudioBackend for SongbirdBackend {
 					CoreEvent::DriverDisconnect,
 					CoreEvent::DriverReconnect,
 				] {
-					call.add_global_event(Event::Core(event), CoreHandler { sink: sink.clone() });
+					call.add_global_event(
+						Event::Core(event),
+						CoreHandler {
+							sink: sink.clone(),
+							call: weak_call.clone(),
+							lock_limit,
+						},
+					);
 				}
 			})
 			.await;

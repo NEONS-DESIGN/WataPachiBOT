@@ -87,6 +87,10 @@ pub enum AudioEvent {
 	Disconnected { reason: DisconnectKind },
 	/// 実装の内部で接続が自動で戻った。アクターはログに残すだけ。
 	Reconnected,
+	/// Bot が外から (利用者が Discord の画面で) 別のボイスチャンネルへ移され、移動先で接続した。
+	/// `VoiceSession::move_to` による移動では送らない。
+	/// アクターはセッションの宛先 (同じチャンネルの確かめ、回復の宛先、`playback_state`) を移動先にする。
+	Moved { channel: ChannelId },
 }
 
 /// 再生の要求。

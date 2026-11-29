@@ -422,6 +422,7 @@ impl GuildActor {
 			GuildMessage::Audio(AudioEvent::Reconnected) => {
 				tracing::info!(guild = self.guild.get(), "音声の接続が自動で回復しました");
 			}
+			GuildMessage::Audio(AudioEvent::Moved { channel }) => self.on_moved(channel).await,
 			GuildMessage::SettingsChanged => self.on_settings_changed().await,
 			GuildMessage::Tick(TickKind::Health) => self.check_health().await,
 			GuildMessage::Tick(TickKind::Position) => self.on_save_due().await,
