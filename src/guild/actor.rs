@@ -1194,8 +1194,9 @@ impl GuildActor {
 	/// 再生の開始を記録し、通知して先読みを進める。
 	///
 	/// - 再生中の通知は曲ごとに 1 回。失敗や回復の後の再開では通知しない。復元の曲は復元の通知を送る
-	/// - 一時停止に戻す予定 (`pause_on_start`) があれば Paused にする (通知の前に)。
-	///   一時停止のまま載せた曲はそのまま記録し、そうでない曲 (準備済みの曲) は始めてすぐ一時停止に戻す
+	/// - 一時停止に戻す予定 (`pause_on_start`) のある曲は一時停止のまま載せてある (`play_stream`) ため、
+	///   音声は呼ばずに Paused として記録する (通知の前に)。
+	///   準備済みの曲 (`start_preloaded`) は、キューから取り出したばかりで予定を持たないため一時停止にならない
 	/// - 作り直した曲 (2 回目以降の再生) は、始めた位置と一時停止の状態をすぐ保存する
 	///   (`?rejoin` の前に一時停止中として保存した状態を、再開した状態に直すため)
 	/// - 取得の不調による飛ばしの連続 (`skip_streak`) を数え直す
@@ -1203,7 +1204,7 @@ impl GuildActor {
 	/// # 引数
 	/// - `track`: 再生を始めた曲の識別子
 	/// - `format_id`: 再生した形式 (曲の失敗の後の取り直しで同じ形式に固定するため)
-	/// - `loaded_paused`: 一時停止のまま載せたか (`PlayRequest::paused`)
+	/// - `loaded_paused`: 一時停止のまま載せたか (`PlayRequest::paused`。今の曲の `pause_on_start` と同じ)
 	///
 	/// # 呼び出し例
 	/// ```ignore
@@ -1216,7 +1217,6 @@ impl GuildActor {
 		let first_start = current.started_at.is_none();
 		current.mark_started(track, now_secs());
 		current.format_id = Some(format_id);
-		let pause = current.pause_on_start;
 		let restored = current.restored;
 		let start_at = current.start_at;
 		let item = current.item.clone();
@@ -1225,10 +1225,8 @@ impl GuildActor {
 		self.sup.skip_streak = 0;
 		// 健全性の猶予は、この曲の開始 (`TrackStarted`) が届いてから数える
 		self.sup.started_at = None;
-		if pause && loaded_paused {
+		if loaded_paused {
 			self.mark_paused_after_restart();
-		} else if pause {
-			self.pause_after_restart().await;
 		}
 		if first_start && !restored {
 			// 再生中のカードの待機数と先読みの対象を、1 回の読み取りでまとめて読む
