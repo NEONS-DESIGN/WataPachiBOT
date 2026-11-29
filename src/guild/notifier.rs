@@ -84,8 +84,8 @@ pub struct PlaylistCard {
 	pub title: Option<String>,
 	/// プレイリストの URL (`?p` で受け取って組み立て直したもの)
 	pub url: String,
-	/// 1 曲目の動画。画像に使う。無ければ画像を付けない
-	pub first_video: Option<TrackKey>,
+	/// 1 曲目の識別子。画像に使う。無ければ画像を付けない
+	pub first_key: Option<TrackKey>,
 	pub added: u32,
 	/// キューの上限のため足さなかった曲数
 	pub rejected: u32,
@@ -99,6 +99,8 @@ pub struct TrackCard {
 	pub key: TrackKey,
 	pub title: String,
 	pub duration_s: Option<u32>,
+	/// 解決で分かった画像の URL。YouTube は使わず (識別子から決める)、分からなければ None (画像を付けない)
+	pub thumbnail: Option<String>,
 	pub requester: UserId,
 	/// カードを作った時点のキューの曲数 (キューに追加のカードは追加した後の曲数)
 	pub waiting: u32,

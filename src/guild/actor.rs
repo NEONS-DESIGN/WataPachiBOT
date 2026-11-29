@@ -50,7 +50,7 @@ use crate::domain::{
 	AttachmentRef, ChannelId, GuildId, Priority, ResolveError, ResolveErrorCode, ResolvedStream,
 	TrackKey,
 };
-use crate::ui::embed::message_url;
+use crate::ui::embed::track_url;
 use supervise::Supervision;
 use tasks::TaskKind;
 
@@ -494,33 +494,6 @@ impl GuildActor {
 		});
 	}
 
-	/// 添付の曲の元のメッセージへのリンク (`ui.message_url`)。
-	///
-	/// - 添付の識別子でなければ (起きない) 空の文字列を返す
-	///
-	/// # 引数
-	/// - `key`: 添付の曲の識別子
-	///
-	/// # 戻り値
-	/// メッセージへのリンク
-	///
-	/// # 呼び出し例
-	/// ```ignore
-	/// let url = self.attachment_link(&stream.key);
-	/// ```
-	fn attachment_link(&self, key: &TrackKey) -> String {
-		key.attachment_parts()
-			.map(|parts| {
-				message_url(
-					&self.deps.config.ui,
-					self.guild,
-					parts.channel,
-					parts.message,
-				)
-			})
-			.unwrap_or_default()
-	}
-
 	/// 再生のセッションを始める。準備中を通知し、接続を別タスクで始める。
 	///
 	/// - セッションの番号を 1 つ進める。以後、前のセッションで起動した処理の結果は捨てる
@@ -824,7 +797,7 @@ impl GuildActor {
 				if is_playlist {
 					playlist = streams.first().map(|stream| {
 						(
-							self.attachment_link(&stream.key),
+							track_url(&self.deps.config.ui, self.guild, &stream.key),
 							Some(stream.title.clone()),
 						)
 					});
@@ -833,6 +806,8 @@ impl GuildActor {
 			}
 		};
 		let first_item = items.first().cloned();
+		// 1 曲だけのカードの画像。解決で分かった曲 (動画 URL、添付) だけが持つ
+		let thumbnail = stash.as_ref().and_then(|stream| stream.thumbnail.clone());
 		let Some(title) = items.first().map(|item| item.title.clone()) else {
 			self.notify_lookup(context.text_channel, plain(keys::PLAYLIST_EMPTY));
 			return 0;
@@ -877,7 +852,7 @@ impl GuildActor {
 				guild,
 				title: name,
 				url,
-				first_video: first_item.map(|item| item.key),
+				first_key: first_item.map(|item| item.key),
 				added: appended.added,
 				rejected: appended.rejected,
 				requester: user,
@@ -892,6 +867,7 @@ impl GuildActor {
 					key: item.key,
 					title: item.title,
 					duration_s: item.duration_s,
+					thumbnail,
 					requester: item.requester_id,
 					waiting: before + appended.added,
 				})
@@ -1162,8 +1138,8 @@ impl GuildActor {
 		let key = item.key.clone();
 		self.set_current(Some(item));
 		self.state = PlayerState::Preparing;
-		if let Some((track, format_id)) = self.prefetch.take_preloaded(&key) {
-			if self.start_preloaded(track, format_id).await {
+		if let Some((track, format_id, thumbnail)) = self.prefetch.take_preloaded(&key) {
+			if self.start_preloaded(track, format_id, thumbnail).await {
 				return Next::Stay;
 			}
 			self.drop_preloaded(track).await;
@@ -1214,18 +1190,24 @@ impl GuildActor {
 	/// # 引数
 	/// - `track`: `preload` で得た識別子
 	/// - `format_id`: 準備した形式
+	/// - `thumbnail`: 準備したときの解決で分かった画像の URL
 	///
 	/// # 戻り値
 	/// 始めたら true。失敗したら false (呼び出し側は解決済みのストリームで作り直す)
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// if self.start_preloaded(track, format_id).await { return; }
+	/// if self.start_preloaded(track, format_id, thumbnail).await { return; }
 	/// ```
-	async fn start_preloaded(&mut self, track: TrackId, format_id: String) -> bool {
+	async fn start_preloaded(
+		&mut self,
+		track: TrackId,
+		format_id: String,
+		thumbnail: Option<String>,
+	) -> bool {
 		match self.call_voice(|voice| voice.start_preloaded(track)).await {
 			Ok(()) => {
-				self.on_started(track, format_id, false).await;
+				self.on_started(track, format_id, thumbnail, false).await;
 				true
 			}
 			Err(error) => {
@@ -1265,6 +1247,7 @@ impl GuildActor {
 			.map(|current| (current.start_at, current.use_pipe, current.pause_on_start))
 			.unwrap_or_default();
 		let format_id = stream.format_id.clone();
+		let thumbnail = stream.thumbnail.clone();
 		// 一時停止に戻す曲は、一時停止のまま載せる (始めてから止めると一瞬音が出るため)
 		let request = play_request(stream, volume, start_at, force_pipe, paused);
 		let limit = self.voice_limits().play();
@@ -1273,7 +1256,7 @@ impl GuildActor {
 			.await
 		{
 			Ok(track) => {
-				self.on_started(track, format_id, paused).await;
+				self.on_started(track, format_id, thumbnail, paused).await;
 				Next::Stay
 			}
 			Err(AudioError::Timeout) => {
@@ -1303,13 +1286,20 @@ impl GuildActor {
 	/// # 引数
 	/// - `track`: 再生を始めた曲の識別子
 	/// - `format_id`: 再生した形式 (曲の失敗の後の取り直しで同じ形式に固定するため)
+	/// - `thumbnail`: 解決で分かった画像の URL (再生中のカードに使う)
 	/// - `loaded_paused`: 一時停止のまま載せたか (`PlayRequest::paused`。今の曲の `pause_on_start` と同じ)
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// self.on_started(track, format_id, false).await;
+	/// self.on_started(track, format_id, None, false).await;
 	/// ```
-	async fn on_started(&mut self, track: TrackId, format_id: String, loaded_paused: bool) {
+	async fn on_started(
+		&mut self,
+		track: TrackId,
+		format_id: String,
+		thumbnail: Option<String>,
+		loaded_paused: bool,
+	) {
 		let Some(current) = self.current.as_mut() else {
 			return;
 		};
@@ -1331,18 +1321,18 @@ impl GuildActor {
 			// 再生中のカードの待機数と先読みの対象を、1 回の読み取りでまとめて読む
 			match self.read_queue_head().await {
 				Ok((waiting, upcoming)) => {
-					self.announce_start(&item, waiting, restored);
+					self.announce_start(&item, waiting, thumbnail, restored);
 					self.prefetch_upcoming(upcoming).await;
 				}
 				Err(error) => {
 					tracing::warn!(guild = self.guild.get(), %error, "キューを読めません。待機数を 0 として扱い、先読みしません");
-					self.announce_start(&item, 0, restored);
+					self.announce_start(&item, 0, thumbnail, restored);
 				}
 			}
 			return;
 		}
 		if first_start {
-			self.announce_start(&item, 0, restored);
+			self.announce_start(&item, 0, thumbnail, restored);
 		} else {
 			let paused = self.persisted_paused();
 			self.persist_position(start_at, paused).await;
@@ -1693,6 +1683,7 @@ impl GuildActor {
 			return;
 		}
 		let format_id = stream.format_id.clone();
+		let thumbnail = stream.thumbnail.clone();
 		let volume = self.settings().await.volume;
 		let request = play_request(stream, volume, Duration::ZERO, false, false);
 		let limit = self.voice_limits().play();
@@ -1700,7 +1691,9 @@ impl GuildActor {
 			.call_voice_within(limit, move |voice| voice.preload(request))
 			.await
 		{
-			Ok(track) => self.prefetch.mark_preloaded(key, track, format_id),
+			Ok(track) => self
+				.prefetch
+				.mark_preloaded(key, track, format_id, thumbnail),
 			Err(error) => {
 				tracing::warn!(guild = self.guild.get(), %error, "次の曲を準備できません");
 				self.prefetch.mark_preload_failed(key);

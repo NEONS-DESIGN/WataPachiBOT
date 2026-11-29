@@ -14,8 +14,9 @@ use watapachi_bot::guild::notifier::{Card, Notice, PlaylistCard, TrackCard};
 use watapachi_bot::lang::{GuildLangs, Lang};
 use watapachi_bot::messages::{MessageCatalog, Messages};
 use watapachi_bot::ui::embed::{
-	card_fallback_embed, format_duration, notice_embed, title_link, track_page, Requester,
-	TrackLine, COLOR_BLUE, COLOR_GREEN, COLOR_RED, COLOR_YELLOW, DESCRIPTION_LIMIT, PER_PAGE,
+	card_fallback_embed, format_duration, notice_embed, thumbnail_for, title_link, track_page,
+	track_url, Requester, TrackLine, COLOR_BLUE, COLOR_GREEN, COLOR_RED, COLOR_YELLOW,
+	DESCRIPTION_LIMIT, PER_PAGE,
 };
 use watapachi_bot::ui::pagination::{
 	clamp_page, decode, disable_all, encode, is_expired, page_buttons, total_pages, PageKind,
@@ -232,6 +233,7 @@ fn track_card() -> TrackCard {
 		duration_s: Some(225),
 		requester: Id::new(30),
 		waiting: 2,
+		thumbnail: None,
 	}
 }
 
@@ -346,7 +348,7 @@ fn playlist_card() -> PlaylistCard {
 		guild: Id::new(1),
 		title: Some("名前".to_owned()),
 		url: "https://www.youtube.com/playlist?list=PLx".to_owned(),
-		first_video: Some(TrackKey("abcdefghijk".to_owned())),
+		first_key: Some(TrackKey("abcdefghijk".to_owned())),
 		added: 25,
 		rejected: 0,
 		requester: Id::new(30),
@@ -405,13 +407,112 @@ fn playlist_card_truncated_has_rejected_field() {
 fn playlist_card_without_title() {
 	let mut card = playlist_card();
 	card.title = None;
-	card.first_video = None;
+	card.first_key = None;
 	let embed = card_notice_embed("play.playlist_queued", Card::Playlist(card), None);
 	assert_eq!(
 		embed.fields[0].value,
 		"[Unknown Title](https://www.youtube.com/playlist?list=PLx)"
 	);
 	assert!(embed.image.is_none());
+}
+
+const YOUTUBE_KEY: &str = "dQw4w9WgXcQ";
+const BANDCAMP_KEY: &str = "https://a.bandcamp.com/track/s";
+const ATTACHMENT_KEY: &str = "discord:10/20/30";
+const DIRECT_KEY: &str = "https://example.com/a.mp3";
+const BANDCAMP_THUMBNAIL: &str = "https://f4.bcbits.com/img/a_5.jpg";
+/// 題名に Markdown・メンション・リンクの記法を詰めたファイル名。
+const HOSTILE_TITLE: &str = "@everyone `x` **y** [z](https://e.com)";
+
+#[test]
+fn track_url_per_kind() {
+	let ui = ui();
+	let guild = Id::new(1);
+	assert_eq!(
+		track_url(&ui, guild, &TrackKey(YOUTUBE_KEY.into())),
+		"https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+	);
+	assert_eq!(
+		track_url(&ui, guild, &TrackKey(BANDCAMP_KEY.into())),
+		BANDCAMP_KEY
+	);
+	assert_eq!(
+		track_url(&ui, guild, &TrackKey(ATTACHMENT_KEY.into())),
+		"https://discord.com/channels/1/10/20"
+	);
+	assert_eq!(
+		track_url(&ui, guild, &TrackKey(DIRECT_KEY.into())),
+		DIRECT_KEY
+	);
+}
+
+#[test]
+fn thumbnails_only_where_known() {
+	let ui = ui();
+	let youtube = TrackKey(YOUTUBE_KEY.into());
+	assert_eq!(
+		thumbnail_for(&ui, &youtube, None).as_deref(),
+		Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")
+	);
+	let bandcamp = TrackKey(BANDCAMP_KEY.into());
+	assert_eq!(
+		thumbnail_for(&ui, &bandcamp, Some(BANDCAMP_THUMBNAIL)).as_deref(),
+		Some(BANDCAMP_THUMBNAIL)
+	);
+	assert_eq!(thumbnail_for(&ui, &bandcamp, None), None);
+	let direct = TrackKey(DIRECT_KEY.into());
+	assert_eq!(thumbnail_for(&ui, &direct, None), None);
+	let attachment = TrackKey(ATTACHMENT_KEY.into());
+	assert_eq!(thumbnail_for(&ui, &attachment, None), None);
+}
+
+#[test]
+fn card_uses_per_source_link_and_thumbnail() {
+	let mut card = track_card();
+	card.key = TrackKey(BANDCAMP_KEY.into());
+	card.thumbnail = Some(BANDCAMP_THUMBNAIL.to_owned());
+	let embed = card_notice_embed("play.now_playing", Card::NowPlaying(card), None);
+	assert_eq!(embed.fields[0].value, format!("[曲名]({BANDCAMP_KEY})"));
+	assert_eq!(embed.image.unwrap().url, BANDCAMP_THUMBNAIL);
+
+	let mut card = track_card();
+	card.key = TrackKey(DIRECT_KEY.into());
+	let embed = card_notice_embed("play.queued", Card::Queued(card), None);
+	assert_eq!(embed.fields[0].value, format!("[曲名]({DIRECT_KEY})"));
+	assert!(embed.image.is_none());
+}
+
+/// リンクの記法として効く `](` (直前がバックスラッシュでないもの) の数。
+fn live_link_openers(text: &str) -> usize {
+	text.match_indices("](")
+		.filter(|(i, _)| !text[..*i].ends_with('\\'))
+		.count()
+}
+
+#[test]
+fn hostile_file_names_are_escaped_in_cards_and_pages() {
+	let key = TrackKey(ATTACHMENT_KEY.into());
+	let link = "https://discord.com/channels/1/10/20";
+	// 題名の記号はすべて逃がされ、リンクの記法は外側の 1 組だけが残る
+	let expected = format!(r"[@everyone \`x\` \*\*y\*\* \[z\](https://e.com)]({link})");
+	let mut card = track_card();
+	card.key = key.clone();
+	card.title = HOSTILE_TITLE.to_owned();
+	let embed = card_notice_embed("play.queued", Card::Queued(card), None);
+	let field = &embed.fields[0].value;
+	assert_eq!(field, &expected, "{field}");
+	assert_eq!(live_link_openers(field), 1, "{field}");
+
+	let lines = vec![TrackLine {
+		number: 1,
+		key,
+		title: HOSTILE_TITLE.to_owned(),
+		duration_s: Some(1),
+	}];
+	let page = track_page("t".to_owned(), &lines, &ui(), Id::new(1));
+	let row = page.description.unwrap();
+	assert!(row.contains(&expected), "{row}");
+	assert_eq!(live_link_openers(&row), 1, "{row}");
 }
 
 #[test]
@@ -450,7 +551,7 @@ fn track_page_lines() {
 			duration_s: None,
 		},
 	];
-	let embed = track_page("キュー 1/1".to_owned(), &lines, &ui());
+	let embed = track_page("キュー 1/1".to_owned(), &lines, &ui(), Id::new(1));
 	assert_eq!(embed.title.as_deref(), Some("キュー 1/1"));
 	assert_eq!(embed.color, Some(COLOR_BLUE));
 	let description = embed.description.unwrap();
@@ -476,7 +577,7 @@ fn track_page_drops_links_near_limit() {
 			duration_s: Some(1),
 		})
 		.collect();
-	let embed = track_page("t".to_owned(), &lines, &ui());
+	let embed = track_page("t".to_owned(), &lines, &ui(), Id::new(1));
 	assert!(embed.description.unwrap().chars().count() <= DESCRIPTION_LIMIT);
 }
 
@@ -493,7 +594,7 @@ fn track_page_plain_rows_are_escaped() {
 			duration_s: Some(1),
 		})
 		.collect();
-	let embed = track_page("t".to_owned(), &lines, &config_ui);
+	let embed = track_page("t".to_owned(), &lines, &config_ui, Id::new(1));
 	let description = embed.description.unwrap();
 	assert!(description.chars().count() <= DESCRIPTION_LIMIT);
 	let plain: Vec<&str> = description

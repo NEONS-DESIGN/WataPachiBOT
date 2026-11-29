@@ -8,7 +8,7 @@ use twilight_util::builder::embed::{
 };
 
 use crate::config::{UiConfig, MESSAGE_URL_CHANNEL, MESSAGE_URL_GUILD, MESSAGE_URL_MESSAGE};
-use crate::domain::{ChannelId, GuildId, MessageId, TrackKey};
+use crate::domain::{ChannelId, GuildId, MessageId, TrackKey, TrackKind};
 use crate::guild::notifier::{Card, Notice, PlaylistCard, TrackCard};
 use crate::messages::{Messages, NoticeColor, RenderedNotice};
 
@@ -294,7 +294,7 @@ pub fn title_link(title: &str, url: &str, limit: usize) -> String {
 /// ```ignore
 /// let url = watch_url(&config.ui, &track.key);
 /// ```
-pub fn watch_url(ui: &UiConfig, id: &TrackKey) -> String {
+fn watch_url(ui: &UiConfig, id: &TrackKey) -> String {
 	ui.watch_url.replace("{id}", &id.0)
 }
 
@@ -340,8 +340,60 @@ pub fn message_url(
 /// ```ignore
 /// let image = thumbnail_url(&config.ui, &track.key);
 /// ```
-pub fn thumbnail_url(ui: &UiConfig, id: &TrackKey) -> String {
+fn thumbnail_url(ui: &UiConfig, id: &TrackKey) -> String {
 	ui.thumbnail_url.replace("{id}", &id.0)
+}
+
+/// 曲のリンク先。音源ごとに決める。
+///
+/// - YouTube は `ui.watch_url`、Bandcamp と直リンクは識別子の URL そのもの
+/// - 添付は元のメッセージへのリンク (`ui.message_url`)。識別子が読めなければ (起きない) 識別子をそのまま返す
+///
+/// # 引数
+/// - `ui`: URL の雛形
+/// - `guild`: 曲のカードや一覧のサーバー (添付のメッセージへのリンクに使う)
+/// - `key`: 曲の識別子
+///
+/// # 戻り値
+/// 曲のリンク先
+///
+/// # 例
+/// ```ignore
+/// let url = track_url(&config.ui, guild, &track.key);
+/// ```
+pub fn track_url(ui: &UiConfig, guild: GuildId, key: &TrackKey) -> String {
+	match key.kind() {
+		TrackKind::YouTube => watch_url(ui, key),
+		TrackKind::Bandcamp | TrackKind::Direct => key.0.clone(),
+		TrackKind::Attachment => key.attachment_parts().map_or_else(
+			|| key.0.clone(),
+			|parts| message_url(ui, guild, parts.channel, parts.message),
+		),
+	}
+}
+
+/// カードに出す曲の画像の URL。
+///
+/// - YouTube は `ui.thumbnail_url` の画像 (渡された値は使わない)
+/// - それ以外は渡された値 (解決で分かったもの)。無ければ画像なし
+///
+/// # 引数
+/// - `ui`: URL の雛形
+/// - `key`: 曲の識別子
+/// - `thumbnail`: 解決で分かった画像の URL
+///
+/// # 戻り値
+/// 画像の URL。出せなければ None
+///
+/// # 例
+/// ```ignore
+/// let image = thumbnail_for(&config.ui, &track.key, track.thumbnail.as_deref());
+/// ```
+pub fn thumbnail_for(ui: &UiConfig, key: &TrackKey, thumbnail: Option<&str>) -> Option<String> {
+	match key.kind() {
+		TrackKind::YouTube => Some(thumbnail_url(ui, key)),
+		_ => thumbnail.map(str::to_owned),
+	}
 }
 
 /// カードのフッターに出す、リクエストした人の表示名とアイコン。
@@ -467,11 +519,13 @@ pub fn card_embed(
 	let image = match card {
 		Card::NowPlaying(track) | Card::Queued(track) => {
 			builder = track_fields(builder, messages, ui, track);
-			Some(thumbnail_url(ui, &track.key))
+			thumbnail_for(ui, &track.key, track.thumbnail.as_deref())
 		}
 		Card::Playlist(list) => {
 			builder = playlist_fields(builder, messages, list);
-			list.first_video.as_ref().map(|id| thumbnail_url(ui, id))
+			list.first_key
+				.as_ref()
+				.and_then(|key| thumbnail_for(ui, key, None))
 		}
 	};
 	builder = with_requester(builder, messages, card, requester);
@@ -546,7 +600,7 @@ fn track_fields(
 ) -> EmbedBuilder {
 	let link = title_link(
 		&truncate(&track.title, CARD_TITLE_LIMIT),
-		&watch_url(ui, &track.key),
+		&track_url(ui, track.guild, &track.key),
 		FIELD_VALUE_LIMIT,
 	);
 	let builder = builder
@@ -676,6 +730,7 @@ fn with_requester(
 /// - `title`: Embed のタイトル (描画済み)
 /// - `lines`: このページの行 (最大 `PER_PAGE` 件を想定)
 /// - `ui`: URL の雛形
+/// - `guild`: 一覧のサーバー (添付の曲のリンクに使う)
 ///
 /// # 戻り値
 /// 一覧のページの Embed
@@ -683,9 +738,9 @@ fn with_requester(
 /// # 例
 /// ```ignore
 /// let title = messages.render("ui.queue_title", &[("page", "1"), ("total", "3")]);
-/// let embed = track_page(title, &lines, &config.ui);
+/// let embed = track_page(title, &lines, &config.ui, guild);
 /// ```
-pub fn track_page(title: String, lines: &[TrackLine], ui: &UiConfig) -> Embed {
+pub fn track_page(title: String, lines: &[TrackLine], ui: &UiConfig, guild: GuildId) -> Embed {
 	let mut description = String::new();
 	let mut used = 0usize;
 	for line in lines {
@@ -694,7 +749,7 @@ pub fn track_page(title: String, lines: &[TrackLine], ui: &UiConfig) -> Embed {
 		let tail = format!(" `[{}]`", format_duration(line.duration_s));
 		let linked = format!(
 			"{head}{}{tail}",
-			title_link(&shown, &watch_url(ui, &line.key), DESCRIPTION_LIMIT)
+			title_link(&shown, &track_url(ui, guild, &line.key), DESCRIPTION_LIMIT)
 		);
 		let separator = usize::from(!description.is_empty());
 		let row = if used + separator + linked.chars().count() <= DESCRIPTION_LIMIT {

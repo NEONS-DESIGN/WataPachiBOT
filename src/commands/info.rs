@@ -245,8 +245,8 @@ async fn read_page<T: 'static>(
 /// - `messages`: メッセージ表
 /// - `ui`: UI の設定
 /// - `list`: 一覧の種類
-/// - `page`: 0 始まりのページ (丸め済み)
-/// - `total`: 全ページ数
+/// - `guild`: 対象のギルド (添付の曲のリンクに使う)
+/// - `pages`: 0 始まりのページ (丸め済み) と全ページ数
 /// - `lines`: そのページの曲の行
 /// - `issued_at`: ボタンの発行時刻 (UNIX 秒)
 ///
@@ -255,14 +255,14 @@ async fn read_page<T: 'static>(
 ///
 /// # 呼び出し例
 /// ```ignore
-/// let reply = list_reply(messages, ui, &QUEUE_LIST, page, total, &lines, issued_at);
+/// let reply = list_reply(messages, ui, &QUEUE_LIST, guild, (page, total), &lines, issued_at);
 /// ```
 fn list_reply(
 	messages: &Messages,
 	ui: &UiConfig,
 	list: &ListKind,
-	page: u32,
-	total: u32,
+	guild: GuildId,
+	(page, total): (u32, u32),
 	lines: &[TrackLine],
 	issued_at: i64,
 ) -> Reply {
@@ -274,7 +274,7 @@ fn list_reply(
 		],
 	);
 	Reply {
-		embed: track_page(title, lines, ui),
+		embed: track_page(title, lines, ui, guild),
 		components: page_buttons(list.kind, page, total, issued_at),
 	}
 }
@@ -318,6 +318,7 @@ pub async fn queue_page(
 		ui,
 		prefix,
 		&QUEUE_LIST,
+		guild,
 		read,
 		issued_at,
 	))
@@ -330,6 +331,7 @@ pub async fn queue_page(
 /// - `ui`: UI の設定
 /// - `prefix`: コマンドの接頭辞
 /// - `list`: 一覧の種類
+/// - `guild`: 対象のギルド
 /// - `read`: 読み取りの結果
 /// - `issued_at`: ボタンの発行時刻 (UNIX 秒)
 ///
@@ -338,13 +340,14 @@ pub async fn queue_page(
 ///
 /// # 呼び出し例
 /// ```ignore
-/// let reply = rows_reply(messages, ui, prefix, &QUEUE_LIST, read, issued_at);
+/// let reply = rows_reply(messages, ui, prefix, &QUEUE_LIST, guild, read, issued_at);
 /// ```
 fn rows_reply(
 	messages: &Messages,
 	ui: &UiConfig,
 	prefix: &str,
 	list: &ListKind,
+	guild: GuildId,
 	read: PageRows,
 	issued_at: i64,
 ) -> Reply {
@@ -364,7 +367,15 @@ fn rows_reply(
 			duration_s: item.duration_s,
 		})
 		.collect();
-	list_reply(messages, ui, list, read.page, total, &lines, issued_at)
+	list_reply(
+		messages,
+		ui,
+		list,
+		guild,
+		(read.page, total),
+		&lines,
+		issued_at,
+	)
 }
 
 /// `?history` の 1 ページを作る (新しい順)。
@@ -406,6 +417,7 @@ pub async fn history_page(
 		ui,
 		prefix,
 		&HISTORY_LIST,
+		guild,
 		read,
 		issued_at,
 	))

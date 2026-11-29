@@ -202,7 +202,7 @@ async fn playlist_over_limit_reports_rejected_count() {
 	};
 	assert_eq!((card.added, card.rejected), (3, 2));
 	assert_eq!(card.url, PLAYLIST_URL);
-	assert_eq!(card.first_video, Some(ids[0].clone()));
+	assert_eq!(card.first_key, Some(ids[0].clone()));
 	assert_eq!(card.requester, UserId::new(USER));
 }
 

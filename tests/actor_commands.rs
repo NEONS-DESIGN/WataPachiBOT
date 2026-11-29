@@ -1523,7 +1523,7 @@ async fn attachments_are_queued_in_order_with_cached_urls() {
 		card.url,
 		format!("https://discord.com/channels/{GUILD}/{TEXT}/{ATTACHMENT_MESSAGE}")
 	);
-	assert_eq!(card.first_video, Some(a.key()));
+	assert_eq!(card.first_key, Some(a.key()));
 	assert_eq!((card.added, card.rejected), (2, 0));
 	assert_eq!(card.requester.get(), USER);
 	// 取り直せるチャンネルなら、権限の知らせは出さない

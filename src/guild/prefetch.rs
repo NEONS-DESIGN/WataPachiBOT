@@ -32,7 +32,7 @@ pub(crate) struct Prefetcher {
 	/// 解決中の曲。同時に 1 曲まで。
 	in_flight: Option<TrackKey>,
 	/// `preload` 済みの曲とその識別子、形式 (`format_id`)。
-	preloaded: Option<(TrackKey, TrackId, String)>,
+	preloaded: Option<(TrackKey, TrackId, String, Option<String>)>,
 	/// `preload` に失敗した曲。同じ曲で繰り返さない。
 	preload_failed: Option<TrackKey>,
 	/// 先行の解決 (接続を待つ間に始めた、すぐ再生する曲の解決) の最中の曲。同時に 1 曲まで。
@@ -110,7 +110,7 @@ impl Prefetcher {
 		self.resolved.remove(key)
 	}
 
-	/// 再生を始める曲が `preload` 済みなら、その識別子と形式を取り出す。
+	/// 再生を始める曲が `preload` 済みなら、その識別子と形式と画像の URL を取り出す。
 	///
 	/// - 違う曲の `preload` は残す
 	///
@@ -118,15 +118,17 @@ impl Prefetcher {
 	/// - `key`: 再生を始める曲
 	///
 	/// # 戻り値
-	/// `preload` 済みならその識別子と形式 (`format_id`)。無ければ None
+	/// `preload` 済みならその識別子と形式 (`format_id`) と画像の URL。無ければ None
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// if let Some((track, format_id)) = prefetcher.take_preloaded(&item.key) { ... }
+	/// if let Some((track, format_id, thumbnail)) = prefetcher.take_preloaded(&item.key) { ... }
 	/// ```
-	pub fn take_preloaded(&mut self, key: &TrackKey) -> Option<(TrackId, String)> {
+	pub fn take_preloaded(&mut self, key: &TrackKey) -> Option<(TrackId, String, Option<String>)> {
 		match self.preloaded.take() {
-			Some((id, track, format_id)) if id == *key => Some((track, format_id)),
+			Some((id, track, format_id, thumbnail)) if id == *key => {
+				Some((track, format_id, thumbnail))
+			}
 			other => {
 				self.preloaded = other;
 				None
@@ -151,7 +153,7 @@ impl Prefetcher {
 	/// ```
 	pub fn take_stale_preload(&mut self, head: Option<&TrackKey>) -> Option<TrackId> {
 		match &self.preloaded {
-			Some((id, track, _)) if Some(id) != head => {
+			Some((id, track, _, _)) if Some(id) != head => {
 				let track = *track;
 				self.preloaded = None;
 				Some(track)
@@ -308,13 +310,20 @@ impl Prefetcher {
 	/// - `key`: 準備した曲
 	/// - `track`: バックエンドが割り当てた識別子
 	/// - `format_id`: 準備した形式 (曲の失敗の後の取り直しで同じ形式に固定するため)
+	/// - `thumbnail`: 解決で分かった画像の URL (再生を始めるときのカードに使う)
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// prefetcher.mark_preloaded(key, track, stream.format_id.clone());
+	/// prefetcher.mark_preloaded(key, track, stream.format_id.clone(), stream.thumbnail.clone());
 	/// ```
-	pub fn mark_preloaded(&mut self, key: TrackKey, track: TrackId, format_id: String) {
-		self.preloaded = Some((key, track, format_id));
+	pub fn mark_preloaded(
+		&mut self,
+		key: TrackKey,
+		track: TrackId,
+		format_id: String,
+		thumbnail: Option<String>,
+	) {
+		self.preloaded = Some((key, track, format_id, thumbnail));
 	}
 
 	/// `preload` の失敗、または準備しない曲 (ライブ配信、PipeInput の曲) を記録する。
@@ -384,14 +393,14 @@ mod tests {
 		let plan = p.plan(&upcoming);
 		assert_eq!(plan.preload, Some(stream('b')));
 		assert_eq!(plan.resolve, Some(id('c')));
-		p.mark_preloaded(id('b'), TrackId(5), FORMAT.to_owned());
+		p.mark_preloaded(id('b'), TrackId(5), FORMAT.to_owned(), None);
 
 		p.complete(id('c'), Ok(stream('c')));
 		assert_eq!(p.plan(&upcoming), PrefetchPlan::default());
 		assert_eq!(p.take_preloaded(&id('c')), None);
 		assert_eq!(
 			p.take_preloaded(&id('b')),
-			Some((TrackId(5), FORMAT.to_owned()))
+			Some((TrackId(5), FORMAT.to_owned(), None))
 		);
 	}
 
@@ -410,14 +419,14 @@ mod tests {
 	#[test]
 	fn stale_preload_is_taken_only_when_head_changes() {
 		let mut p = Prefetcher::new(2);
-		p.mark_preloaded(id('b'), TrackId(7), FORMAT.to_owned());
+		p.mark_preloaded(id('b'), TrackId(7), FORMAT.to_owned(), None);
 		assert_eq!(p.take_stale_preload(Some(&id('b'))), None);
 		assert!(p.has_preloaded());
 		assert_eq!(p.take_stale_preload(Some(&id('c'))), Some(TrackId(7)));
 		assert!(!p.has_preloaded());
 		assert_eq!(p.take_stale_preload(None), None);
 
-		p.mark_preloaded(id('b'), TrackId(8), FORMAT.to_owned());
+		p.mark_preloaded(id('b'), TrackId(8), FORMAT.to_owned(), None);
 		assert_eq!(p.take_stale_preload(None), Some(TrackId(8)));
 	}
 
