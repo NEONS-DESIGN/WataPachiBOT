@@ -10,6 +10,8 @@
 //!   `disconnect` と破棄は最初に印を閉じるため、自分の切断の `Disconnected` も、古いセッションの曲の
 //!   イベントもアクターへ届かない
 //! - 曲ごとに `TrackGate` を持ち、開始は最初の 1 回、終わり (`TrackEnded` / `TrackFailed`) も 1 回だけ送る
+//! - 曲のハンドラが消えて終わりのイベントが届かない曲は、位置の問い合わせ (`position`) で終わっているのを
+//!   見つけて終わりを送る (アクターが再生中のまま止まらないように)
 //! - 送信はその場の `try_send` で行い、メールボックスが満杯のときはセッションごとの待ち行列に積んで
 //!   `tokio::spawn` した先で上限時間付きで送る。待ち行列がある間の後続も積むため、届く順序は送った順のまま。
 //!   届かなければ種類と曲をログに残す
@@ -393,6 +395,26 @@ fn ignore_finished(result: Result<(), ControlError>) -> Result<(), AudioError> {
 	match result {
 		Ok(()) | Err(ControlError::Finished) => Ok(()),
 		Err(error) => Err(AudioError::Failed(error.to_string())),
+	}
+}
+
+/// 終わっている曲の終わりのイベントが届いていなければ、門を通して送る (`TrackGate::observe_done`)。
+///
+/// # 引数
+/// - `sink`: 送り口
+/// - `gate`: 曲の門
+/// - `play_error`: Songbird の状態が示す再生の失敗の文言。分からなければ None
+///
+/// # 例
+/// `emit_missed_end(&sink, &gate, None);`
+fn emit_missed_end(sink: &EventSink, gate: &TrackGate, play_error: Option<&str>) {
+	if let Some(event) = gate.observe_done(play_error) {
+		tracing::warn!(
+			guild = sink.guild().get(),
+			?event,
+			"曲が終わっているのに終わりの知らせが届いていないため、終わりとして扱います"
+		);
+		sink.emit(event);
 	}
 }
 
@@ -843,6 +865,9 @@ impl VoiceSession for SongbirdSession {
 	/// - 曲が終わっていれば、終わったときの位置 (失敗の後の再開に使う)
 	/// - `play` の `start_at` のシークが終わるまでは、`start_at` より前を返さない (`TrackGate::observe_position`)
 	/// - 切断している間も進む (発見 K)。実際に送った位置より先になりうる
+	/// - 曲が終わっている (状態が終わり、または曲がもう無い) のに終わりのイベントを送っていなければ、
+	///   2 回続けて見たところで終わりのイベントを送る (`TrackGate::observe_done`)。曲のハンドラが消えて
+	///   終わりが届かず、アクターが再生中のまま止まるのを防ぐ。アクターは位置の定期的な保存でこれを呼ぶ
 	///
 	/// # エラー
 	/// - 接続が切れている間は待たずに `NotConnected` (Songbird が曲への命令を処理せず、上限まで止まるため)
@@ -859,6 +884,7 @@ impl VoiceSession for SongbirdSession {
 		let gate = Arc::clone(&slot.gate);
 		let activity = slot.activity.clone();
 		let track = slot.track;
+		let sink = self.sink.clone();
 		bounded(self.call_timeout(), async move {
 			let info = tokio::select! {
 				info = handle.get_info() => info,
@@ -870,11 +896,23 @@ impl VoiceSession for SongbirdSession {
 				}
 			};
 			match info {
-				Ok(info) => Ok(gate.observe_position(info.position)),
-				Err(ControlError::Finished) => gate
-					.last_position()
-					.map(|last| gate.observe_position(last))
-					.ok_or_else(|| control_error(ControlError::Finished)),
+				Ok(info) => {
+					if info.playing.is_done() {
+						let error = match &info.playing {
+							PlayMode::Errored(error) => Some(error.to_string()),
+							_ => None,
+						};
+						gate.record_position(info.position);
+						emit_missed_end(&sink, &gate, error.as_deref());
+					}
+					Ok(gate.observe_position(info.position))
+				}
+				Err(ControlError::Finished) => {
+					emit_missed_end(&sink, &gate, None);
+					gate.last_position()
+						.map(|last| gate.observe_position(last))
+						.ok_or_else(|| control_error(ControlError::Finished))
+				}
 				Err(error) => Err(control_error(error)),
 			}
 		})

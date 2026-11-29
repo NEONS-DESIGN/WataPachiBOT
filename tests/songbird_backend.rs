@@ -478,6 +478,40 @@ async fn event_sink_keeps_order_when_mailbox_full() {
 	);
 }
 
+/// 位置の問い合わせで曲が終わっているのを 2 回続けて見たら、終わりのイベントを 1 回だけ通すこと。
+///
+/// - 曲のハンドラが消えて終わりのイベントが届かないとき、アクターが再生中のまま止まらないように
+/// - 1 回目は終わりのイベントが向かっている途中のことがあるため通さない
+/// - ハンドラが後から終わりを受けても、2 回目は通さない
+#[test]
+fn observed_done_finishes_once_when_end_event_missing() {
+	let gate = TrackGate::new(TrackId(21), Some(ChunkFailure::default()));
+	assert_eq!(gate.observe_done(None), None, "1 回目は覚えるだけ");
+	assert_eq!(
+		gate.observe_done(None),
+		Some(AudioEvent::TrackEnded { track: TrackId(21) })
+	);
+	assert_eq!(gate.observe_done(None), None);
+	assert_eq!(gate.finish(None), None, "ハンドラの終わりは通さない");
+
+	// 状態が失敗なら TrackFailed
+	let gate = TrackGate::new(TrackId(22), None);
+	gate.observe_done(Some("parsing failed"));
+	assert!(matches!(
+		gate.observe_done(Some("parsing failed")),
+		Some(AudioEvent::TrackFailed {
+			track: TrackId(22),
+			..
+		})
+	));
+
+	// 終わりのイベントが先に届いていれば、何も通さない
+	let gate = TrackGate::new(TrackId(23), None);
+	assert!(gate.finish(None).is_some());
+	assert_eq!(gate.observe_done(None), None);
+	assert_eq!(gate.observe_done(None), None);
+}
+
 /// 止めた曲は、Songbird が失敗を報告しても `TrackEnded` で終わること。
 ///
 /// - 止めるときに取得を取り消すため、入力が読めなくなったことを Songbird が失敗と報告しうる
