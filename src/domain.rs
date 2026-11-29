@@ -56,6 +56,8 @@ pub const SOUNDCLOUD_RESERVED: [&str; 12] = [
 	"upload",
 	"search",
 ];
+/// ログに出すとき、限定公開のトークンの代わりに置く文字列。
+const SOUNDCLOUD_MASK: &str = "***";
 /// SoundCloud の番号つきの曲の URL のパスの先頭の区間。
 pub const SOUNDCLOUD_API_TRACKS_SEGMENT: &str = "tracks";
 /// SoundCloud の限定公開の URL で、パスの最後の区間の接頭辞。
@@ -220,18 +222,23 @@ impl TrackKey {
 
 	/// ログに出す名前を返す。
 	///
-	/// 直リンクと Bandcamp の URL は、署名などを含みうるクエリと断片を落とす。
+	/// 直リンクと Bandcamp と SoundCloud の URL は、署名などを含みうるクエリと断片を落とす。
+	/// SoundCloud の限定公開のパスの区間 (`s-<トークン>`) は `s-***` に伏せる。
 	/// 解釈できない文字列や、YouTube・添付の識別子はそのまま返す。
 	///
 	/// # 例
 	/// `tracing::info!(key = %key.log_label(), "解決します");`
 	pub fn log_label(&self) -> Cow<'_, str> {
-		match self.kind() {
+		let kind = self.kind();
+		match kind {
 			TrackKind::Direct | TrackKind::Bandcamp | TrackKind::SoundCloud => {
 				match Url::parse(&self.0) {
 					Ok(mut url) => {
 						url.set_query(None);
 						url.set_fragment(None);
+						if kind == TrackKind::SoundCloud {
+							mask_soundcloud_private_segment(&mut url);
+						}
 						Cow::Owned(url.to_string())
 					}
 					Err(_) => Cow::Borrowed(&self.0),
@@ -260,10 +267,45 @@ pub fn soundcloud_path_segments(url: &Url) -> Vec<&str> {
 	segments
 }
 
+/// SoundCloud のパスの区間として使える名前か。
+///
+/// - ASCII の英数字、`_`、`-` だけでできた、空でない文字列 (`.`、`%`、`:` などは受けない)
+///
+/// # 引数
+/// - `segment`: パスの区間
+///
+/// # 戻り値
+/// 使える名前なら true
+///
+/// # 例
+/// `assert!(is_soundcloud_name("flicker-mood_1"));`
+pub fn is_soundcloud_name(segment: &str) -> bool {
+	!segment.is_empty()
+		&& segment
+			.bytes()
+			.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// SoundCloud の限定公開のパスの区間 (`s-<トークン>`) か。
+///
+/// # 引数
+/// - `segment`: パスの区間
+///
+/// # 戻り値
+/// `s-` の後ろが名前として使える (空でない) なら true
+///
+/// # 例
+/// `assert!(is_soundcloud_private_segment("s-AbC123"));`
+pub fn is_soundcloud_private_segment(segment: &str) -> bool {
+	segment
+		.strip_prefix(SOUNDCLOUD_PRIVATE_SEGMENT_PREFIX)
+		.is_some_and(is_soundcloud_name)
+}
+
 /// SoundCloud のページのパスの区間が、曲の形か。
 ///
-/// - 2 区間 (`<利用者>/<曲>`)、または 3 区間で 3 つ目が `s-` で始まる (限定公開の曲)
-/// - 先頭の区間と 2 つ目の区間が予約語でない
+/// - 2 区間 (`<利用者>/<曲>`)、または 3 区間で 3 つ目が `s-<トークン>` (限定公開の曲)
+/// - 先頭の区間と 2 つ目の区間が `is_soundcloud_name` を満たし、予約語でない
 ///
 /// # 引数
 /// - `segments`: パスの区間 (空の区間を含まない)
@@ -276,11 +318,14 @@ pub fn soundcloud_path_segments(url: &Url) -> Vec<&str> {
 pub fn is_soundcloud_track_segments(segments: &[&str]) -> bool {
 	let shape_ok = match segments.len() {
 		SOUNDCLOUD_TRACK_SEGMENTS => true,
-		3 => segments[2].starts_with(SOUNDCLOUD_PRIVATE_SEGMENT_PREFIX),
+		3 => is_soundcloud_private_segment(segments[2]),
 		_ => false,
 	};
 	shape_ok
-		&& segments.iter().take(2).all(|segment| !segment.is_empty())
+		&& segments
+			.iter()
+			.take(2)
+			.all(|segment| is_soundcloud_name(segment))
 		&& !SOUNDCLOUD_RESERVED.contains(&segments[0])
 		&& !SOUNDCLOUD_RESERVED.contains(&segments[1])
 }
@@ -316,6 +361,27 @@ fn is_soundcloud_track_url(url: &Url) -> bool {
 		Some(SOUNDCLOUD_API_HOST) => is_soundcloud_api_segments(&segments),
 		_ => false,
 	}
+}
+
+/// URL のパスの限定公開の区間 (`s-<トークン>`) を `s-***` に置き換える。
+///
+/// # 引数
+/// - `url`: 書き換える URL (ログに出す前のもの)
+///
+/// # 例
+/// `mask_soundcloud_private_segment(&mut url);`
+fn mask_soundcloud_private_segment(url: &mut Url) {
+	let masked: Vec<String> = soundcloud_path_segments(url)
+		.into_iter()
+		.map(|segment| {
+			if is_soundcloud_private_segment(segment) {
+				format!("{SOUNDCLOUD_PRIVATE_SEGMENT_PREFIX}{SOUNDCLOUD_MASK}")
+			} else {
+				segment.to_owned()
+			}
+		})
+		.collect();
+	url.set_path(&masked.join("/"));
 }
 
 /// 動画 ID の形 (`[A-Za-z0-9_-]` の 11 文字) か。

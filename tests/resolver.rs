@@ -976,6 +976,22 @@ async fn routing_sends_each_kind_to_its_resolver() {
 	assert_eq!(attachments.fetches.load(Ordering::SeqCst), 3);
 	assert_eq!(worker.requests().len(), 2);
 
+	// SoundCloud は対応外として返し、ワーカーにもキャッシュにも触れない
+	let soundcloud = TrackKey("https://soundcloud.com/forss/flickermood".to_owned());
+	for result in [
+		routing.resolve(&soundcloud, Priority::Interactive).await,
+		routing.refresh(&soundcloud, None).await,
+	] {
+		assert!(matches!(
+			result,
+			Err(ResolveError::Worker {
+				code: ResolveErrorCode::UnsupportedUrl,
+				..
+			})
+		));
+	}
+	assert_eq!(worker.requests().len(), 2);
+
 	// YouTube の取り直しはワーカーへ、検索もワーカーへ
 	routing.refresh(&vid(), Some("251")).await.unwrap();
 	assert_eq!(worker.requests().len(), 3);

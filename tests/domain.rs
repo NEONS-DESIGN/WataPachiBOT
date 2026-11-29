@@ -50,6 +50,35 @@ fn soundcloud_kind_is_decided_by_the_shape() {
 }
 
 #[test]
+fn log_label_masks_the_private_soundcloud_token() {
+	assert_eq!(
+		TrackKey("https://soundcloud.com/forss/flickermood/s-AbC123".into()).log_label(),
+		"https://soundcloud.com/forss/flickermood/s-***"
+	);
+	assert_eq!(
+		TrackKey("https://api-v2.soundcloud.com/tracks/1?secret_token=s-XyZ".into()).log_label(),
+		"https://api-v2.soundcloud.com/tracks/1"
+	);
+	assert_eq!(
+		TrackKey("https://soundcloud.com/forss/flickermood".into()).log_label(),
+		"https://soundcloud.com/forss/flickermood"
+	);
+}
+
+#[test]
+fn soundcloud_names_are_validated() {
+	for key in [
+		"https://soundcloud.com/a.b/c",
+		"https://soundcloud.com/a/c%20d",
+		"https://soundcloud.com/x:y/z",
+		"https://soundcloud.com/forss/flickermood/s-",
+		"https://soundcloud.com/forss/flickermood/s-a.b",
+	] {
+		assert_eq!(TrackKey(key.into()).kind(), TrackKind::Direct, "{key}");
+	}
+}
+
+#[test]
 fn only_attachments_and_direct_links_are_user_files() {
 	assert!(TrackKind::Attachment.is_user_file());
 	assert!(TrackKind::Direct.is_user_file());

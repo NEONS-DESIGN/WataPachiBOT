@@ -4,6 +4,7 @@
 //!   (ワーカー)、添付と直リンクは `DirectResolver` (ワーカーを使わない) へ渡す
 //! - 添付の `resolve` はキャッシュを使い、`refresh` はキャッシュを使わずに取り直す
 //! - 直リンクは `resolve` も `refresh` も毎回確かめ直す (形式の指定は使わない)
+//! - SoundCloud は解決器を組み込むまで、ワーカーにもキャッシュにも触れず対応外として返す
 //! - `search` と `flat_playlist` は常に `CachedResolver` へ渡す
 //!
 //! 呼び出し方:
@@ -18,11 +19,32 @@ use async_trait::async_trait;
 
 use crate::audio::chunked::UrlRefresher;
 use crate::domain::{
-	PlaylistMeta, Priority, ResolveError, ResolvedStream, TrackKey, TrackKind, TrackMeta,
+	PlaylistMeta, Priority, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey, TrackKind,
+	TrackMeta,
 };
 use crate::resolver::cached::CachedResolver;
 use crate::resolver::direct::DirectResolver;
 use crate::resolver::Resolver;
+
+/// SoundCloud の解決を断るときのエラーの文言。
+const SOUNDCLOUD_UNSUPPORTED_MESSAGE: &str = "SoundCloud の解決には未対応です";
+
+/// SoundCloud の曲を解決できないときのエラーを作る。
+///
+/// - SoundCloud の解決器を組み込むまでは対応外として返す。ワーカーにもキャッシュにも触れない
+///   (SoundCloud の解決結果は `resolve_cache` に書かない)
+///
+/// # 戻り値
+/// `UnsupportedUrl` のエラー
+///
+/// # 例
+/// `return Err(soundcloud_unsupported());`
+fn soundcloud_unsupported() -> ResolveError {
+	ResolveError::Worker {
+		code: ResolveErrorCode::UnsupportedUrl,
+		message: SOUNDCLOUD_UNSUPPORTED_MESSAGE.to_owned(),
+	}
+}
 
 /// 音源の種類ごとに解決を振り分ける解決器。
 ///
@@ -75,9 +97,8 @@ impl Resolver for RoutingResolver {
 		priority: Priority,
 	) -> Result<ResolvedStream, ResolveError> {
 		match key.kind() {
-			TrackKind::YouTube | TrackKind::SoundCloud | TrackKind::Bandcamp => {
-				self.cached.resolve(key, priority).await
-			}
+			TrackKind::YouTube | TrackKind::Bandcamp => self.cached.resolve(key, priority).await,
+			TrackKind::SoundCloud => Err(soundcloud_unsupported()),
 			TrackKind::Attachment => self.direct.resolve_attachment(key, false).await,
 			TrackKind::Direct => self.direct.resolve_direct(key).await,
 		}
@@ -103,9 +124,10 @@ impl Resolver for RoutingResolver {
 		format_id: Option<&str>,
 	) -> Result<ResolvedStream, ResolveError> {
 		match key.kind() {
-			TrackKind::YouTube | TrackKind::SoundCloud | TrackKind::Bandcamp => {
+			TrackKind::YouTube | TrackKind::Bandcamp => {
 				Resolver::refresh(self.cached.as_ref(), key, format_id).await
 			}
+			TrackKind::SoundCloud => Err(soundcloud_unsupported()),
 			TrackKind::Attachment => self.direct.resolve_attachment(key, true).await,
 			TrackKind::Direct => self.direct.resolve_direct(key).await,
 		}

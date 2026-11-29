@@ -10,9 +10,9 @@
 use url::Url;
 
 use crate::domain::{
-	is_soundcloud_api_segments, is_soundcloud_track_segments, is_video_id,
-	soundcloud_path_segments, TrackKey, SOUNDCLOUD_API_HOST, SOUNDCLOUD_HOST,
-	SOUNDCLOUD_PRIVATE_SEGMENT_PREFIX, SOUNDCLOUD_RESERVED, SOUNDCLOUD_SECRET_QUERY,
+	is_soundcloud_api_segments, is_soundcloud_name, is_soundcloud_private_segment,
+	is_soundcloud_track_segments, is_video_id, soundcloud_path_segments, TrackKey,
+	SOUNDCLOUD_API_HOST, SOUNDCLOUD_HOST, SOUNDCLOUD_RESERVED, SOUNDCLOUD_SECRET_QUERY,
 	SOUNDCLOUD_SHORT_HOST,
 };
 
@@ -294,13 +294,13 @@ pub fn normalize_soundcloud_set(url: &Url) -> Option<String> {
 	let segments = soundcloud_path_segments(url);
 	let shape_ok = match segments.len() {
 		SOUNDCLOUD_SET_SEGMENTS => true,
-		4 => segments[3].starts_with(SOUNDCLOUD_PRIVATE_SEGMENT_PREFIX),
+		4 => is_soundcloud_private_segment(segments[3]),
 		_ => false,
 	};
 	if !shape_ok
 		|| segments[1] != SOUNDCLOUD_SETS_SEGMENT
-		|| segments[0].is_empty()
-		|| segments[2].is_empty()
+		|| !is_soundcloud_name(segments[0])
+		|| !is_soundcloud_name(segments[2])
 		|| SOUNDCLOUD_RESERVED.contains(&segments[0])
 	{
 		return None;
@@ -319,14 +319,18 @@ pub fn normalize_soundcloud_set(url: &Url) -> Option<String> {
 ///
 /// # 戻り値
 /// 曲なら `Track`、プレイリストなら `Playlist`、`on.soundcloud.com/<コード>` なら `SoundCloudShortLink`、
-/// それ以外 (番号つきの曲の URL を利用者が書いたものを含む) は `SoundCloudUnsupported`
+/// それ以外 (番号つきの曲の URL を利用者が書いたもの、認証情報つき、長すぎる URL を含む) は `SoundCloudUnsupported`
 fn classify_soundcloud(url: &Url, host: &str) -> Query {
-	if host == SOUNDCLOUD_API_HOST {
+	if host == SOUNDCLOUD_API_HOST
+		|| !url.username().is_empty()
+		|| url.password().is_some()
+		|| url.as_str().len() > MAX_DIRECT_URL_LEN
+	{
 		return Query::SoundCloudUnsupported;
 	}
 	if host == SOUNDCLOUD_SHORT_HOST {
 		return match soundcloud_path_segments(url).as_slice() {
-			[code] if !code.is_empty() => Url::parse(&format!(
+			[code] if is_soundcloud_name(code) => Url::parse(&format!(
 				"{SOUNDCLOUD_SCHEME}://{SOUNDCLOUD_SHORT_HOST}/{code}"
 			))
 			.map_or(Query::SoundCloudUnsupported, Query::SoundCloudShortLink),
@@ -631,6 +635,16 @@ mod tests {
 			"https://soundcloud.com/forss/flickermood/extra",
 			"https://api-v2.soundcloud.com/tracks/1",
 			"https://on.soundcloud.com/",
+			"https://on.soundcloud.com/a.b",
+			"https://soundcloud.com/a.b/c",
+			"https://soundcloud.com/a/c%20d",
+			"https://soundcloud.com/x:y/z",
+			"https://soundcloud.com/forss/flickermood/s-",
+			"https://soundcloud.com/forss/flickermood/s-a.b",
+			"https://soundcloud.com/leviryan/sets/out%20of",
+			"https://soundcloud.com/leviryan/sets/out-of-spite/s-",
+			"https://user@soundcloud.com/forss/flickermood",
+			"https://user:pw@soundcloud.com/forss/flickermood",
 		] {
 			assert_eq!(classify(url), Query::SoundCloudUnsupported, "{url}");
 		}
@@ -638,6 +652,16 @@ mod tests {
 			classify("https://on.soundcloud.com/AbCd1?x=1"),
 			Query::SoundCloudShortLink(url) if url.as_str() == "https://on.soundcloud.com/AbCd1"
 		));
+		let long = format!(
+			"https://soundcloud.com/forss/{}",
+			"a".repeat(MAX_DIRECT_URL_LEN)
+		);
+		assert_eq!(classify(&long), Query::SoundCloudUnsupported);
+		// 末尾の / があっても同じ鍵になる
+		assert_eq!(
+			classify("https://soundcloud.com/forss/flickermood/"),
+			classify("https://soundcloud.com/forss/flickermood")
+		);
 		// 接頭辞の無い文字列は今までどおり検索
 		assert_eq!(
 			classify("soundcloud.com/forss/flickermood"),
