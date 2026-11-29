@@ -5,7 +5,8 @@
 <p align="center">
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-v1.100.1-CE422B" alt="Rust"></a>
   <a href="https://github.com/twilight-rs/twilight"><img src="https://img.shields.io/badge/Twilight-v0.18-6f42c1" alt="Twilight"></a>
-  <a href="https://github.com/serenity-rs/songbird"><img src="https://img.shields.io/badge/Songbird-v0.6-3498db" alt="Songbird"></a>
+  <a href="https://github.com/NEONS-DESIGN/songbird/tree/watapachi"><img src="https://img.shields.io/badge/Songbird-v0.6%20(fork)-3498db" alt="Songbird (fork)"></a>
+  <a href="https://github.com/NEONS-DESIGN/davey/tree/watapachi"><img src="https://img.shields.io/badge/davey-v0.2%20(fork)-e67e22" alt="davey (fork)"></a>
   <a href="https://github.com/yt-dlp/yt-dlp"><img src="https://img.shields.io/badge/yt--dlp-latest-FF0000" alt="yt-dlp"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-v3.14-ffde57" alt="Python"></a>
   <a href="https://deno.com/"><img src="https://img.shields.io/badge/Deno-v2.9-70ffaf" alt="Deno"></a>
@@ -19,6 +20,7 @@
 ## 🎵 概要
 [SatouSioBOT](https://github.com/NEONS-DESIGN/SatouSioBOT) (Python 製) を Rust で作り直した、Discord 用の音楽 Bot です。
 Bot 本体は [Twilight](https://github.com/twilight-rs/twilight) (Discord との通信) と [Songbird](https://github.com/serenity-rs/songbird) (音声の送信) で動き、曲の解析は [yt-dlp](https://github.com/yt-dlp/yt-dlp) を載せた Python 製のワーカーが行います。ワーカーは Bot 本体が子プロセスとして起動・管理します。
+Songbird と、音声の暗号化 (DAVE) に使う [davey](https://github.com/Snazzah/davey) は、この Bot 用に改修したフォークを使います。(詳しくは [フォークした依存](#-フォークした依存) を参照)
 
 * 対応するのは **YouTube のみ** です。
 * 操作は **テキストコマンド** (接頭辞は既定で `?`) で行います。スラッシュコマンドはありません。
@@ -100,6 +102,7 @@ Bot 本体は [Twilight](https://github.com/twilight-rs/twilight) (Discord と�
 > [!IMPORTANT]
 > * ビルドは MSVC で行ってください。C のコードが gcc でビルドされるとリンクに失敗します。(`___chkstk_ms` が未解決になる) 環境変数 `CC` を設定している場合は、ビルドする端末で解除してください。
 > * `cmake` が `PATH` に無い場合は、Visual Studio Build Tools に同梱されている `Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin` を `PATH` に追加してください。
+> * `.cargo/config.toml` で CPU の命令 (`x86-64-v3` と AES-NI・PCLMULQDQ) を有効にしてビルドします。これらに対応しない CPU (Intel の Haswell・AMD の Zen より前など) では、起動の直後に不正な命令で落ちます。そのような CPU で動かす場合は、環境変数 `RUSTFLAGS` を設定してビルドしてください。(設定すると `.cargo/config.toml` の指定は使われません)
 
 ### 2. Discord Bot の作成
 1. [Discord Developer Portal](https://discord.com/developers/applications) でアプリケーションを作成し、「Bot」ページでトークンを発行します。
@@ -262,6 +265,55 @@ sc start WataPachiBOT
 
 ---
 
+## 🍴 フォークした依存
+音声まわりの 2 つのライブラリは、上流の版をそのまま使わず、この Bot 用に改修したフォークを使います。どちらも crates.io ではなく、GitHub から Git の依存として取得します。
+
+| ライブラリ | フォーク (ブランチ) | 上流 | 指定している場所 | ライセンス |
+|---|---|---|---|---|
+| Songbird (音声の送信) | [NEONS-DESIGN/songbird](https://github.com/NEONS-DESIGN/songbird/tree/watapachi) (`watapachi`) | [serenity-rs/songbird](https://github.com/serenity-rs/songbird) | この Bot の `Cargo.toml` の `[patch.crates-io]` | ISC |
+| davey (DAVE の暗号化) | [NEONS-DESIGN/davey](https://github.com/NEONS-DESIGN/davey/tree/watapachi) (`watapachi`) | [Snazzah/davey](https://github.com/Snazzah/davey) | Songbird のフォークの `Cargo.toml` | MIT |
+
+### 主な変更点
+* **Songbird**: 上流の未公開のブランチ `serenity-next` から切り、以下などを加えています。
+	* Twilight 0.18 への対応と、使わない依存 (serenity、aws-lc-rs、HTTP・HLS・yt-dlp の入力など) の除外
+	* シークの不具合の修正 (終端の後の後方シーク、入力の準備中に受けたシーク)
+	* DAVE の鍵の切り替え・再初期化の修正と、鍵が無い間に未暗号化の音声を送らないこと
+	* 音声の接続 (WebSocket) の心拍の監視と、再接続 (resume) の強化
+	* 暗号化した送信の数を返す `Driver::dave_tx_stats()` の追加
+* **davey**: 上流の `master` (0.2 系) から切り、openmls 0.9.2 への更新と、DAVE のグループの扱いの不具合の修正 (映像のフレームでの panic、Welcome を断った後の状態の保持など) を加えています。
+
+### 使う版と更新
+* 使うコミットは `Cargo.lock` で固定しています。フォークの先頭が進んでも、`cargo build` で取得するコミットは変わりません。
+* フォークの新しいコミットを取り込むときは、以下を実行します。`-p` を付けずに `cargo update` を実行すると、ほかの依存と一緒にフォークの先頭も取り込まれます。
+
+```powershell
+cargo update -p songbird
+```
+
+```powershell
+cargo update -p davey
+```
+
+### 手元の複製で試す
+フォークを手元に複製して試すときは、`.cargo/config.local.toml` に `[patch]` を書きます。Git に載っている `.cargo/config.toml` がこのファイルを読み込み、`Cargo.toml` の指定より優先されます。
+
+```toml
+# .cargo/config.local.toml (コミットしない)
+[patch.crates-io]
+songbird = { path = "../songbird" }
+
+[patch."https://github.com/NEONS-DESIGN/davey"]
+davey = { path = "../davey/davey" }
+```
+
+> [!WARNING]
+> 使っている間は `Cargo.lock` も手元のパスに書き換わります。試し終えたら `.cargo/config.local.toml` を消し、`Cargo.lock` を元に戻してください。
+
+> [!NOTE]
+> フォークは上流の変更を取り込むだけで、上流へは変更を送っていません。上流の版とは挙動が異なるため、この Bot で起きた不具合を上流へ報告しないでください。
+
+---
+
 ## ⚠️ 注意事項・セキュリティに関する重要なお知らせ
 本ボットを利用する際は、以下の点に十分ご注意ください。
 * **YouTube の制限**: YouTube 側の仕様変更により、再生に失敗する場合があります。yt-dlp は毎日自動で更新しますが、すぐに直したい場合は手動で `update-worker` を実行してください。
@@ -277,4 +329,5 @@ sc start WataPachiBOT
 このプロジェクトは [**MIT ライセンス**](LICENSE) に基づいて公開されています。  
 Copyright © 2026 NEONS-DESIGN
 
-音声に使う [NEONS-DESIGN/songbird](https://github.com/NEONS-DESIGN/songbird) は [Songbird](https://github.com/serenity-rs/songbird) に変更を加えたもので、[ISC ライセンス](https://github.com/NEONS-DESIGN/songbird/blob/watapachi/LICENSE.md) に従います。
+音声に使う [NEONS-DESIGN/songbird](https://github.com/NEONS-DESIGN/songbird) は [Songbird](https://github.com/serenity-rs/songbird) に変更を加えたもので、[ISC ライセンス](https://github.com/NEONS-DESIGN/songbird/blob/watapachi/LICENSE.md) に従います。  
+DAVE の暗号化に使う [NEONS-DESIGN/davey](https://github.com/NEONS-DESIGN/davey) は [davey](https://github.com/Snazzah/davey) に変更を加えたもので、[MIT ライセンス](https://github.com/NEONS-DESIGN/davey/blob/watapachi/LICENSE) に従います。
