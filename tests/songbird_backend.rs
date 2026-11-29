@@ -9,6 +9,8 @@
 mod http_client;
 #[path = "support/python.rs"]
 mod python;
+#[path = "support/range_server.rs"]
+mod range_server;
 #[path = "support/wav.rs"]
 mod wav;
 
@@ -42,7 +44,10 @@ use watapachi_bot::audio::songbird_backend::{
 use watapachi_bot::config::VoiceConfig;
 use watapachi_bot::domain::{GuildId, ResolveError, ResolvedStream, TrackKey};
 use watapachi_bot::guild::message::GuildMessage;
+use watapachi_bot::net::guard::{guarded_client, is_blocked_ip, AddressFilter, GuardedClient};
 use watapachi_bot::platform::job::Job;
+
+use range_server::RangeServer;
 
 /// イベントの送信を待つ上限。
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
@@ -95,10 +100,30 @@ fn fixture(name: &str) -> String {
 		.into_owned()
 }
 
-/// 偽 yt-dlp を起動する InputFactory。
+/// 偽 yt-dlp を起動する InputFactory。直リンクの側は loopback を通す。
 fn factory(watch_url: &str) -> Arc<InputFactory> {
+	factory_with(http_client::new_client(), loopback_guarded(), watch_url)
+}
+
+/// 試験のサーバー (127.0.0.1) を通す、LAN を断る Client。
+fn loopback_guarded() -> GuardedClient {
+	let _ = rustls::crypto::ring::default_provider().install_default();
+	guarded_client(
+		AddressFilter::new(|ip| !ip.is_loopback() && is_blocked_ip(ip)),
+		5,
+	)
+	.unwrap()
+}
+
+/// 2 つの Client を指定して InputFactory を作る。
+fn factory_with(
+	client: reqwest::Client,
+	guarded: GuardedClient,
+	watch_url: &str,
+) -> Arc<InputFactory> {
 	Arc::new(InputFactory {
-		client: http_client::new_client(),
+		client,
+		guarded_client: guarded,
 		refresher: Arc::new(NoRefresh),
 		chunk: chunk_config(),
 		pipe: Arc::new(ArcSwap::from_pointee(PipeSpec {
@@ -770,4 +795,142 @@ fn factory_without_stream_fails() {
 		inputs.build(&request(None, false)),
 		Err(AudioError::Failed(_))
 	));
+}
+
+/// 音声らしい先頭 (ID3) を持つ試験データ。
+fn audio_data(len: usize) -> Vec<u8> {
+	let mut data = vec![0u8; len];
+	data[..3].copy_from_slice(b"ID3");
+	data
+}
+
+/// 指定の識別子と URL の解決結果を持つ再生の要求。
+fn keyed_request(key: TrackKey, url: String, use_pipe: bool) -> PlayRequest {
+	PlayRequest {
+		stream: Some(ResolvedStream {
+			key: key.clone(),
+			url,
+			format_id: "direct".to_owned(),
+			..resolved("")
+		}),
+		key,
+		use_pipe,
+		..request(None, false)
+	}
+}
+
+/// 入力を作り、先頭の数バイトを読む (最初の取得を起こす)。
+async fn read_head(inputs: &InputFactory, request: &PlayRequest) -> Vec<u8> {
+	let built = inputs.build(request).unwrap();
+	let Input::Lazy(mut compose) = built.input else {
+		panic!("Lazy の入力であること");
+	};
+	let mut audio = compose.create_async().await.unwrap();
+	tokio::task::spawn_blocking(move || {
+		let mut head = vec![0u8; 3];
+		audio.input.read_exact(&mut head).unwrap();
+		head
+	})
+	.await
+	.unwrap()
+}
+
+/// 直リンクと添付の曲は LAN を断る Client で取得し、YouTube の曲は今の Client で取得すること。
+///
+/// - 今の Client はすべての要求を別のサーバー (`plain_side`) へ代理で送る。届いた側で、どちらの Client かを見分ける
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_tracks_use_the_guarded_client() {
+	let guarded_side = RangeServer::start(audio_data(1024)).await;
+	let plain_side = RangeServer::start(audio_data(1024)).await;
+	let _ = rustls::crypto::ring::default_provider().install_default();
+	let plain = reqwest::Client::builder()
+		.proxy(reqwest::Proxy::http(plain_side.url("/")).unwrap())
+		.build()
+		.unwrap();
+	let inputs = factory_with(
+		plain,
+		loopback_guarded(),
+		"https://www.youtube.com/watch?v={id}",
+	);
+
+	let direct = TrackKey(guarded_side.url("/a.mp3"));
+	let head = read_head(
+		&inputs,
+		&keyed_request(direct.clone(), direct.0.clone(), false),
+	)
+	.await;
+	assert_eq!(head, b"ID3");
+	assert!(
+		!guarded_side.requests().is_empty(),
+		"直リンクは直接取りに行く"
+	);
+	assert!(plain_side.requests().is_empty(), "今の Client を使わない");
+
+	let attachment = TrackKey::attachment(Id::new(1), Id::new(2), Id::new(3));
+	let before = guarded_side.requests().len();
+	read_head(
+		&inputs,
+		&keyed_request(attachment, guarded_side.url("/b.mp3"), false),
+	)
+	.await;
+	assert!(
+		guarded_side.requests().len() > before,
+		"添付も守りの Client で取る"
+	);
+	assert!(plain_side.requests().is_empty());
+
+	// YouTube の曲は今の Client (代理を通す側) で取る
+	let youtube = TrackKey(VIDEO_ID.to_owned());
+	let before = guarded_side.requests().len();
+	read_head(
+		&inputs,
+		&keyed_request(youtube, guarded_side.url("/c"), false),
+	)
+	.await;
+	assert!(
+		!plain_side.requests().is_empty(),
+		"YouTube は今の Client で取る"
+	);
+	assert_eq!(guarded_side.requests().len(), before);
+}
+
+/// LAN などのアドレスの直書きの直リンク・添付は、入力を作る前に断り、要求を送らないこと。
+/// 直リンク・添付の PipeInput も作らない。
+#[tokio::test]
+async fn direct_tracks_to_blocked_addresses_are_refused_without_request() {
+	let server = RangeServer::start(audio_data(1024)).await;
+	let _ = rustls::crypto::ring::default_provider().install_default();
+	let production = guarded_client(AddressFilter::production(), 5).unwrap();
+	let inputs = factory_with(
+		http_client::new_client(),
+		production,
+		"https://www.youtube.com/watch?v={id}",
+	);
+	let lan = "http://192.168.0.10/a.mp3?sig=secret".to_owned();
+	let attachment = TrackKey::attachment(Id::new(1), Id::new(2), Id::new(3));
+	let cases = [
+		keyed_request(TrackKey(server.url("/a.mp3")), server.url("/a.mp3"), false),
+		keyed_request(TrackKey(lan.clone()), lan.clone(), false),
+		keyed_request(attachment.clone(), server.url("/b.mp3"), false),
+		keyed_request(TrackKey(lan.clone()), lan.clone(), true),
+		keyed_request(attachment, server.url("/b.mp3"), true),
+	];
+	for request in &cases {
+		match inputs.build(request) {
+			Err(AudioError::Failed(message)) => {
+				assert!(
+					!message.contains("sig=secret"),
+					"URL を文言に入れない: {message}"
+				);
+				assert!(
+					!message.contains("127.0.0.1"),
+					"URL を文言に入れない: {message}"
+				);
+			}
+			Err(other) => panic!("Failed であること: {other:?}"),
+			Ok(_) => panic!("断ること: {}", request.key.0),
+		}
+	}
+	tokio::time::sleep(QUIET).await;
+	assert!(server.requests().is_empty(), "要求を送らない");
 }

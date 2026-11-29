@@ -2,6 +2,7 @@
 //!
 //! - 接続は `Songbird::join` で作り、`VoiceSession` の操作は `Call` と `TrackHandle` へ委ねる
 //! - 入力は `InputFactory` が作る。通常は `ChunkedRequest`、`use_pipe` なら `PipeInput`
+//! - 添付と直リンクの曲は、LAN などのアドレスを断る Client (`GuardedClient`) で取得し、PipeInput にしない
 //! - Songbird の呼び出しはすべて `tokio::time::timeout` で包み、超えたら `AudioError::Timeout` を返す。
 //!   上限は `VoiceLimits` (アクターの外側の上限と同じ出どころ) の `call` と `join` を使う
 //!
@@ -46,6 +47,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use reqwest::Url;
 use songbird::events::{CoreEvent, Event, EventContext, EventData, EventHandler, TrackEvent};
 use songbird::input::Input;
 use songbird::tracks::{ControlError, PlayMode, Track, TrackHandle, TrackState};
@@ -64,6 +66,7 @@ use crate::audio::watch::ReadActivity;
 use crate::config::VoiceConfig;
 use crate::domain::{ChannelId, GuildId};
 use crate::guild::message::GuildMessage;
+use crate::net::guard::GuardedClient;
 use crate::platform::job::Job;
 
 mod events;
@@ -84,6 +87,12 @@ const UNKNOWN_PLAY_ERROR: &str = "曲の再生でエラーが起きました";
 /// 位置の問い合わせで、入力の 1 回の読み取りがこれより長く続いていたら、取得の待ちで止まっているとみなす。
 /// 通常の読み取りはバッファから写すだけで一瞬で終わる。設定項目に無いため固定値にする。
 const INPUT_STALL_GRACE: Duration = Duration::from_millis(500);
+/// 添付と直リンクの曲に PipeInput を求められたときの `AudioError::Failed` の文言。
+const MSG_NO_PIPE_FOR_DIRECT: &str = "添付と音声ファイルの URL は PipeInput で再生しません";
+/// 添付と直リンクの曲の URL が URL として読めないときの文言。
+const MSG_INVALID_STREAM_URL: &str = "音声ファイルの URL を読めません";
+/// 添付と直リンクの曲の URL が守りの確認を通らないときの文言 (URL は入れない)。
+const MSG_BLOCKED_STREAM_URL: &str = "音声ファイルの URL へは接続しません";
 
 /// 入力の取得の取り消しの口。
 #[derive(Clone)]
@@ -137,7 +146,10 @@ pub struct BuiltInput {
 /// let built = inputs.build(&request)?;
 /// ```
 pub struct InputFactory {
+	/// YouTube と Bandcamp の取得に使う Client
 	pub client: reqwest::Client,
+	/// 添付と直リンクの取得に使う、LAN などのアドレスを断る Client
+	pub guarded_client: GuardedClient,
 	pub refresher: Arc<dyn UrlRefresher>,
 	pub chunk: ChunkConfig,
 	/// PipeInput の起動方法。更新で環境が替わると入れ替わるため、`build` のたびに読む
@@ -153,6 +165,8 @@ impl InputFactory {
 	/// - `use_pipe` なら `watch_url` の `{id}` を動画 ID にした URL で `PipeInput` を起動する。
 	///   子の起動を伴う同期の処理のため、非同期の文脈からは `spawn_blocking` の中で呼ぶ
 	/// - そうでなければ `request.stream` から `ChunkedRequest` を作る。通信は最初の読み取りまで行わない
+	/// - 添付と直リンクの曲は PipeInput にしない。`ChunkedRequest` は、URL を `GuardedClient::check` で
+	///   確かめてから守りの Client で作る (IP の直書きの LAN のアドレスは名前の解決を通らないため)
 	///
 	/// # 引数
 	/// - `request`: 再生の要求
@@ -161,12 +175,18 @@ impl InputFactory {
 	/// 入力、失敗の記録 (曲の終わりに見る)、取り消しの口、読み取りの見張り
 	///
 	/// # エラー
-	/// `use_pipe` でなく `stream` が無い場合、`PipeInput` の起動に失敗した場合は `AudioError::Failed`
+	/// `AudioError::Failed`: `use_pipe` でなく `stream` が無い、`PipeInput` の起動に失敗した、
+	/// 添付と直リンクの曲に `use_pipe` を求められた、その URL が読めないか確認を通らない。
+	/// 確認を通らないときは要求を送らない
 	///
 	/// # 例
 	/// `let built = inputs.build(&request)?;`
 	pub fn build(&self, request: &PlayRequest) -> Result<BuiltInput, AudioError> {
+		let guarded = request.key.kind().is_user_file();
 		if request.use_pipe {
+			if guarded {
+				return Err(AudioError::Failed(MSG_NO_PIPE_FOR_DIRECT.to_owned()));
+			}
 			let url = self.watch_url.replace(VIDEO_ID_PLACEHOLDER, &request.key.0);
 			let pipe = PipeInput::spawn(&self.pipe.load(), &url, &self.job)?;
 			let failure = pipe.failure();
@@ -182,11 +202,16 @@ impl InputFactory {
 		let Some(stream) = request.stream.clone() else {
 			return Err(AudioError::Failed(format!(
 				"解決結果が無いため再生できません: {}",
-				request.key.0
+				request.key.log_label()
 			)));
 		};
+		let client = if guarded {
+			self.checked_client(&stream.url)?
+		} else {
+			self.client.clone()
+		};
 		let chunked = ChunkedRequest::new(
-			self.client.clone(),
+			client,
 			stream,
 			Arc::clone(&self.refresher),
 			self.chunk.clone(),
@@ -200,6 +225,36 @@ impl InputFactory {
 			cancel,
 			activity,
 		})
+	}
+
+	/// 添付と直リンクの URL を確かめ、取得に使う守りの Client を返す。
+	///
+	/// - 断ったときはホストと確かめの誤り (断ったアドレスを含む) だけを WARN に出す。
+	///   URL の全体は署名を含みうるため、ログにもエラーの文言にも出さない
+	///
+	/// # 引数
+	/// - `url`: 解決結果の URL
+	///
+	/// # 戻り値
+	/// 確かめを通った URL の取得に使う Client
+	///
+	/// # エラー
+	/// `AudioError::Failed`: URL が読めない、または `GuardedClient::check` を通らない
+	///
+	/// # 例
+	/// `let client = self.checked_client(&stream.url)?;`
+	fn checked_client(&self, url: &str) -> Result<reqwest::Client, AudioError> {
+		let parsed =
+			Url::parse(url).map_err(|_| AudioError::Failed(MSG_INVALID_STREAM_URL.to_owned()))?;
+		if let Err(error) = self.guarded_client.check(&parsed) {
+			tracing::warn!(
+				host = parsed.host_str().unwrap_or(""),
+				%error,
+				"音声ファイルの URL を確かめた結果、取得を断りました"
+			);
+			return Err(AudioError::Failed(MSG_BLOCKED_STREAM_URL.to_owned()));
+		}
+		Ok(self.guarded_client.prechecked_client())
 	}
 }
 

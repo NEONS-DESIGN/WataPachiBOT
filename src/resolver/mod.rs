@@ -1,6 +1,8 @@
 //! 曲の解決。Python ワーカーとの通信を扱う。
 //! - `Resolver` が上位層から見た解決の入口
 //! - 実装は `cached::CachedResolver`。SQLite のキャッシュを見てから `WorkerPool` へ渡す
+//! - 添付と直リンクは `direct::DirectResolver` が Rust の中で解決する。`routing::RoutingResolver` が
+//!   音源の種類で両者へ振り分ける
 
 use async_trait::async_trait;
 
@@ -11,6 +13,7 @@ pub mod direct;
 pub mod pool;
 pub mod process;
 pub mod protocol;
+pub mod routing;
 
 /// 動画の解決。再生経路とコマンド処理が使う。
 ///

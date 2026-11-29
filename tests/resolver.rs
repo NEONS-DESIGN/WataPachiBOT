@@ -4,24 +4,37 @@
 mod fake_worker_client;
 #[path = "support/http_client.rs"]
 mod http_client;
+#[path = "support/range_server.rs"]
+mod range_server;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use serde_json::{json, Value};
 use tempfile::TempDir;
-use watapachi_bot::config::{CacheConfig, DbConfig, PlaybackConfig};
+use twilight_model::id::Id;
+use watapachi_bot::config::{CacheConfig, DbConfig, DirectConfig, PlaybackConfig};
 use watapachi_bot::db::Database;
-use watapachi_bot::domain::{is_video_id, Priority, ResolveError, ResolveErrorCode, TrackKey};
+use watapachi_bot::domain::{
+	is_video_id, AttachmentParts, AttachmentRef, ChannelId, Priority, ResolveError,
+	ResolveErrorCode, TrackKey,
+};
+use watapachi_bot::gateway::attachments::AttachmentSource;
+use watapachi_bot::net::guard::{guarded_client, is_blocked_ip, AddressFilter};
 use watapachi_bot::resolver::cached::{
 	available_wait, normalize_query, parse_content_range_total, CachedResolver, HttpStreamLength,
 	StreamLength,
 };
+use watapachi_bot::resolver::direct::DirectResolver;
 use watapachi_bot::resolver::protocol::WorkerRequest;
+use watapachi_bot::resolver::routing::RoutingResolver;
 use watapachi_bot::resolver::Resolver;
 
 use fake_worker_client::{FakeLength, FakeWorkerClient};
+use range_server::RangeServer;
 
 /// 試験の一式。TempDir は DB ファイルのために保持する。
 struct Fixture {
@@ -830,4 +843,143 @@ async fn transient_failure_keeps_the_search_cache() {
 		f.resolver.search("q", Priority::Interactive).await.unwrap();
 		assert_eq!(f.client.requests().len(), 2);
 	}
+}
+
+/// 添付の取り直しの偽物。決まった添付を返し、取り直しの回数を数える。
+struct CountingAttachments {
+	found: AttachmentRef,
+	fetches: AtomicUsize,
+}
+
+#[async_trait]
+impl AttachmentSource for CountingAttachments {
+	async fn can_refetch(&self, _channel: ChannelId) -> bool {
+		true
+	}
+
+	async fn fetch(&self, _parts: &AttachmentParts) -> Result<AttachmentRef, ResolveError> {
+		self.fetches.fetch_add(1, Ordering::SeqCst);
+		Ok(self.found.clone())
+	}
+}
+
+/// 振り分けの試験の添付 (`discord:10/20/30`)。URL は期限の遠い CDN の形。
+fn routed_attachment() -> AttachmentRef {
+	AttachmentRef {
+		channel: Id::new(10),
+		message: Id::new(20),
+		id: Id::new(30),
+		filename: "a.mp3".to_owned(),
+		title: None,
+		content_type: Some("audio/mpeg".to_owned()),
+		size: 100,
+		url: format!(
+			"https://cdn.discordapp.com/attachments/10/20/a.mp3?ex={:x}&is=0&hm=t",
+			now() + 86_400
+		),
+		duration_secs: None,
+	}
+}
+
+#[tokio::test]
+async fn routing_sends_each_kind_to_its_resolver() {
+	let _ = rustls::crypto::ring::default_provider().install_default();
+	let f = fixture(vec![
+		resolve_reply(3600, Some(10)),
+		resolve_reply(3600, Some(10)),
+		resolve_reply(3600, Some(10)),
+		search_reply(),
+	]);
+	let mut data = vec![0u8; 500];
+	data[..3].copy_from_slice(b"ID3");
+	let server = RangeServer::start(data).await;
+	server.set_content_type(Some("audio/mpeg"));
+	let attachments = Arc::new(CountingAttachments {
+		found: routed_attachment(),
+		fetches: AtomicUsize::new(0),
+	});
+	let client = guarded_client(
+		AddressFilter::new(|ip| !ip.is_loopback() && is_blocked_ip(ip)),
+		DirectConfig::default().max_redirects,
+	)
+	.unwrap();
+	// DB と一時ディレクトリは試験の終わりまで持つ
+	let Fixture {
+		resolver: cached,
+		client: worker,
+		_db: db,
+		_dir,
+		..
+	} = f;
+	let direct = DirectResolver::new(
+		client,
+		DirectConfig::default(),
+		playback(),
+		db.handles.clone(),
+		attachments.clone(),
+	);
+	let routing = RoutingResolver::new(Arc::new(cached), Arc::new(direct));
+
+	// YouTube と Bandcamp はワーカーへ 1 件ずつ
+	routing
+		.resolve(&vid(), Priority::Interactive)
+		.await
+		.unwrap();
+	assert_eq!(worker.requests().len(), 1);
+	let bandcamp = TrackKey("https://artist.bandcamp.com/track/song".to_owned());
+	routing
+		.resolve(&bandcamp, Priority::Interactive)
+		.await
+		.unwrap();
+	assert_eq!(worker.requests().len(), 2);
+
+	// 直リンクは RangeServer へ。ワーカーへの要求は増えない
+	let direct_key = TrackKey(server.url("/a.mp3"));
+	let stream = routing
+		.resolve(&direct_key, Priority::Interactive)
+		.await
+		.unwrap();
+	assert_eq!(stream.filesize, 500);
+	assert_eq!(server.requests().len(), 1);
+	routing.refresh(&direct_key, Some("direct")).await.unwrap();
+	assert_eq!(
+		server.requests().len(),
+		2,
+		"直リンクの取り直しも RangeServer へ"
+	);
+	assert_eq!(worker.requests().len(), 2);
+
+	// 添付は Discord の取り直し役へ。resolve はキャッシュを使い、refresh は必ず取り直す
+	let attachment_key = routed_attachment().key();
+	routing
+		.resolve(&attachment_key, Priority::Interactive)
+		.await
+		.unwrap();
+	assert_eq!(attachments.fetches.load(Ordering::SeqCst), 1);
+	routing
+		.resolve(&attachment_key, Priority::Interactive)
+		.await
+		.unwrap();
+	assert_eq!(
+		attachments.fetches.load(Ordering::SeqCst),
+		1,
+		"期限の遠い添付はキャッシュを使う"
+	);
+	routing
+		.refresh(&attachment_key, Some("discord"))
+		.await
+		.unwrap();
+	assert_eq!(attachments.fetches.load(Ordering::SeqCst), 2);
+	watapachi_bot::audio::chunked::UrlRefresher::refresh(&routing, &attachment_key, "discord")
+		.await
+		.unwrap();
+	assert_eq!(attachments.fetches.load(Ordering::SeqCst), 3);
+	assert_eq!(worker.requests().len(), 2);
+
+	// YouTube の取り直しはワーカーへ、検索もワーカーへ
+	routing.refresh(&vid(), Some("251")).await.unwrap();
+	assert_eq!(worker.requests().len(), 3);
+	routing.search("q", Priority::Interactive).await.unwrap();
+	assert_eq!(worker.requests().len(), 4);
+	assert_eq!(server.requests().len(), 2);
 }

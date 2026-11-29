@@ -176,7 +176,7 @@ impl GuildActor {
 		}
 		tracing::info!(
 			guild = self.guild.get(),
-			key = %saved.item.key.0,
+			key = %saved.item.key.log_label(),
 			position_ms = saved.position_ms,
 			paused = saved.paused,
 			"再生状態を復元します"

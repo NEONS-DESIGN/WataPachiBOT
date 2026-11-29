@@ -1249,6 +1249,31 @@ async fn lookup_failure_keys_by_kind_and_code() {
 	assert!(!env.has_notice("play.completed"));
 }
 
+/// 音声ファイルの URL の `?p` の失敗は、直リンク用の文言で知らせること。
+#[tokio::test]
+async fn direct_lookup_failure_keys_by_code() {
+	use ResolveErrorCode::*;
+	let env = Env::new();
+	let cases = [
+		("a", NotAudio, "error.direct_not_audio"),
+		("b", NoRange, "error.direct_no_range"),
+		("c", Blocked, "error.direct_blocked"),
+		("d", DirectDisabled, "error.direct_disabled"),
+		("e", AttachmentGone, "error.lookup_failed"),
+		("f", NoHistoryPermission, "error.lookup_failed"),
+	];
+	for (name, code, expected) in cases {
+		let url = format!("https://files.example/{name}.mp3");
+		env.resolver
+			.set_result(&TrackKey(url.clone()), Err(worker_error(code)));
+		let before = env.count_notice(expected);
+		env.play(&url);
+		wait_until(expected, || env.count_notice(expected) == before + 1).await;
+	}
+	env.barrier().await;
+	assert!(env.queue_ids().is_empty());
+}
+
 #[tokio::test]
 async fn play_denied_by_permission_skips_connect_and_explains() {
 	let env = Env::new();

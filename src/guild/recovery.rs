@@ -34,6 +34,12 @@ pub(crate) enum SkipReason {
 	AgeRestricted,
 	/// YouTube 以外の URL など、ワーカーが受け付けない曲。
 	UnsupportedUrl,
+	/// 添付のメッセージか添付が消えている。
+	AttachmentGone,
+	/// 添付の URL の期限が切れ、取り直す権限 (メッセージ履歴を読む) が無い。
+	NoHistoryPermission,
+	/// 直リンクを再生できない (音声でない、Range に非対応、断るアドレス、設定で無効)。
+	DirectUnavailable,
 	/// やり直しの上限に達した (理由を特定しない)。取得の不調 (ワーカーの停止、通信の障害) を含む。
 	Other,
 }
@@ -41,7 +47,8 @@ pub(crate) enum SkipReason {
 impl SkipReason {
 	/// 曲そのものに原因がある飛ばしか。
 	///
-	/// - `not_found` `private` `geo_blocked` `age_restricted` `unsupported_url` は、その曲を何度取っても同じ結果になる
+	/// - `not_found` `private` `geo_blocked` `age_restricted` `unsupported_url` と、添付と直リンクの理由
+	///   (`AttachmentGone` `NoHistoryPermission` `DirectUnavailable`) は、その曲を何度取っても同じ結果になる
 	/// - `Other` は取得の不調でも起きる。続くときは曲を飛ばし続けず再生を止める (アクターの `skip_streak`)
 	///
 	/// # 戻り値
@@ -166,6 +173,9 @@ impl TrackAttempts {
 	///   `rate_limited` と同じ倍々の待ち時間の後にやり直し、その後は飛ばす。待機中の通知は求めない
 	///   (プールは起動できるワーカーが無いとすぐ `Unavailable` を返すため、すぐにやり直すとキューを使い切る)
 	/// - `unsupported_url`: やり直さずに飛ばす
+	/// - 添付と直リンクの失敗 (`attachment_gone` `no_history_permission` `direct_disabled` `not_audio`
+	///   `no_range` `blocked`): やり直さずに飛ばす。何度取っても同じ結果になり、取り直しは Discord や
+	///   相手のサーバーへの要求を増やすだけのため
 	/// - やり直しの回数は `internal`、`rate_limited`、一時的な失敗で共通に数える。
 	///   回数を使い切ったときの失敗が `rate_limited` なら止め、それ以外なら飛ばす
 	///
@@ -208,14 +218,7 @@ impl TrackAttempts {
 		};
 		let retryable = matches!(
 			code,
-			ResolveErrorCode::Internal
-				| ResolveErrorCode::AttachmentGone
-				| ResolveErrorCode::NoHistoryPermission
-				| ResolveErrorCode::DirectDisabled
-				| ResolveErrorCode::NotAudio
-				| ResolveErrorCode::NoRange
-				| ResolveErrorCode::Blocked
-				| ResolveErrorCode::RateLimited
+			ResolveErrorCode::Internal | ResolveErrorCode::RateLimited
 		);
 		if retryable && self.resolve_retries >= policy.max_retries {
 			return match code {
@@ -229,13 +232,15 @@ impl TrackAttempts {
 			ResolveErrorCode::GeoBlocked => ResolveAction::Skip(SkipReason::GeoBlocked),
 			ResolveErrorCode::AgeRestricted => ResolveAction::Skip(SkipReason::AgeRestricted),
 			ResolveErrorCode::UnsupportedUrl => ResolveAction::Skip(SkipReason::UnsupportedUrl),
-			ResolveErrorCode::Internal
-			| ResolveErrorCode::AttachmentGone
-			| ResolveErrorCode::NoHistoryPermission
-			| ResolveErrorCode::DirectDisabled
+			ResolveErrorCode::AttachmentGone => ResolveAction::Skip(SkipReason::AttachmentGone),
+			ResolveErrorCode::NoHistoryPermission => {
+				ResolveAction::Skip(SkipReason::NoHistoryPermission)
+			}
+			ResolveErrorCode::DirectDisabled
 			| ResolveErrorCode::NotAudio
 			| ResolveErrorCode::NoRange
-			| ResolveErrorCode::Blocked => {
+			| ResolveErrorCode::Blocked => ResolveAction::Skip(SkipReason::DirectUnavailable),
+			ResolveErrorCode::Internal => {
 				self.resolve_retries += 1;
 				ResolveAction::RetryNow
 			}
@@ -481,6 +486,46 @@ mod tests {
 			a.on_resolve_error(&worker(ResolveErrorCode::Internal), &p, now),
 			ResolveAction::Skip(SkipReason::Other)
 		);
+	}
+
+	#[test]
+	fn attachment_and_direct_errors_skip_without_retry() {
+		let p = policy();
+		let now = Instant::now();
+		for (code, reason) in [
+			(ResolveErrorCode::AttachmentGone, SkipReason::AttachmentGone),
+			(
+				ResolveErrorCode::NoHistoryPermission,
+				SkipReason::NoHistoryPermission,
+			),
+			(
+				ResolveErrorCode::DirectDisabled,
+				SkipReason::DirectUnavailable,
+			),
+			(ResolveErrorCode::NotAudio, SkipReason::DirectUnavailable),
+			(ResolveErrorCode::NoRange, SkipReason::DirectUnavailable),
+			(ResolveErrorCode::Blocked, SkipReason::DirectUnavailable),
+		] {
+			// 最初の失敗で飛ばし、やり直しの回数を使わない
+			let mut a = TrackAttempts::default();
+			assert_eq!(
+				a.on_resolve_error(&worker(code), &p, now),
+				ResolveAction::Skip(reason),
+				"{code:?}"
+			);
+			assert_eq!(a.resolve_retries, 0, "{code:?}");
+			assert!(reason.is_track_specific(), "{reason:?}");
+			// やり直しの回数を使い切った後でも、理由付きで飛ばす (理由を Other にしない)
+			let mut used = TrackAttempts::default();
+			for _ in 0..p.max_retries {
+				used.on_resolve_error(&worker(ResolveErrorCode::Internal), &p, now);
+			}
+			assert_eq!(
+				used.on_resolve_error(&worker(code), &p, now),
+				ResolveAction::Skip(reason),
+				"{code:?}"
+			);
+		}
 	}
 
 	#[test]

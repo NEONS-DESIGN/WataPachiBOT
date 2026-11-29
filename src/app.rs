@@ -57,6 +57,7 @@ use crate::audio::pipe::PipeSpec;
 use crate::audio::songbird_backend::{InputFactory, SongbirdBackend};
 use crate::config::Config;
 use crate::db::{settings, Database};
+use crate::gateway::attachments::{AttachmentSource, DiscordAttachments};
 use crate::gateway::dispatcher::{Dispatcher, DispatcherParts};
 use crate::gateway::notifier::DiscordNotifier;
 use crate::gateway::shard::{new_cache, presence, run_shard, ShardExit, INTENTS};
@@ -66,11 +67,14 @@ use crate::guild::registry::{ActorDeps, GuildRegistry};
 use crate::lang::GuildLangs;
 use crate::logging::{self, LogGuard};
 use crate::messages::MessageCatalog;
+use crate::net::guard::{guarded_client, AddressFilter};
 use crate::platform::job::Job;
 use crate::platform::single_instance::{SingleInstance, SingleInstanceError, MUTEX_NAME};
 use crate::platform::stop_request::{StopListener, STOP_EVENT_NAME};
 use crate::resolver::cached::{CachedResolver, HttpStreamLength};
+use crate::resolver::direct::DirectResolver;
 use crate::resolver::pool::{WorkerClient, WorkerPool};
+use crate::resolver::routing::RoutingResolver;
 use crate::resolver::Resolver;
 use crate::scheduler::{self, SchedulerDeps};
 
@@ -397,6 +401,9 @@ struct Connected {
 
 /// Discord に接続し、再生と振り分けの部品を作って Shard の受信を始める (起動順の 8〜9)。
 ///
+/// - 解決は `RoutingResolver` が音源の種類で振り分ける。YouTube と Bandcamp は `CachedResolver`、
+///   添付と直リンクは `DirectResolver` (LAN などのアドレスを断る Client と、添付を取り直す `DiscordAttachments`)
+///
 /// # 引数
 /// - `token`: Discord のトークン
 /// - `config`: 設定
@@ -410,7 +417,8 @@ struct Connected {
 /// 終了の順序で止める部品
 ///
 /// # エラー
-/// HTTP クライアントを作れない、言語の設定を DB から読めない、Bot 自身の利用者情報を上限時間内に得られない
+/// HTTP クライアント (守りの Client を含む) を作れない、言語の設定を DB から読めない、
+/// Bot 自身の利用者情報を上限時間内に得られない
 ///
 /// # 例
 /// `let connected = connect(&token, &config, &catalog, &job, &database, &pool, &pipe).await?;`
@@ -441,13 +449,16 @@ async fn connect(
 		media_http.clone(),
 		Duration::from_secs(config.playback.chunk_fetch_timeout_secs),
 	);
-	let resolver = Arc::new(CachedResolver::new(
+	let cached = Arc::new(CachedResolver::new(
 		Arc::clone(pool) as Arc<dyn WorkerClient>,
 		database.handles.clone(),
 		Arc::new(length),
 		config.cache.clone(),
 		config.playback.clone(),
 	));
+	// 添付と直リンクの確かめと取得で 1 つを共有する。断る範囲は本番のフィルタに固定する (設定で外せない)
+	let guarded = guarded_client(AddressFilter::production(), config.direct.max_redirects)
+		.context("音声ファイルの取得に使う HTTP クライアントを作れません")?;
 
 	let http = Arc::new(Client::new(token.to_owned()));
 	let current_user = async {
@@ -480,8 +491,24 @@ async fn connect(
 	));
 	let cache = Arc::new(new_cache());
 
+	let attachments = Arc::new(DiscordAttachments::new(
+		Arc::clone(&http),
+		Arc::clone(&cache),
+		bot_id,
+		Duration::from_secs(config.direct.discord_fetch_timeout_secs),
+	));
+	let direct = Arc::new(DirectResolver::new(
+		guarded.clone(),
+		config.direct.clone(),
+		config.playback.clone(),
+		database.handles.clone(),
+		attachments as Arc<dyn AttachmentSource>,
+	));
+	let resolver = Arc::new(RoutingResolver::new(cached, direct));
+
 	let inputs = Arc::new(InputFactory {
 		client: media_http,
+		guarded_client: guarded,
 		refresher: Arc::clone(&resolver) as Arc<dyn UrlRefresher>,
 		chunk: ChunkConfig::from_config(config),
 		pipe: Arc::clone(pipe),

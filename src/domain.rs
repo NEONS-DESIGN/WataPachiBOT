@@ -69,6 +69,22 @@ pub enum TrackKind {
 	Direct,
 }
 
+impl TrackKind {
+	/// 利用者の渡したファイル (Discord の添付と音声ファイルの直リンク) か。
+	///
+	/// - このファイルはワーカーと yt-dlp を通さず (PipeInput にしない)、LAN などのアドレスを断る
+	///   Client で取得する
+	///
+	/// # 戻り値
+	/// `Attachment` と `Direct` なら true
+	///
+	/// # 例
+	/// `assert!(TrackKind::Direct.is_user_file());`
+	pub fn is_user_file(self) -> bool {
+		matches!(self, Self::Attachment | Self::Direct)
+	}
+}
+
 /// 添付ファイルの識別子を分けた中身。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttachmentParts {

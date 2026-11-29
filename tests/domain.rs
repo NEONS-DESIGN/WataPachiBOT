@@ -28,6 +28,14 @@ fn kind_is_decided_by_the_shape() {
 }
 
 #[test]
+fn only_attachments_and_direct_links_are_user_files() {
+	assert!(TrackKind::Attachment.is_user_file());
+	assert!(TrackKind::Direct.is_user_file());
+	assert!(!TrackKind::YouTube.is_user_file());
+	assert!(!TrackKind::Bandcamp.is_user_file());
+}
+
+#[test]
 fn attachment_key_round_trips() {
 	let key = TrackKey::attachment(Id::new(10), Id::new(20), Id::new(30));
 	assert_eq!(key.0, "discord:10/20/30");

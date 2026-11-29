@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use actor_env::*;
 use fake_audio::{AudioCall, AudioOp, FakeAudio};
+use twilight_model::id::Id;
 use watapachi_bot::audio::access::{AccessVerdict, Denial};
 use watapachi_bot::audio::backend::{
 	AudioError, AudioEvent, DisconnectKind, PlayRequest, VoiceHealth,
@@ -1312,4 +1313,155 @@ async fn rejoin_denied_uses_rejoin_failed() {
 	assert_left_keeping_queue(&env, &[a.clone(), b.clone()]);
 	assert!(!env.has_notice("error.voice_full"));
 	assert_eq!(connects(&env.audio), 1);
+}
+
+/// 試験の添付の識別子 (`discord:10/20/<n>`)。
+fn attachment_key(n: u64) -> TrackKey {
+	TrackKey::attachment(Id::new(10), Id::new(20), Id::new(n))
+}
+
+/// 試験の音声ファイルの直リンクの識別子。
+fn direct_key(name: &str) -> TrackKey {
+	TrackKey(format!("https://files.example/{name}.mp3"))
+}
+
+/// 消えた添付は、理由を曲名付きで知らせて飛ばし、次の曲を鳴らすこと。やり直さない。
+#[tokio::test]
+async fn gone_attachment_is_skipped_and_the_next_track_plays() {
+	let env = Env::new();
+	let (a, b) = (attachment_key(1), vid('b'));
+	env.set_playlist(&[&a, &b]);
+	env.resolver
+		.set_result(&a, Err(worker_error(ResolveErrorCode::AttachmentGone)));
+
+	env.play(PLAYLIST_URL);
+	wait_until("2 曲目の再生", || started(&env.audio, &b)).await;
+	env.barrier().await;
+
+	assert_eq!(titles_of(&env, "error.attachment_gone"), vec![title(&a)]);
+	assert_eq!(env.resolver.resolve_count(&a), 1, "やり直さない");
+	assert!(!started(&env.audio, &a));
+	assert!(!env.has_notice("error.track_skipped"));
+	assert_eq!(plays(&env.audio), vec![expected_request(&env, &b)]);
+}
+
+/// ループ中に、取り直す権限の無い添付が `skip_streak_limit` を超えて続いても、再生を止めないこと。
+#[tokio::test]
+async fn expired_attachments_without_permission_do_not_halt_the_loop() {
+	let env = Env::new();
+	env.write(|c| settings::set_loop(c, guild(), true)).await;
+	let count = u64::from(env.config.playback.skip_streak_limit) + 1;
+	let expired: Vec<TrackKey> = (1..=count).map(attachment_key).collect();
+	let b = vid('b');
+	let mut entries: Vec<&TrackKey> = expired.iter().collect();
+	entries.push(&b);
+	env.set_playlist(&entries);
+	for key in &expired {
+		env.resolver.set_result(
+			key,
+			Err(worker_error(ResolveErrorCode::NoHistoryPermission)),
+		);
+	}
+
+	env.play(PLAYLIST_URL);
+	wait_until("最後の曲の再生", || started(&env.audio, &b)).await;
+	env.barrier().await;
+
+	assert_eq!(
+		titles_of(&env, "error.attachment_expired_no_permission"),
+		expired.iter().map(title).collect::<Vec<_>>()
+	);
+	assert!(!env.has_notice("error.fetch_stopped"), "再生を止めない");
+	assert!(!disconnected(&env.audio));
+	for key in &expired {
+		assert_eq!(env.resolver.resolve_count(key), 1, "やり直さない");
+	}
+}
+
+/// 直リンクの曲の 2 回目の失敗では PipeInput を使わずに飛ばすこと。
+#[tokio::test]
+async fn direct_track_failures_never_use_the_pipe() {
+	let env = Env::new();
+	let (d, b) = (direct_key("song"), vid('b'));
+	env.set_playlist(&[&d, &b]);
+	env.play(PLAYLIST_URL);
+	wait_until("1 曲目の再生", || started(&env.audio, &d)).await;
+	env.barrier().await;
+
+	fail_track(&env, &d).await;
+	wait_until("1 回目の再開", || {
+		plays(&env.audio).iter().filter(|r| r.key == d).count() == 2
+	})
+	.await;
+	env.barrier().await;
+	fail_track(&env, &d).await;
+	wait_until("2 曲目の再生", || started(&env.audio, &b)).await;
+	env.barrier().await;
+
+	assert!(!env.has_notice("play.pipe_fallback"));
+	assert!(
+		plays(&env.audio).iter().all(|r| !r.use_pipe),
+		"PipeInput の再生を頼まない"
+	);
+	assert_eq!(plays(&env.audio).iter().filter(|r| r.key == d).count(), 2);
+	assert_eq!(titles_of(&env, "error.track_skipped"), vec![title(&d)]);
+}
+
+/// 添付の曲の 2 回目の失敗でも PipeInput を使わずに飛ばすこと。
+#[tokio::test]
+async fn attachment_track_failures_never_use_the_pipe() {
+	let env = Env::new();
+	let (a, b) = (attachment_key(7), vid('b'));
+	env.set_playlist(&[&a, &b]);
+	env.play(PLAYLIST_URL);
+	wait_until("1 曲目の再生", || started(&env.audio, &a)).await;
+	env.barrier().await;
+
+	fail_track(&env, &a).await;
+	wait_until("1 回目の再開", || {
+		plays(&env.audio).iter().filter(|r| r.key == a).count() == 2
+	})
+	.await;
+	env.barrier().await;
+	fail_track(&env, &a).await;
+	wait_until("2 曲目の再生", || started(&env.audio, &b)).await;
+	env.barrier().await;
+
+	assert!(!env.has_notice("play.pipe_fallback"));
+	assert!(plays(&env.audio).iter().all(|r| !r.use_pipe));
+	assert_eq!(titles_of(&env, "error.track_skipped"), vec![title(&a)]);
+}
+
+/// 直リンクの解決の失敗 (音声でない、Range に非対応、断るアドレス、無効) は、やり直さずに
+/// `error.direct_skipped` を曲名付きで知らせて飛ばすこと。
+#[tokio::test]
+async fn direct_resolve_failures_skip_without_retry() {
+	let env = Env::new();
+	let cases = [
+		(direct_key("a"), ResolveErrorCode::NotAudio),
+		(direct_key("b"), ResolveErrorCode::NoRange),
+		(direct_key("c"), ResolveErrorCode::Blocked),
+		(direct_key("d"), ResolveErrorCode::DirectDisabled),
+	];
+	let last = vid('e');
+	let mut entries: Vec<&TrackKey> = cases.iter().map(|(key, _)| key).collect();
+	entries.push(&last);
+	env.set_playlist(&entries);
+	for (key, code) in &cases {
+		env.resolver.set_result(key, Err(worker_error(*code)));
+	}
+
+	env.play(PLAYLIST_URL);
+	wait_until("最後の曲の再生", || started(&env.audio, &last)).await;
+	env.barrier().await;
+
+	assert_eq!(
+		titles_of(&env, "error.direct_skipped"),
+		cases.iter().map(|(key, _)| title(key)).collect::<Vec<_>>()
+	);
+	for (key, code) in &cases {
+		assert_eq!(env.resolver.resolve_count(key), 1, "{code:?}");
+	}
+	assert!(!env.has_notice("error.track_skipped"));
+	assert!(!env.has_notice("error.fetch_stopped"));
 }

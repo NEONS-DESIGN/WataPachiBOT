@@ -68,6 +68,13 @@ pub(super) mod keys {
 	pub const VIDEO_PRIVATE: &str = "error.video_private";
 	pub const VIDEO_GEO_BLOCKED: &str = "error.video_geo_blocked";
 	pub const VIDEO_AGE_RESTRICTED: &str = "error.video_age_restricted";
+	pub const ATTACHMENT_GONE: &str = "error.attachment_gone";
+	pub const ATTACHMENT_EXPIRED_NO_PERMISSION: &str = "error.attachment_expired_no_permission";
+	pub const DIRECT_SKIPPED: &str = "error.direct_skipped";
+	pub const DIRECT_NOT_AUDIO: &str = "error.direct_not_audio";
+	pub const DIRECT_NO_RANGE: &str = "error.direct_no_range";
+	pub const DIRECT_BLOCKED: &str = "error.direct_blocked";
+	pub const DIRECT_DISABLED: &str = "error.direct_disabled";
 	pub const REJOIN_LIMIT: &str = "error.rejoin_limit";
 	pub const REJOIN_FAILED: &str = "error.rejoin_failed";
 	pub const FETCH_STOPPED: &str = "error.fetch_stopped";
@@ -234,9 +241,11 @@ fn permission_key(permission: VoicePermission) -> &'static str {
 /// - 利用者側の原因 (見つからない、非公開、地域制限、年齢制限、対応外の URL) は理由の文言
 ///   - 見つからないときは、検索語なら検索用、プレイリストならプレイリスト用の文言
 ///   - プレイリストの非公開も、プレイリスト用の文言
+/// - 直リンクの失敗は理由ごとの `error.direct_*` (音声でない、Range に非対応、断るアドレス、設定で無効)
 /// - プールの一時停止 (`Paused`) と YouTube の利用制限 (`rate_limited`) は `error.rate_limited_lookup`
 /// - タイムアウトは `error.lookup_timeout`
-/// - それ以外 (`internal`、ワーカーの終了、ワーカーが無い) は `error.lookup_failed`
+/// - それ以外 (`internal`、ワーカーの終了、ワーカーが無い) は `error.lookup_failed`。
+///   添付の失敗 (`attachment_gone`、`no_history_permission`) も、`?p` の受け付けでは起きないため同じ
 ///
 /// # 引数
 /// - `error`: 問い合わせのエラー
@@ -267,15 +276,14 @@ pub(super) fn lookup_failure_key(error: &ResolveError, kind: LookupKind) -> &'st
 		(ResolveErrorCode::AgeRestricted, _) => keys::LOOKUP_AGE_RESTRICTED,
 		(ResolveErrorCode::UnsupportedUrl, _) => keys::UNSUPPORTED_URL,
 		(ResolveErrorCode::RateLimited, _) => keys::RATE_LIMITED_LOOKUP,
-		// 添付と直リンクの専用の文面は後で割り当てる。それまでは Internal と同じ
+		(ResolveErrorCode::NotAudio, _) => keys::DIRECT_NOT_AUDIO,
+		(ResolveErrorCode::NoRange, _) => keys::DIRECT_NO_RANGE,
+		(ResolveErrorCode::Blocked, _) => keys::DIRECT_BLOCKED,
+		(ResolveErrorCode::DirectDisabled, _) => keys::DIRECT_DISABLED,
 		(
 			ResolveErrorCode::Internal
 			| ResolveErrorCode::AttachmentGone
-			| ResolveErrorCode::NoHistoryPermission
-			| ResolveErrorCode::DirectDisabled
-			| ResolveErrorCode::NotAudio
-			| ResolveErrorCode::NoRange
-			| ResolveErrorCode::Blocked,
+			| ResolveErrorCode::NoHistoryPermission,
 			_,
 		) => keys::LOOKUP_FAILED,
 	}

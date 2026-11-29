@@ -1080,7 +1080,7 @@ impl GuildActor {
 	async fn play_stream(&mut self, stream: ResolvedStream) -> Next {
 		// 検索やプレイリストで入った曲は、解決して初めてライブ配信と分かる。曲に固有の理由として飛ばす
 		if stream.is_live {
-			tracing::info!(guild = self.guild.get(), key = %stream.key.0, "ライブ配信のため飛ばします");
+			tracing::info!(guild = self.guild.get(), key = %stream.key.log_label(), "ライブ配信のため飛ばします");
 			return self.skip_or_halt(keys::LIVE_SKIPPED, true).await;
 		}
 		let volume = self.settings().await.volume;
@@ -1340,7 +1340,7 @@ impl GuildActor {
 			}
 		}
 		if let Err(error) = &result {
-			tracing::warn!(guild = self.guild.get(), key = %key.0, %error, "先読みに失敗しました");
+			tracing::warn!(guild = self.guild.get(), key = %key.log_label(), %error, "先読みに失敗しました");
 		}
 		let succeeded = result.is_ok();
 		self.prefetch.complete(key.clone(), result);
@@ -1480,7 +1480,7 @@ impl GuildActor {
 		if !self.prefetch.begin_early(&key) {
 			return;
 		}
-		tracing::debug!(guild = self.guild.get(), key = %key.0, "接続を待つ間に解決を始めます");
+		tracing::debug!(guild = self.guild.get(), key = %key.log_label(), "接続を待つ間に解決を始めます");
 		let resolver = self.deps.resolver.clone();
 		let session = self.session;
 		let kind = TaskKind::Prefetch {

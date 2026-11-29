@@ -111,7 +111,7 @@ fn ready_at_ms(available_at: Option<i64>, wait_max: Duration) -> i64 {
 	available_at.saturating_mul(1000).min(cap)
 }
 
-/// 入力の中から URL を取り直す手段。実装は `CachedResolver`。
+/// 入力の中から URL を取り直す手段。実装は `CachedResolver` と、音源の種類で振り分ける `RoutingResolver`。
 ///
 /// 呼び出し方:
 /// ```ignore
@@ -555,7 +555,7 @@ impl Fetcher {
 				ready_at_ms: ready,
 			})));
 			tracing::info!(
-				key = %self.key.0,
+				key = %self.key.log_label(),
 				wait_ms = ready.saturating_sub(now_millis()),
 				"取り直した URL は available_at まで使えないため、それまで今の URL を使います"
 			);
@@ -564,7 +564,7 @@ impl Fetcher {
 		self.pending_source.store(None);
 		self.source.store(Arc::new(source));
 		self.ready_at_ms.store(ready, Ordering::Relaxed);
-		tracing::info!(key = %self.key.0, "ストリームの URL を取り直しました");
+		tracing::info!(key = %self.key.log_label(), "ストリームの URL を取り直しました");
 		Ok(())
 	}
 
@@ -594,7 +594,7 @@ impl Fetcher {
 		};
 		self.source.store(Arc::clone(&taken.source));
 		self.ready_at_ms.store(taken.ready_at_ms, Ordering::Relaxed);
-		tracing::info!(key = %self.key.0, "預けていた URL に差し替えました");
+		tracing::info!(key = %self.key.log_label(), "預けていた URL に差し替えました");
 	}
 
 	/// `available_at` (を上限で抑えた時刻) まで待つ。過ぎていれば何もしない。
@@ -616,7 +616,7 @@ impl Fetcher {
 		if wait_ms == 0 {
 			return;
 		}
-		tracing::info!(key = %self.key.0, wait_ms, "available_at まで待ちます");
+		tracing::info!(key = %self.key.log_label(), wait_ms, "available_at まで待ちます");
 		sleep(Duration::from_millis(wait_ms)).await;
 	}
 
@@ -752,7 +752,7 @@ impl Fetcher {
 					if now_secs() >= expires_at {
 						return Err(error);
 					}
-					tracing::warn!(key = %self.key.0, %error, "期限前の URL の取り直しに失敗しました。今の URL を使い続けます");
+					tracing::warn!(key = %self.key.log_label(), %error, "期限前の URL の取り直しに失敗しました。今の URL を使い続けます");
 				}
 			}
 			self.promote_pending_source();
@@ -760,14 +760,14 @@ impl Fetcher {
 			match self.fetch_once(start, end).await {
 				Ok(data) => return Ok(data),
 				Err(ChunkError::Forbidden) => {
-					tracing::warn!(key = %self.key.0, start, "403 を受けました");
+					tracing::warn!(key = %self.key.log_label(), start, "403 を受けました");
 					if !is_last {
 						self.refresh(false).await?;
 					}
 					last_error = ChunkError::Forbidden;
 				}
 				Err(error) => {
-					tracing::warn!(key = %self.key.0, start, attempt, %error, "チャンクの取得に失敗しました");
+					tracing::warn!(key = %self.key.log_label(), start, attempt, %error, "チャンクの取得に失敗しました");
 					if !error.is_transient() {
 						return Err(error);
 					}
@@ -878,9 +878,9 @@ impl ChunkedStream {
 	/// `return Poll::Ready(Err(this.fail(error)));`
 	fn fail(&self, error: ChunkError) -> IoError {
 		if matches!(error, ChunkError::Cancelled) {
-			tracing::debug!(key = %self.fetcher.key.0, pos = self.pos, "取り消したチャンク入力の読み取りを終えます");
+			tracing::debug!(key = %self.fetcher.key.log_label(), pos = self.pos, "取り消したチャンク入力の読み取りを終えます");
 		} else {
-			tracing::error!(key = %self.fetcher.key.0, pos = self.pos, %error, "チャンク入力の読み取りに失敗しました");
+			tracing::error!(key = %self.fetcher.key.log_label(), pos = self.pos, %error, "チャンク入力の読み取りに失敗しました");
 			self.fetcher.failure.record(error.clone());
 		}
 		IoError::other(error)
@@ -958,7 +958,7 @@ impl AsyncRead for ChunkedStream {
 						}
 						Err(error) if prefetch && error.is_recoverable() => {
 							// pending を空にしたため、次の周回で先読みでない取得を始める
-							tracing::warn!(key = %this.fetcher.key.0, start, %error, "先読みが失敗していたため取り直します");
+							tracing::warn!(key = %this.fetcher.key.log_label(), start, %error, "先読みが失敗していたため取り直します");
 						}
 						Err(error) => return Poll::Ready(Err(this.fail(error))),
 					}
@@ -1129,7 +1129,7 @@ impl Compose for ChunkedRequest {
 		&mut self,
 	) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
 		if self.fetcher.filesize == 0 {
-			tracing::error!(key = %self.fetcher.key.0, "全長 0 のストリームは再生できません");
+			tracing::error!(key = %self.fetcher.key.log_label(), "全長 0 のストリームは再生できません");
 			self.fetcher.failure.record(ChunkError::Empty);
 			return Err(AudioStreamError::Fail(Box::new(ChunkError::Empty)));
 		}

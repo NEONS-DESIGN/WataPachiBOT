@@ -145,6 +145,9 @@ fn skip_notice(reason: SkipReason) -> &'static str {
 		SkipReason::Private => keys::VIDEO_PRIVATE,
 		SkipReason::GeoBlocked => keys::VIDEO_GEO_BLOCKED,
 		SkipReason::AgeRestricted => keys::VIDEO_AGE_RESTRICTED,
+		SkipReason::AttachmentGone => keys::ATTACHMENT_GONE,
+		SkipReason::NoHistoryPermission => keys::ATTACHMENT_EXPIRED_NO_PERMISSION,
+		SkipReason::DirectUnavailable => keys::DIRECT_SKIPPED,
 		SkipReason::UnsupportedUrl | SkipReason::Other => keys::TRACK_SKIPPED,
 	}
 }
@@ -196,6 +199,8 @@ impl GuildActor {
 	///   プールの一時停止 (`Paused`) は回数を使わずに `retry_at` まで待つ (通知は `rate_limited` と共通で 1 回)。
 	///   タイムアウト、ワーカーの停止や不在は、通知せずに待ってからやり直す
 	/// - やり直しの上限、またはやり直さない失敗なら、理由を添えて曲を飛ばす。
+	///   添付と直リンクの失敗 (消えた添付、取り直す権限が無い添付、再生できない直リンク) は、
+	///   やり直さずに理由ごとの文言で飛ばす
 	///   曲に固有でない理由の飛ばしが続いていれば、飛ばさずに再生を止める (`skip_or_halt`)
 	/// - `rate_limited` で上限に達したら、飛ばさずに再生を止めて `error.rate_limited_stopped` を 1 回送る。
 	///   `skip_streak` は数えない
@@ -222,7 +227,7 @@ impl GuildActor {
 		let key = current.item.key.clone();
 		let title = current.item.title.clone();
 		let generation = current.generation;
-		tracing::warn!(guild = self.guild.get(), key = %key.0, %error, ?action, "曲を解決できません");
+		tracing::warn!(guild = self.guild.get(), key = %key.log_label(), %error, ?action, "曲を解決できません");
 		match action {
 			ResolveAction::RetryNow => {
 				self.spawn_resolve(key);
@@ -239,7 +244,7 @@ impl GuildActor {
 				if reason == SkipReason::AgeRestricted {
 					tracing::warn!(
 						guild = self.guild.get(),
-						key = %key.0,
+						key = %key.log_label(),
 						"年齢制限の動画を再生できません。worker.cookies_browser の Cookie を確認してください"
 					);
 				}
@@ -354,7 +359,8 @@ impl GuildActor {
 	///
 	/// - 今の曲でなければ無視する
 	/// - 1 回目: 今の位置 (音声から得られなければ見積もり) を覚え、同じ形式で取り直して再開する
-	/// - 2 回目: PipeInput で先頭から再生し直し、その旨を通知する
+	/// - 2 回目: PipeInput で先頭から再生し直し、その旨を通知する。
+	///   添付と直リンクの曲は PipeInput にせず (yt-dlp に利用者の URL を渡さない)、3 回目と同じく飛ばす
 	/// - 3 回目: 曲を飛ばして通知し、次の曲へ進む。曲に固有でない飛ばしとして数え、
 	///   続いていれば飛ばさずに再生を止める (`skip_or_halt`)
 	///
@@ -379,7 +385,10 @@ impl GuildActor {
 			);
 			return;
 		};
-		let step = current.attempts.on_track_failed();
+		let step = match current.attempts.on_track_failed() {
+			FailureStep::Pipe if current.item.key.kind().is_user_file() => FailureStep::Skip,
+			step => step,
+		};
 		let title = current.item.title.clone();
 		tracing::warn!(guild = self.guild.get(), %error, ?step, "再生中の曲が失敗しました");
 		match step {

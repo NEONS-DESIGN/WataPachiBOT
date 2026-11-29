@@ -546,8 +546,6 @@ impl GuardedClient {
 	///
 	/// # 例
 	/// `let http = client.prechecked_client();`
-	// 直リンクの取得の部品から使う。使う側ができるまでの未使用の警告を抑える
-	#[allow(dead_code)]
 	pub(crate) fn prechecked_client(&self) -> reqwest::Client {
 		self.inner.clone()
 	}
