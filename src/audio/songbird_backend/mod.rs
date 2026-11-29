@@ -1,7 +1,8 @@
 //! Songbird による `AudioBackend` の実装。
 //!
 //! - 接続は `Songbird::join` で作り、`VoiceSession` の操作は `Call` と `TrackHandle` へ委ねる
-//! - 入力は `InputFactory` が作る。通常は `ChunkedRequest`、`use_pipe` なら `PipeInput`
+//! - 入力は `InputFactory` が作る。通常は `ChunkedRequest`、断片の目録を持つ SoundCloud の曲は `HlsRequest`、
+//!   `use_pipe` なら `PipeInput`
 //! - 添付と直リンクの曲は、LAN などのアドレスを断る Client (`GuardedClient`) で取得し、PipeInput にしない
 //! - Songbird の呼び出しはすべて `tokio::time::timeout` で包み、超えたら `AudioError::Timeout` を返す。
 //!   上限は `VoiceLimits` (アクターの外側の上限と同じ出どころ) の `call` と `join` を使う
@@ -60,11 +61,12 @@ use crate::audio::backend::{
 	VoiceSession,
 };
 use crate::audio::chunked::{ChunkCancel, ChunkConfig, ChunkFailure, ChunkedRequest, UrlRefresher};
+use crate::audio::hls::{HlsIndex, HlsRefreshConfig, HlsRequest};
 use crate::audio::limits::VoiceLimits;
 use crate::audio::pipe::{PipeCancel, PipeInput, PipeSpec};
 use crate::audio::watch::ReadActivity;
 use crate::config::VoiceConfig;
-use crate::domain::{ChannelId, GuildId, TrackKind};
+use crate::domain::{ChannelId, GuildId, ResolvedStream, TrackKind};
 use crate::guild::message::GuildMessage;
 use crate::net::guard::GuardedClient;
 use crate::platform::job::Job;
@@ -150,8 +152,12 @@ pub struct InputFactory {
 	pub client: reqwest::Client,
 	/// 添付と直リンクの取得に使う、LAN などのアドレスを断る Client
 	pub guarded_client: GuardedClient,
+	/// SoundCloud の一覧と断片の取得に使う、転送をたどらない Client
+	pub hls_client: reqwest::Client,
 	pub refresher: Arc<dyn UrlRefresher>,
 	pub chunk: ChunkConfig,
+	/// SoundCloud の一覧の取り直しの設定 (許可のホスト、断片の数の上限、上限時間)
+	pub hls: HlsRefreshConfig,
 	/// PipeInput の起動方法。更新で環境が替わると入れ替わるため、`build` のたびに読む
 	pub pipe: Arc<ArcSwap<PipeSpec>>,
 	pub job: Arc<Job>,
@@ -162,8 +168,11 @@ pub struct InputFactory {
 impl InputFactory {
 	/// 要求から Songbird の入力を作る。
 	///
-	/// - `use_pipe` なら `watch_url` の `{id}` を動画 ID にした URL で `PipeInput` を起動する。
+	/// - `use_pipe` なら `PipeInput` を起動する。URL は、YouTube は `watch_url` の `{id}` を動画 ID にしたもの、
+	///   SoundCloud と Bandcamp は識別子の URL そのもの (SoundCloud はページの形も番号の形も yt-dlp が扱う)。
 	///   子の起動を伴う同期の処理のため、非同期の文脈からは `spawn_blocking` の中で呼ぶ
+	/// - 解決結果が断片の目録 (`hls`) を持てば、`HlsRequest` を SoundCloud 用の Client (`hls_client`) で作る。
+	///   音声の層からは `ChunkedRequest` と同じに見える (取り消しは `InputCancel::Chunk`)
 	/// - そうでなければ `request.stream` から `ChunkedRequest` を作る。通信は最初の読み取りまで行わない
 	/// - 添付と直リンクの曲は PipeInput にしない。`ChunkedRequest` は、URL を `GuardedClient::check` で
 	///   確かめてから守りの Client で作る (IP の直書きの LAN のアドレスは名前の解決を通らないため)
@@ -187,7 +196,7 @@ impl InputFactory {
 			if guarded {
 				return Err(AudioError::Failed(MSG_NO_PIPE_FOR_DIRECT.to_owned()));
 			}
-			// YouTube は watch_url の {id} を置き換え、Bandcamp は曲のページの URL そのもの
+			// YouTube は watch_url の {id} を置き換え、SoundCloud と Bandcamp は識別子の URL そのもの
 			let url = match request.key.kind() {
 				TrackKind::YouTube => self.watch_url.replace(VIDEO_ID_PLACEHOLDER, &request.key.0),
 				_ => request.key.0.clone(),
@@ -209,6 +218,10 @@ impl InputFactory {
 				request.key.log_label()
 			)));
 		};
+		// 添付と直リンクの曲は目録を持たない (SoundCloud の解決だけが作る)。持っていても守りの道を通す
+		if let (false, Some(index)) = (guarded, stream.hls.clone()) {
+			return Ok(self.build_hls(stream, index));
+		}
 		let client = if guarded {
 			self.checked_client(&stream.url)?
 		} else {
@@ -229,6 +242,40 @@ impl InputFactory {
 			cancel,
 			activity,
 		})
+	}
+
+	/// 断片の目録から `HlsRequest` の入力を作る。通信は最初の中身の読み取りまで行わない。
+	///
+	/// - 取得は転送をたどらない `hls_client` で行う (許可の外のホストへ要求を送らないため)
+	/// - 取り直しは `refresher` と `hls` の設定で行う
+	///
+	/// # 引数
+	/// - `stream`: 解決結果 (取り直しに識別子と形式を使う)
+	/// - `index`: 解決結果の断片の目録
+	///
+	/// # 戻り値
+	/// 入力、失敗の記録、取り消しの口 (`InputCancel::Chunk`)、読み取りの見張り
+	///
+	/// # 例
+	/// `return Ok(self.build_hls(stream, index));`
+	fn build_hls(&self, stream: ResolvedStream, index: Arc<HlsIndex>) -> BuiltInput {
+		let hls = HlsRequest::new(
+			self.hls_client.clone(),
+			stream,
+			index,
+			Arc::clone(&self.refresher),
+			self.chunk.clone(),
+			self.hls.clone(),
+		);
+		let failure = hls.failure();
+		let cancel = InputCancel::Chunk(hls.cancel_handle());
+		let activity = hls.read_activity();
+		BuiltInput {
+			input: Input::from(hls),
+			failure,
+			cancel,
+			activity,
+		}
 	}
 
 	/// 添付と直リンクの URL を確かめ、取得に使う守りの Client を返す。

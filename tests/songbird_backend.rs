@@ -5,6 +5,10 @@
 //!   (`ended_event`、`disconnect_kind`、`TrackGate`、`EventSink`) で確かめ、実機の確認は Discord で行う
 //! - `TrackId` の払い出しと InputFactory の組み立ては、接続の無い Call でも確かめられる
 
+#[path = "support/hls_input.rs"]
+mod hls_input_support;
+#[path = "support/hls_server.rs"]
+mod hls_server;
 #[path = "support/http_client.rs"]
 mod http_client;
 #[path = "support/python.rs"]
@@ -34,6 +38,7 @@ use watapachi_bot::audio::backend::{AudioError, AudioEvent, DisconnectKind, Play
 use watapachi_bot::audio::chunked::{
 	ChunkConfig, ChunkError, ChunkFailure, UrlRefresher, EXPIRY_RECHECK_INTERVAL,
 };
+use watapachi_bot::audio::hls::{HlsRefreshConfig, HostPolicy};
 use watapachi_bot::audio::limits::{VoiceLimits, OUTER_MARGIN};
 use watapachi_bot::audio::pipe::PipeSpec;
 use watapachi_bot::audio::songbird_backend::{
@@ -41,8 +46,8 @@ use watapachi_bot::audio::songbird_backend::{
 	moved_channel, must_deliver, session_from_call, track_start_ready, CallChannel, CallOwners,
 	EventSink, InputCancel, InputFactory, TrackGate,
 };
-use watapachi_bot::config::VoiceConfig;
-use watapachi_bot::domain::{GuildId, ResolveError, ResolvedStream, TrackKey};
+use watapachi_bot::config::{SoundCloudConfig, VoiceConfig};
+use watapachi_bot::domain::{GuildId, ResolveError, ResolvedStream, TrackKey, TrackKind};
 use watapachi_bot::guild::message::GuildMessage;
 use watapachi_bot::net::guard::{guarded_client, is_blocked_ip, AddressFilter, GuardedClient};
 use watapachi_bot::platform::job::Job;
@@ -115,24 +120,49 @@ fn loopback_guarded() -> GuardedClient {
 	.unwrap()
 }
 
-/// 2 つの Client を指定して InputFactory を作る。
+/// 2 つの Client を指定して InputFactory を作る。SoundCloud の側は既定の設定 (試験の配信を許さない)。
 fn factory_with(
 	client: reqwest::Client,
 	guarded: GuardedClient,
 	watch_url: &str,
 ) -> Arc<InputFactory> {
-	Arc::new(InputFactory {
+	let soundcloud = SoundCloudConfig::default();
+	let hls = HlsRefreshConfig {
+		policy: HostPolicy::from_soundcloud(&soundcloud),
+		max_segments: soundcloud.max_segments,
+		playlist_timeout: Duration::from_secs(5),
+	};
+	Arc::new(factory_parts(
+		client,
+		guarded,
+		http_client::new_client(),
+		hls,
+		watch_url,
+	))
+}
+
+/// すべての部品を指定して InputFactory を作る。
+fn factory_parts(
+	client: reqwest::Client,
+	guarded: GuardedClient,
+	hls_client: reqwest::Client,
+	hls: HlsRefreshConfig,
+	watch_url: &str,
+) -> InputFactory {
+	InputFactory {
 		client,
 		guarded_client: guarded,
+		hls_client,
 		refresher: Arc::new(NoRefresh),
 		chunk: chunk_config(),
+		hls,
 		pipe: Arc::new(ArcSwap::from_pointee(PipeSpec {
 			python: python::test_python(),
 			args: vec![fixture("fake_ytdlp.py")],
 		})),
 		job: Arc::new(Job::new().unwrap()),
 		watch_url: watch_url.to_owned(),
-	})
+	}
 }
 
 fn resolved(url: &str) -> ResolvedStream {
@@ -743,6 +773,38 @@ fn factory_pipe_uses_watch_url() {
 	);
 }
 
+/// SoundCloud の曲の PipeInput は、`watch_url` ではなく識別子の URL そのものを yt-dlp に渡すこと。
+#[test]
+fn factory_pipe_uses_soundcloud_key_url() {
+	let dir = tempfile::tempdir().unwrap();
+	let bytes = wav::sine_wav(0.2);
+	std::fs::write(dir.path().join("sc.wav"), &bytes).unwrap();
+	let encoded: String =
+		url::form_urlencoded::byte_serialize(dir.path().to_string_lossy().as_bytes()).collect();
+	let key = TrackKey(format!(
+		"https://soundcloud.com/artist/track?file={encoded}/sc.wav"
+	));
+	assert_eq!(key.kind(), TrackKind::SoundCloud, "試験の前提");
+	// watch_url を使うと file の無い URL になり、偽 yt-dlp は失敗する
+	let inputs = factory("http://fixture.invalid/?id={id}");
+	let built = inputs
+		.build(&PlayRequest {
+			key,
+			use_pipe: true,
+			..request(None, false)
+		})
+		.unwrap();
+	assert!(matches!(built.cancel, InputCancel::Pipe(_)));
+	let failure = built.failure;
+	let Input::Live(LiveInput::Raw(mut stream), None) = built.input else {
+		panic!("Live(Raw) の入力であること");
+	};
+	let mut out = Vec::new();
+	stream.input.read_to_end(&mut out).unwrap();
+	assert_eq!(out, bytes);
+	assert!(failure.get().is_none());
+}
+
 /// PipeInput の子が異常終了したら、標準出力の終わりで失敗を記録し、曲の終わりを `TrackFailed` にすること。
 #[test]
 fn factory_pipe_records_child_failure() {
@@ -936,4 +998,57 @@ async fn direct_tracks_to_blocked_addresses_are_refused_without_request() {
 	}
 	tokio::time::sleep(QUIET).await;
 	assert!(server.requests().is_empty(), "要求を送らない");
+}
+
+/// 目録を持つ解決結果からは HlsRequest を作り、SoundCloud 用の Client で試験の配信から最初のパケットを読めること。
+///
+/// - YouTube 用の Client はすべての要求を別のサーバーへ代理で送る。そちらに要求が届かないことで、使い分けを確かめる
+/// - symphonia は同期で読むため、多重スレッドの実行器で `block_in_place` の中で読む
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn input_factory_builds_hls_request() {
+	let (server, index) = hls_input_support::fixture_index().await;
+	let plain_side = RangeServer::start(audio_data(1024)).await;
+	let plain = reqwest::Client::builder()
+		.proxy(reqwest::Proxy::http(plain_side.url("/")).unwrap())
+		.build()
+		.unwrap();
+	let inputs = factory_parts(
+		plain,
+		loopback_guarded(),
+		hls_input_support::client(),
+		hls_input_support::hls_config(&server),
+		"https://www.youtube.com/watch?v={id}",
+	);
+	let mut stream = hls_server::soundcloud_stream(server.playlist_url().as_str());
+	stream.hls = Some(index);
+	let request = PlayRequest {
+		key: stream.key.clone(),
+		stream: Some(stream),
+		..request(None, false)
+	};
+
+	let built = inputs.build(&request).unwrap();
+	assert!(matches!(built.cancel, InputCancel::Chunk(_)));
+	let failure = built.failure;
+	let Input::Lazy(mut compose) = built.input else {
+		panic!("Lazy の入力であること");
+	};
+	let audio = compose.create_async().await.unwrap();
+	tokio::task::block_in_place(|| {
+		let (mut format, _) = hls_input_support::probe(audio.input);
+		let packet = hls_input_support::decode_one_packet(&mut format);
+		assert!(!packet.data.is_empty());
+	});
+	assert!(failure.get().is_none());
+	assert!(
+		server
+			.requests()
+			.iter()
+			.any(|r| r.path == server.segment_path(0)),
+		"断片の中身を試験の配信から取る"
+	);
+	assert!(
+		plain_side.requests().is_empty(),
+		"YouTube 用の Client を使わない"
+	);
 }

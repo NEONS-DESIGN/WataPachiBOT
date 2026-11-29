@@ -234,6 +234,7 @@ fn track_card() -> TrackCard {
 		requester: Id::new(30),
 		waiting: 2,
 		thumbnail: None,
+		webpage_url: None,
 	}
 }
 
@@ -420,6 +421,10 @@ const YOUTUBE_KEY: &str = "dQw4w9WgXcQ";
 const BANDCAMP_KEY: &str = "https://a.bandcamp.com/track/s";
 const ATTACHMENT_KEY: &str = "discord:10/20/30";
 const DIRECT_KEY: &str = "https://example.com/a.mp3";
+const SOUNDCLOUD_KEY: &str = "https://soundcloud.com/artist/track";
+const SOUNDCLOUD_API_KEY: &str = "https://api-v2.soundcloud.com/tracks/1378971022";
+const SOUNDCLOUD_PAGE: &str = "https://soundcloud.com/artist/api-song";
+const SOUNDCLOUD_THUMBNAIL: &str = "https://i1.sndcdn.com/artworks-a-t500x500.jpg";
 const BANDCAMP_THUMBNAIL: &str = "https://f4.bcbits.com/img/a_5.jpg";
 /// 題名に Markdown・メンション・リンクの記法を詰めたファイル名。
 const HOSTILE_TITLE: &str = "@everyone `x` **y** [z](https://e.com)";
@@ -444,6 +449,14 @@ fn track_url_per_kind() {
 		track_url(&ui, guild, &TrackKey(DIRECT_KEY.into())),
 		DIRECT_KEY
 	);
+	assert_eq!(
+		track_url(&ui, guild, &TrackKey(SOUNDCLOUD_KEY.into())),
+		SOUNDCLOUD_KEY
+	);
+	assert_eq!(
+		track_url(&ui, guild, &TrackKey(SOUNDCLOUD_API_KEY.into())),
+		SOUNDCLOUD_API_KEY
+	);
 }
 
 #[test]
@@ -464,6 +477,60 @@ fn thumbnails_only_where_known() {
 	assert_eq!(thumbnail_for(&ui, &direct, None), None);
 	let attachment = TrackKey(ATTACHMENT_KEY.into());
 	assert_eq!(thumbnail_for(&ui, &attachment, None), None);
+	let soundcloud = TrackKey(SOUNDCLOUD_KEY.into());
+	assert_eq!(
+		thumbnail_for(&ui, &soundcloud, Some(SOUNDCLOUD_THUMBNAIL)).as_deref(),
+		Some(SOUNDCLOUD_THUMBNAIL)
+	);
+	assert_eq!(thumbnail_for(&ui, &soundcloud, None), None);
+}
+
+/// SoundCloud の番号の形の曲は、解決で分かった曲のページの URL をカードのリンクにすること。
+///
+/// - ページの形の曲と、曲のページの URL が分からない曲は識別子の URL のまま
+/// - キューの一覧は識別子の URL のまま
+#[test]
+fn now_playing_card_uses_webpage_url_for_api_form() {
+	let mut card = track_card();
+	card.key = TrackKey(SOUNDCLOUD_API_KEY.into());
+	card.webpage_url = Some(SOUNDCLOUD_PAGE.to_owned());
+	card.thumbnail = Some(SOUNDCLOUD_THUMBNAIL.to_owned());
+	let embed = card_notice_embed("play.now_playing", Card::NowPlaying(card.clone()), None);
+	assert_eq!(embed.fields[0].value, format!("[曲名]({SOUNDCLOUD_PAGE})"));
+	assert_eq!(embed.image.unwrap().url, SOUNDCLOUD_THUMBNAIL);
+
+	let mut without_page = card.clone();
+	without_page.webpage_url = None;
+	let embed = card_notice_embed("play.now_playing", Card::NowPlaying(without_page), None);
+	assert_eq!(
+		embed.fields[0].value,
+		format!("[曲名]({SOUNDCLOUD_API_KEY})")
+	);
+
+	let mut page_form = card.clone();
+	page_form.key = TrackKey(SOUNDCLOUD_KEY.into());
+	let embed = card_notice_embed("play.now_playing", Card::NowPlaying(page_form), None);
+	assert_eq!(embed.fields[0].value, format!("[曲名]({SOUNDCLOUD_KEY})"));
+
+	// 曲のページとして読めない値は使わない
+	let mut odd = card;
+	odd.webpage_url = Some("https://example.com/x".to_owned());
+	let embed = card_notice_embed("play.now_playing", Card::NowPlaying(odd), None);
+	assert_eq!(
+		embed.fields[0].value,
+		format!("[曲名]({SOUNDCLOUD_API_KEY})")
+	);
+
+	let lines = vec![TrackLine {
+		number: 1,
+		key: TrackKey(SOUNDCLOUD_API_KEY.into()),
+		title: "曲名".to_owned(),
+		duration_s: Some(1),
+	}];
+	let page = track_page("t".to_owned(), &lines, &ui(), Id::new(1));
+	let row = page.description.unwrap();
+	assert!(row.contains(SOUNDCLOUD_API_KEY), "{row}");
+	assert!(!row.contains(SOUNDCLOUD_PAGE), "{row}");
 }
 
 #[test]

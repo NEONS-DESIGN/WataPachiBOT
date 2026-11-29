@@ -53,6 +53,7 @@ use twilight_http::Client;
 use crate::audio::access::VoiceAccess;
 use crate::audio::backend::AudioBackend;
 use crate::audio::chunked::{ChunkConfig, UrlRefresher};
+use crate::audio::hls::HlsRefreshConfig;
 use crate::audio::pipe::PipeSpec;
 use crate::audio::songbird_backend::{InputFactory, SongbirdBackend};
 use crate::config::Config;
@@ -521,16 +522,19 @@ async fn connect(
 	));
 	let soundcloud = Arc::new(SoundCloudResolver::new(
 		Arc::clone(&cached),
-		hls_http,
+		hls_http.clone(),
 		config.soundcloud.clone(),
 	));
 	let resolver = Arc::new(RoutingResolver::new(cached, direct, soundcloud));
 
+	// SoundCloud の断片の取得も、目録を作るときと同じ転送をたどらない Client で行う
 	let inputs = Arc::new(InputFactory {
 		client: media_http,
 		guarded_client: guarded,
+		hls_client: hls_http,
 		refresher: Arc::clone(&resolver) as Arc<dyn UrlRefresher>,
 		chunk: ChunkConfig::from_config(config),
+		hls: HlsRefreshConfig::from_config(config),
 		pipe: Arc::clone(pipe),
 		job: Arc::clone(job),
 		watch_url: config.ui.watch_url.clone(),

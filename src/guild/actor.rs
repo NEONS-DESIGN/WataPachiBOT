@@ -48,7 +48,7 @@ use crate::db::settings::{self, GuildSettings};
 use crate::db::{cache, now_secs, Connection, DbError};
 use crate::domain::{
 	AttachmentRef, ChannelId, GuildId, Priority, ResolveError, ResolveErrorCode, ResolvedStream,
-	TrackKey,
+	TrackKey, TrackKind,
 };
 use crate::gateway::attachments::HistoryAccess;
 use crate::ui::embed::track_url;
@@ -635,6 +635,8 @@ impl GuildActor {
 	///
 	/// - 動画は解決 (`Priority::Interactive`)、検索語は検索、プレイリストは一覧の取得
 	///   (上限はギルドの `playlist_limit`)
+	/// - SoundCloud の短縮リンクは、まず行き先を問い合わせ (`expand_short_link`)、曲なら解決、プレイリストなら
+	///   一覧の取得へ進む。結果の種類 (`LookupKind`) は行き先のもの。行き先を得られなければ動画の失敗として知らせる
 	///
 	/// # 引数
 	/// - `query`: 分類済みの引数 (`Unsupported` と `Empty` 以外)
@@ -645,30 +647,40 @@ impl GuildActor {
 	/// self.spawn_lookup(query, context).await;
 	/// ```
 	async fn spawn_lookup(&mut self, query: Query, context: CommandContext) {
-		// 設定の読み込み (DB) はプレイリストのときだけ待つ。動画と検索の問い合わせを遅らせない
+		// 設定の読み込み (DB) はプレイリストになりうるときだけ待つ。動画と検索の問い合わせを遅らせない。
+		// 短縮リンクは行き先を問い合わせるまでプレイリストか分からないため、先に読んでおく
 		let playlist_limit = match query {
-			Query::Playlist(_) => self.settings().await.playlist_limit,
+			Query::Playlist(_) | Query::SoundCloudShortLink(_) => {
+				self.settings().await.playlist_limit
+			}
 			_ => 0,
 		};
 		let resolver = self.deps.resolver.clone();
 		let task_context = context.clone();
 		let session = self.session;
-		let kind = match query {
-			Query::Search(_) => LookupKind::Search,
-			Query::Playlist(_) => LookupKind::Playlist,
-			Query::Track(_)
-			| Query::Unsupported
-			| Query::SoundCloudUnsupported
-			| Query::SoundCloudShortLink(_)
-			| Query::Empty => LookupKind::Video,
-		};
 		self.pending_lookups += 1;
+		// 処理が異常終了したときの失敗の種類。短縮リンクは行き先が分からないため動画として扱う
 		let task_kind = TaskKind::Lookup {
 			session,
 			context,
-			kind,
+			kind: lookup_kind(&query),
 		};
 		self.spawn_task(task_kind, async move {
+			let query = match query {
+				Query::SoundCloudShortLink(url) => match resolver.expand_short_link(&url).await {
+					Ok(expanded) => expanded,
+					Err(error) => {
+						return GuildMessage::QueryResolved {
+							session,
+							context: task_context,
+							kind: LookupKind::Video,
+							result: Err(error),
+						};
+					}
+				},
+				other => other,
+			};
+			let kind = lookup_kind(&query);
 			let result = match query {
 				Query::Track(id) => resolver
 					.resolve(&id, Priority::Interactive)
@@ -682,6 +694,7 @@ impl GuildActor {
 					.flat_playlist(&url, playlist_limit)
 					.await
 					.map(|meta| QueryResult::Playlist { url, meta }),
+				// 短縮リンクの行き先が再び短縮リンクになることは無い (`expand_short_link` は曲かプレイリストだけを返す)
 				Query::Unsupported
 				| Query::SoundCloudUnsupported
 				| Query::SoundCloudShortLink(_)
@@ -830,6 +843,8 @@ impl GuildActor {
 		let first_item = items.first().cloned();
 		// 1 曲だけのカードの画像。解決で分かった曲 (動画 URL、添付) だけが持つ
 		let thumbnail = stash.as_ref().and_then(|stream| stream.thumbnail.clone());
+		// 1 曲だけのカードのリンクに使う曲のページ (SoundCloud の番号の形の曲だけが使う)
+		let webpage_url = stash.as_ref().and_then(|stream| stream.webpage_url.clone());
 		let Some(title) = items.first().map(|item| item.title.clone()) else {
 			self.notify_lookup(context.text_channel, plain(keys::PLAYLIST_EMPTY));
 			return 0;
@@ -890,6 +905,7 @@ impl GuildActor {
 					title: item.title,
 					duration_s: item.duration_s,
 					thumbnail,
+					webpage_url,
 					requester: item.requester_id,
 					waiting: before + appended.added,
 				})
@@ -1299,10 +1315,13 @@ impl GuildActor {
 	/// - 取得の不調による飛ばしの連続 (`skip_streak`) を数え直す
 	/// - 長さの分からない (None か 0 の) 曲 (Bandcamp のアルバムの曲など) は、解決で分かった長さを当てる。
 	///   再生中のカード、`?np`、履歴に出る。キューの一覧と `playback_state` の行は書き換えない
+	/// - SoundCloud の曲は、題名をいつも解決で分かった題名に替える (プレイリストの要素の仮の題名を直すため)。
+	///   解決の題名が空なら替えない。YouTube と Bandcamp の曲の題名は替えない。出る先は長さと同じ
 	///
 	/// # 引数
 	/// - `track`: 再生を始めた曲の識別子
-	/// - `started`: 解決で分かった形式 (曲の失敗の後の取り直しで同じ形式に固定する)・画像の URL・長さ
+	/// - `started`: 解決で分かった形式 (曲の失敗の後の取り直しで同じ形式に固定する)・画像の URL・長さ・題名・
+	///   曲のページの URL
 	/// - `loaded_paused`: 一時停止のまま載せたか (`PlayRequest::paused`。今の曲の `pause_on_start` と同じ)
 	///
 	/// # 呼び出し例
@@ -1317,6 +1336,8 @@ impl GuildActor {
 			format_id,
 			thumbnail,
 			duration_s,
+			title,
+			webpage_url,
 		} = started;
 		let first_start = current.started_at.is_none();
 		current.mark_started(track, now_secs());
@@ -1324,6 +1345,9 @@ impl GuildActor {
 		// 0 も不明として扱う (表示の `format_duration` と同じ)
 		if current.item.duration_s.filter(|secs| *secs > 0).is_none() {
 			current.item.duration_s = duration_s;
+		}
+		if current.item.key.kind() == TrackKind::SoundCloud && !title.is_empty() {
+			current.item.title = title;
 		}
 		let restored = current.restored;
 		let start_at = current.start_at;
@@ -1340,18 +1364,18 @@ impl GuildActor {
 			// 再生中のカードの待機数と先読みの対象を、1 回の読み取りでまとめて読む
 			match self.read_queue_head().await {
 				Ok((waiting, upcoming)) => {
-					self.announce_start(&item, waiting, thumbnail, restored);
+					self.announce_start(&item, waiting, thumbnail, webpage_url, restored);
 					self.prefetch_upcoming(upcoming).await;
 				}
 				Err(error) => {
 					tracing::warn!(guild = self.guild.get(), %error, "キューを読めません。待機数を 0 として扱い、先読みしません");
-					self.announce_start(&item, 0, thumbnail, restored);
+					self.announce_start(&item, 0, thumbnail, webpage_url, restored);
 				}
 			}
 			return;
 		}
 		if first_start {
-			self.announce_start(&item, 0, thumbnail, restored);
+			self.announce_start(&item, 0, thumbnail, webpage_url, restored);
 		} else {
 			let paused = self.persisted_paused();
 			self.persist_position(start_at, paused).await;
@@ -1684,8 +1708,8 @@ impl GuildActor {
 	/// 次の曲を `preload` で準備する。失敗したらその曲では繰り返さない。
 	///
 	/// - ライブ配信は準備しない (準備の失敗として扱う)。再生の直前に解決し直され、`play_stream` で飛ばす
-	/// - PipeInput で再生する曲 (https 以外の配信) は準備しない。準備の時点で yt-dlp を起動し、今の曲が終わるまで
-	///   プロセスと接続を持ち続けるため。解決の結果は先読みの状態に残し、再生を始めるときに使う
+	/// - PipeInput で再生する曲 (断片の目録を持たない https 以外の配信) は準備しない。準備の時点で yt-dlp を
+	///   起動し、今の曲が終わるまでプロセスと接続を持ち続けるため。解決の結果は先読みの状態に残し、再生を始めるときに使う
 	///
 	/// # 引数
 	/// - `stream`: 次の曲のストリーム
@@ -2396,7 +2420,37 @@ fn play_request(
 	}
 }
 
-/// 配信の種類から、PipeInput で再生するか (ライブ配信と https 以外の配信)。
+/// `?p` の引数の種類から、問い合わせの種類 (失敗の文言の選び方) を決める。
+///
+/// - 短縮リンクと、問い合わせない引数 (`Unsupported` など) は動画として扱う
+///
+/// # 引数
+/// - `query`: 分類済みの引数
+///
+/// # 戻り値
+/// 問い合わせの種類
+///
+/// # 呼び出し例
+/// ```ignore
+/// let kind = lookup_kind(&query);
+/// ```
+fn lookup_kind(query: &Query) -> LookupKind {
+	match query {
+		Query::Search(_) => LookupKind::Search,
+		Query::Playlist(_) => LookupKind::Playlist,
+		Query::Track(_)
+		| Query::Unsupported
+		| Query::SoundCloudUnsupported
+		| Query::SoundCloudShortLink(_)
+		| Query::Empty => LookupKind::Video,
+	}
+}
+
+/// 配信の種類から、PipeInput で再生するか (ライブ配信と、断片の目録を持たない https 以外の配信)。
+///
+/// - 断片の目録 (`hls`) を持つ SoundCloud の曲は、HLS の印 (`protocol`) が https でなくても PipeInput にしない
+///   (入力の層が目録から `HlsRequest` を作る)。目録を作れなかった曲は今までどおり PipeInput にする
+/// - YouTube と Bandcamp は目録を持たないため、判定は変わらない
 ///
 /// # 引数
 /// - `stream`: 解決済みのストリーム
@@ -2409,7 +2463,7 @@ fn play_request(
 /// if uses_pipe(&stream) { /* 準備しない */ }
 /// ```
 fn uses_pipe(stream: &ResolvedStream) -> bool {
-	stream.is_live || stream.protocol != CHUNKED_PROTOCOL
+	stream.is_live || (stream.protocol != CHUNKED_PROTOCOL && stream.hls.is_none())
 }
 
 /// 設定を読めないときの既定値。ループは無効。

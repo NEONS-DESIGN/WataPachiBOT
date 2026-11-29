@@ -328,17 +328,19 @@ impl GuildActor {
 	/// - `item`: 再生を始めた曲
 	/// - `waiting`: 通知を作る時点のキューの曲数 (再生中のカードに載せる)
 	/// - `thumbnail`: 解決で分かった画像の URL (再生中のカードに載せる)
+	/// - `webpage_url`: 解決で分かった曲のページの URL (SoundCloud の番号の形の曲の、再生中のカードのリンクに使う)
 	/// - `restored`: 復元の曲か
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// self.announce_start(&item, waiting, thumbnail, restored);
+	/// self.announce_start(&item, waiting, thumbnail, webpage_url, restored);
 	/// ```
 	pub(super) fn announce_start(
 		&self,
 		item: &NewQueueItem,
 		waiting: u32,
 		thumbnail: Option<String>,
+		webpage_url: Option<String>,
 		restored: bool,
 	) {
 		let Some(channels) = self.channels else {
@@ -354,6 +356,7 @@ impl GuildActor {
 					title: title.to_owned(),
 					duration_s: item.duration_s,
 					thumbnail,
+					webpage_url,
 					requester: item.requester_id,
 					waiting,
 				}));

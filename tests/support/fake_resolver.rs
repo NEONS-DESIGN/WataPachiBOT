@@ -6,9 +6,11 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use tokio::sync::watch;
+use url::Url;
 use watapachi_bot::domain::{
 	PlaylistMeta, Priority, ResolveError, ResolvedStream, TrackKey, TrackMeta,
 };
+use watapachi_bot::guild::query::Query;
 use watapachi_bot::resolver::Resolver;
 
 type ResolveResult = Result<ResolvedStream, ResolveError>;
@@ -30,6 +32,10 @@ struct State {
 	resolve_calls: Vec<(TrackKey, Priority)>,
 	/// `flat_playlist` の呼び出し (URL、上限件数) を呼ばれた順に持つ。
 	playlist_calls: Vec<(String, u32)>,
+	/// 短縮リンクの URL ごとの `expand_short_link` の結果。
+	short_links: HashMap<String, Result<Query, ResolveError>>,
+	/// `expand_short_link` の呼び出し (URL) を呼ばれた順に持つ。
+	short_link_calls: Vec<String>,
 }
 
 /// 結果を指定できる偽の `Resolver`。`clone` したものは状態を共有する。
@@ -40,6 +46,7 @@ struct State {
 /// - `push_results` で指定した結果は、`resolve` と `refresh` が呼ばれた順に 1 つずつ先に返す
 /// - `search` と `flat_playlist` は未指定なら `Unavailable` を返す
 /// - `flat_playlist` は本物のワーカーと同じく、要素を `limit` 件までに切り詰めて返す
+/// - `expand_short_link` は未指定なら `Unavailable` を返す
 ///
 /// 呼び出し方:
 /// ```ignore
@@ -101,6 +108,21 @@ impl FakeResolver {
 		if let Ok(mut s) = self.state.lock() {
 			s.playlists.insert(url.to_string(), result);
 		}
+	}
+
+	/// 短縮リンクの URL に対する `expand_short_link` の結果を指定する。
+	pub fn set_short_link(&self, url: &str, result: Result<Query, ResolveError>) {
+		if let Ok(mut s) = self.state.lock() {
+			s.short_links.insert(url.to_string(), result);
+		}
+	}
+
+	/// これまでの `expand_short_link` の呼び出しを、呼ばれた順に返す。
+	pub fn short_link_calls(&self) -> Vec<String> {
+		self.state
+			.lock()
+			.map(|s| s.short_link_calls.clone())
+			.unwrap_or_default()
 	}
 
 	/// これまでの `resolve` の呼び出しを、呼ばれた順に返す。
@@ -198,5 +220,16 @@ impl Resolver for FakeResolver {
 		let mut playlist = found.unwrap_or(Err(ResolveError::Unavailable))?;
 		playlist.entries.truncate(limit as usize);
 		Ok(playlist)
+	}
+
+	async fn expand_short_link(&self, url: &Url) -> Result<Query, ResolveError> {
+		self.state
+			.lock()
+			.ok()
+			.and_then(|mut s| {
+				s.short_link_calls.push(url.to_string());
+				s.short_links.get(url.as_str()).cloned()
+			})
+			.unwrap_or(Err(ResolveError::Unavailable))
 	}
 }

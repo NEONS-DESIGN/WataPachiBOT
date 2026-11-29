@@ -11,22 +11,30 @@ mod fake_audio;
 mod fake_notifier;
 #[path = "support/fake_resolver.rs"]
 mod fake_resolver;
+#[path = "support/hls_server.rs"]
+mod hls_server;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use actor_env::*;
 use fake_audio::{AudioCall, AudioOp, FakeAudio};
 use fake_notifier::Logged::{Edited, Sent};
+use hls_server::{HlsServer, TEST_HOST};
 use watapachi_bot::audio::backend::{AudioError, AudioEvent, PlayRequest};
+use watapachi_bot::audio::hls::{build_index, HlsIndex};
+use watapachi_bot::config::SoundCloudConfig;
 use watapachi_bot::db::queue::NewQueueItem;
 use watapachi_bot::db::settings;
 use watapachi_bot::domain::{
-	ChannelId, GuildId, PlaylistMeta, Priority, ResolveError, TrackKey, TrackMeta, UserId,
+	ChannelId, GuildId, PlaylistMeta, Priority, ResolveError, ResolveErrorCode, ResolvedStream,
+	TrackKey, TrackMeta, UserId,
 };
 use watapachi_bot::guild::message::{
 	GuildCommand, GuildMessage, LookupKind, QueryResult, TickKind,
 };
-use watapachi_bot::guild::notifier::{Card, Notice};
+use watapachi_bot::guild::notifier::{Card, Notice, TrackCard};
+use watapachi_bot::guild::query::Query;
 use watapachi_bot::guild::registry::GuildBusy;
 
 #[tokio::test]
@@ -1210,4 +1218,358 @@ async fn history_failure_does_not_stop_next_track() {
 	assert!(env.history().is_empty());
 	assert!(env.queue_ids().is_empty());
 	assert_eq!(env.playback()[0].item.key, b);
+}
+
+/// 試験の SoundCloud の曲 (ページの形)。
+const SC_TRACK_A: &str = "https://soundcloud.com/artist/world-on-fire-1";
+/// 試験の SoundCloud の曲 (ページの形)。
+const SC_TRACK_B: &str = "https://soundcloud.com/artist/second-song";
+/// 試験の SoundCloud の曲 (番号の形)。
+const SC_API_TRACK: &str = "https://api-v2.soundcloud.com/tracks/1378971022";
+/// 試験の SoundCloud のプレイリスト。
+const SC_PLAYLIST: &str = "https://soundcloud.com/artist/sets/list";
+/// 試験の SoundCloud の短縮リンク。
+const SC_SHORT_LINK: &str = "https://on.soundcloud.com/AbCd1";
+/// 番号の形の曲の、解決で分かった曲のページ。
+const SC_API_PAGE: &str = "https://soundcloud.com/artist/api-song";
+/// 解決で分かった長さ。
+const SC_DURATION: u32 = 200;
+
+/// SoundCloud の曲の識別子。
+fn sc_key(url: &str) -> TrackKey {
+	TrackKey(url.to_owned())
+}
+
+/// 解決で分かる SoundCloud の曲の題名。
+fn sc_title(key: &TrackKey) -> String {
+	format!("Resolved {}", key.0)
+}
+
+/// SoundCloud の HLS の曲の解決結果。`index` が None なら目録を作れなかった曲。
+fn sc_stream(key: &TrackKey, index: Option<Arc<HlsIndex>>) -> ResolvedStream {
+	ResolvedStream {
+		title: sc_title(key),
+		duration_s: Some(SC_DURATION),
+		format_id: "hls_aac_160k".to_string(),
+		protocol: "m3u8_native".to_string(),
+		hls: index,
+		..stream(key)
+	}
+}
+
+/// 試験の HLS の配信を立て、目録を作る。配信は目録の URL の先として残しておく。
+async fn hls_index() -> (HlsServer, Arc<HlsIndex>) {
+	// 別の試験が先に入れていれば Err が返るが、入っていることに変わりはない
+	let _ = rustls::crypto::ring::default_provider().install_default();
+	let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hls");
+	let server = HlsServer::start_fixture(&dir.to_string_lossy(), None).await;
+	let client = reqwest::Client::builder()
+		.redirect(reqwest::redirect::Policy::none())
+		.build()
+		.unwrap();
+	let config = SoundCloudConfig {
+		segment_hosts: vec![TEST_HOST.to_owned()],
+		..SoundCloudConfig::default()
+	};
+	let index = build_index(&client, server.playlist(), &config)
+		.await
+		.unwrap();
+	(server, Arc::new(index))
+}
+
+/// 今の曲の失敗を音声バックエンドから知らせる。
+async fn fail_track(env: &Env, id: &TrackKey) {
+	let track = track_for(&env.audio, id).unwrap();
+	env.audio
+		.emit(AudioEvent::TrackFailed {
+			track,
+			error: AudioError::Failed("test".to_string()),
+		})
+		.await;
+}
+
+/// 再生中のカードを通知の順に返す。
+fn now_playing_cards(env: &Env) -> Vec<TrackCard> {
+	env.notices()
+		.into_iter()
+		.filter(|(_, n)| n.key == "play.now_playing")
+		.filter_map(|(_, n)| match n.card {
+			Some(Card::NowPlaying(card)) => Some(card),
+			_ => None,
+		})
+		.collect()
+}
+
+/// 目録を持つ SoundCloud の曲は、`protocol` が https でなくても PipeInput にせず、次の曲なら準備 (`preload`) すること。
+#[tokio::test]
+async fn soundcloud_stream_with_index_is_not_piped() {
+	let env = Env::new();
+	let (_server, index) = hls_index().await;
+	let (a, b) = (sc_key(SC_TRACK_A), sc_key(SC_TRACK_B));
+	env.resolver
+		.set_result(&a, Ok(sc_stream(&a, Some(Arc::clone(&index)))));
+	env.resolver
+		.set_result(&b, Ok(sc_stream(&b, Some(Arc::clone(&index)))));
+
+	env.play(SC_TRACK_A);
+	wait_until("1 曲目の再生", || started(&env.audio, &a)).await;
+	env.play(SC_TRACK_B);
+	wait_until("2 曲目の準備", || !preloads(&env.audio).is_empty()).await;
+	env.barrier().await;
+
+	let played = plays(&env.audio);
+	assert_eq!(played.len(), 1);
+	assert_eq!(played[0].key, a);
+	assert!(!played[0].use_pipe, "目録を持つ曲は PipeInput にしない");
+	assert!(
+		played[0]
+			.stream
+			.as_ref()
+			.and_then(|stream| stream.hls.as_ref())
+			.is_some(),
+		"目録を入力の層へ渡す"
+	);
+	let preloaded = preloads(&env.audio);
+	assert_eq!(preloaded.len(), 1);
+	assert_eq!(preloaded[0].key, b);
+	assert!(!preloaded[0].use_pipe);
+}
+
+/// 目録を作れなかった SoundCloud の HLS の曲 (`hls` が None) は、今までどおり PipeInput で再生すること。
+#[tokio::test]
+async fn soundcloud_stream_without_index_is_piped() {
+	let env = Env::new();
+	let a = sc_key(SC_TRACK_A);
+	env.resolver.set_result(&a, Ok(sc_stream(&a, None)));
+
+	env.play(SC_TRACK_A);
+	wait_until("再生", || started(&env.audio, &a)).await;
+	env.barrier().await;
+
+	let played = plays(&env.audio);
+	assert_eq!(played.len(), 1);
+	assert!(played[0].use_pipe, "目録の無い HLS の曲は PipeInput にする");
+}
+
+/// 2 回目の失敗の後の PipeInput の段は、SoundCloud の曲にも使うこと (識別子のまま、先頭から)。
+#[tokio::test]
+async fn soundcloud_failure_falls_back_to_pipe_with_key_url() {
+	let env = Env::new();
+	let (_server, index) = hls_index().await;
+	let a = sc_key(SC_TRACK_A);
+	env.resolver.set_result(&a, Ok(sc_stream(&a, Some(index))));
+
+	env.play(SC_TRACK_A);
+	wait_until("再生", || started(&env.audio, &a)).await;
+	env.barrier().await;
+	fail_track(&env, &a).await;
+	wait_until("1 回目の再開", || plays(&env.audio).len() == 2).await;
+	env.barrier().await;
+	assert!(
+		!plays(&env.audio)[1].use_pipe,
+		"1 回目は取り直して同じ入力で再開する"
+	);
+	fail_track(&env, &a).await;
+	wait_until("2 回目の再開", || plays(&env.audio).len() == 3).await;
+	env.barrier().await;
+
+	let last = plays(&env.audio).pop().unwrap();
+	assert_eq!(last.key, a, "PipeInput には識別子の URL を渡す");
+	assert!(last.use_pipe);
+	assert_eq!(last.start_at, Duration::ZERO);
+	assert!(env.has_notice("play.pipe_fallback"));
+	assert!(!env.has_notice("error.track_skipped"));
+}
+
+/// プレイリストの SoundCloud の曲は、仮の題名と不明の長さを、再生の開始で解決の値に替えること。
+///
+/// - 解決済みのストリームで始める曲 (1 曲目) と、準備済みの曲 (2 曲目) の両方で替える
+/// - 再生中の通知・カード・履歴に出し、キューの行は書き換えない
+/// - 番号の形の曲は、解決で分かった曲のページの URL をカードへ渡す
+#[tokio::test]
+async fn soundcloud_title_and_duration_are_replaced_on_start() {
+	let env = Env::new();
+	let (_server, index) = hls_index().await;
+	let (a, b) = (sc_key(SC_TRACK_A), sc_key(SC_API_TRACK));
+	let provisional_a = "world-on-fire-1".to_string();
+	let provisional_b = "題名を読み込み中".to_string();
+	env.resolver
+		.set_result(&a, Ok(sc_stream(&a, Some(Arc::clone(&index)))));
+	env.resolver.set_result(
+		&b,
+		Ok(ResolvedStream {
+			webpage_url: Some(SC_API_PAGE.to_string()),
+			..sc_stream(&b, Some(index))
+		}),
+	);
+	env.resolver.set_playlist(
+		SC_PLAYLIST,
+		Ok(PlaylistMeta {
+			title: Some("list".to_string()),
+			entries: vec![
+				TrackMeta {
+					key: a.clone(),
+					title: provisional_a,
+					duration_s: None,
+					thumbnail: None,
+				},
+				TrackMeta {
+					key: b.clone(),
+					title: provisional_b.clone(),
+					duration_s: None,
+					thumbnail: None,
+				},
+			],
+		}),
+	);
+
+	env.play(SC_PLAYLIST);
+	wait_until("1 曲目の再生", || env.has_notice("play.now_playing")).await;
+	wait_until("2 曲目の準備", || !preloads(&env.audio).is_empty()).await;
+	env.barrier().await;
+	assert_eq!(
+		env.notice_args("play.now_playing"),
+		Some(vec![("title", sc_title(&a))])
+	);
+	let queued: Vec<String> = watapachi_bot::db::queue::list(&env.conn(), guild(), 0, 100)
+		.unwrap()
+		.into_iter()
+		.map(|q| q.item.title)
+		.collect();
+	assert_eq!(queued, vec![provisional_b], "キューの行は書き換えない");
+
+	end_track(&env, &a).await;
+	wait_until("2 曲目の再生", || {
+		env.count_notice("play.now_playing") == 2
+	})
+	.await;
+	wait_until("1 曲目の履歴", || !env.history().is_empty()).await;
+
+	let cards: Vec<(TrackKey, String, Option<u32>, Option<String>)> = now_playing_cards(&env)
+		.into_iter()
+		.map(|card| (card.key, card.title, card.duration_s, card.webpage_url))
+		.collect();
+	assert_eq!(
+		cards,
+		vec![
+			(a.clone(), sc_title(&a), Some(SC_DURATION), None),
+			(
+				b.clone(),
+				sc_title(&b),
+				Some(SC_DURATION),
+				Some(SC_API_PAGE.to_string())
+			),
+		]
+	);
+	assert_eq!(
+		env.notice_args("play.now_playing"),
+		Some(vec![("title", sc_title(&b))])
+	);
+	let history = env.history();
+	assert_eq!(history[0].item.key, a);
+	assert_eq!(history[0].item.title, sc_title(&a));
+	assert_eq!(history[0].item.duration_s, Some(SC_DURATION));
+}
+
+/// YouTube の曲は、解決の題名が一覧の題名と違っても、一覧の題名のまま出すこと。
+#[tokio::test]
+async fn youtube_title_is_kept_on_start() {
+	let env = Env::new();
+	let a = vid('a');
+	env.set_videos(&[&a]);
+	env.resolver.set_playlist(
+		PLAYLIST_URL,
+		Ok(PlaylistMeta {
+			title: Some("list".to_string()),
+			entries: vec![TrackMeta {
+				title: "entry title".to_string(),
+				..meta(&a)
+			}],
+		}),
+	);
+	assert_ne!(stream(&a).title, "entry title", "試験の前提: 題名が違う");
+
+	env.play(PLAYLIST_URL);
+	wait_until("再生", || env.has_notice("play.now_playing")).await;
+
+	assert_eq!(
+		env.notice_args("play.now_playing"),
+		Some(vec![("title", "entry title".to_string())])
+	);
+	assert_eq!(now_playing_cards(&env)[0].title, "entry title");
+}
+
+/// 短縮リンクは行き先を問い合わせてから、曲なら解決して再生すること。
+#[tokio::test]
+async fn short_link_lookup_resolves_track() {
+	let env = Env::new();
+	let (_server, index) = hls_index().await;
+	let a = sc_key(SC_TRACK_A);
+	env.resolver.set_result(&a, Ok(sc_stream(&a, Some(index))));
+	env.resolver
+		.set_short_link(SC_SHORT_LINK, Ok(Query::Track(a.clone())));
+
+	env.play(SC_SHORT_LINK);
+	wait_until("再生", || env.has_notice("play.now_playing")).await;
+
+	assert_eq!(env.resolver.short_link_calls(), vec![SC_SHORT_LINK]);
+	assert_eq!(
+		env.resolver.resolve_calls(),
+		vec![(a.clone(), Priority::Interactive)]
+	);
+	let played = plays(&env.audio);
+	assert_eq!(played.len(), 1);
+	assert_eq!(played[0].key, a);
+	assert_eq!(env.playback()[0].item.key, a);
+}
+
+/// 短縮リンクの行き先がプレイリストなら、ギルドの `playlist_limit` で一覧を取ってキューへ入れること。
+#[tokio::test]
+async fn short_link_lookup_queues_playlist() {
+	let env = Env::new();
+	let (a, b) = (sc_key(SC_TRACK_A), sc_key(SC_TRACK_B));
+	env.set_videos(&[&a, &b]);
+	env.resolver.set_playlist(
+		SC_PLAYLIST,
+		Ok(PlaylistMeta {
+			title: Some("list".to_string()),
+			entries: vec![meta(&a), meta(&b)],
+		}),
+	);
+	env.resolver
+		.set_short_link(SC_SHORT_LINK, Ok(Query::Playlist(SC_PLAYLIST.to_string())));
+
+	env.play(SC_SHORT_LINK);
+	wait_until("追加の通知", || env.has_notice("play.playlist_queued")).await;
+	wait_until("1 曲目の再生", || started(&env.audio, &a)).await;
+
+	assert_eq!(
+		env.resolver.playlist_calls(),
+		vec![(SC_PLAYLIST.to_string(), env.config.defaults.playlist_limit)]
+	);
+	assert_eq!(env.queue_ids(), vec![b]);
+}
+
+/// 短縮リンクの問い合わせの失敗は、通常の問い合わせの失敗と同じ文面で知らせ、何も再生しないこと。
+#[tokio::test]
+async fn short_link_failure_uses_lookup_failure_notice() {
+	let env = Env::new();
+	env.resolver.set_short_link(
+		SC_SHORT_LINK,
+		Err(ResolveError::Worker {
+			code: ResolveErrorCode::NotFound,
+			message: String::new(),
+		}),
+	);
+
+	env.play(SC_SHORT_LINK);
+	wait_until("失敗の通知", || {
+		env.has_notice("error.lookup_not_found")
+	})
+	.await;
+	env.barrier().await;
+
+	assert!(plays(&env.audio).is_empty());
+	assert!(env.resolver.resolve_calls().is_empty());
+	assert!(env.queue_ids().is_empty());
 }

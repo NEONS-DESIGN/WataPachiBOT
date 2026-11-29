@@ -6,9 +6,12 @@ use twilight_model::channel::message::Embed;
 use twilight_util::builder::embed::{
 	EmbedBuilder, EmbedFieldBuilder, EmbedFooterBuilder, ImageSource,
 };
+use url::Url;
 
 use crate::config::{UiConfig, MESSAGE_URL_CHANNEL, MESSAGE_URL_GUILD, MESSAGE_URL_MESSAGE};
-use crate::domain::{ChannelId, GuildId, MessageId, TrackKey, TrackKind};
+use crate::domain::{
+	ChannelId, GuildId, MessageId, TrackKey, TrackKind, SOUNDCLOUD_API_HOST, SOUNDCLOUD_HOST,
+};
 use crate::guild::notifier::{Card, Notice, PlaylistCard, TrackCard};
 use crate::messages::{Messages, NoticeColor, RenderedNotice};
 
@@ -45,6 +48,8 @@ pub const TITLE_LIMIT: usize = 256;
 const UNKNOWN_DURATION: &str = "--:--";
 /// 切り詰めた文字列の末尾。
 const ELLIPSIS: &str = "...";
+/// カードのリンクに使う SoundCloud の曲のページの URL の方式。
+const SOUNDCLOUD_PAGE_SCHEME: &str = "https";
 /// 部品の並び (`Notice::lists`) をつなぐ区切りの部品の文字列のキー。
 const LIST_SEPARATOR_KEY: &str = "ui.list_separator";
 
@@ -346,7 +351,7 @@ fn thumbnail_url(ui: &UiConfig, id: &TrackKey) -> String {
 
 /// 曲のリンク先。音源ごとに決める。
 ///
-/// - YouTube は `ui.watch_url`、Bandcamp と直リンクは識別子の URL そのもの
+/// - YouTube は `ui.watch_url`、SoundCloud と Bandcamp と直リンクは識別子の URL そのもの
 /// - 添付は元のメッセージへのリンク (`ui.message_url`)。識別子が読めなければ (起きない) 識別子をそのまま返す
 ///
 /// # 引数
@@ -372,10 +377,72 @@ pub fn track_url(ui: &UiConfig, guild: GuildId, key: &TrackKey) -> String {
 	}
 }
 
+/// 曲のカードのリンク先。
+///
+/// - SoundCloud の番号の形 (`api-v2.soundcloud.com/tracks/<番号>`) の曲は、解決で分かった曲のページの URL
+///   (`webpage_url`) を使う。番号の形の URL はブラウザで開いても曲のページにならないため
+/// - 曲のページの URL は、https の `soundcloud.com` のものだけを使う。そうでなければ (無いときも) `track_url` と同じ
+/// - キューの一覧の行は `track_url` のまま (行は解決の結果を持たないため)
+///
+/// # 引数
+/// - `ui`: URL の雛形
+/// - `track`: 曲のカードの中身
+///
+/// # 戻り値
+/// カードのリンク先
+///
+/// # 例
+/// ```ignore
+/// let url = card_track_url(&config.ui, &track);
+/// ```
+pub fn card_track_url(ui: &UiConfig, track: &TrackCard) -> String {
+	let page = track
+		.webpage_url
+		.as_deref()
+		.filter(|_| is_soundcloud_api_key(&track.key))
+		.filter(|page| is_soundcloud_page(page));
+	match page {
+		Some(page) => page.to_owned(),
+		None => track_url(ui, track.guild, &track.key),
+	}
+}
+
+/// SoundCloud の番号の形の識別子か。
+///
+/// # 引数
+/// - `key`: 曲の識別子
+///
+/// # 戻り値
+/// SoundCloud の曲で、ホストが `api-v2.soundcloud.com` なら true
+///
+/// # 例
+/// `if is_soundcloud_api_key(&track.key) { /* 曲のページを使う */ }`
+fn is_soundcloud_api_key(key: &TrackKey) -> bool {
+	key.kind() == TrackKind::SoundCloud
+		&& Url::parse(&key.0).is_ok_and(|url| url.host_str() == Some(SOUNDCLOUD_API_HOST))
+}
+
+/// SoundCloud の曲のページとして使える URL か (https で、ホストが `soundcloud.com`)。
+///
+/// # 引数
+/// - `url`: 解決で分かった曲のページの URL
+///
+/// # 戻り値
+/// カードのリンクに使えるなら true
+///
+/// # 例
+/// `assert!(is_soundcloud_page("https://soundcloud.com/a/b"));`
+fn is_soundcloud_page(url: &str) -> bool {
+	Url::parse(url).is_ok_and(|url| {
+		url.scheme() == SOUNDCLOUD_PAGE_SCHEME && url.host_str() == Some(SOUNDCLOUD_HOST)
+	})
+}
+
 /// カードに出す曲の画像の URL。
 ///
 /// - YouTube は `ui.thumbnail_url` の画像 (渡された値は使わない)
-/// - それ以外は渡された値 (解決で分かったもの)。無ければ画像なし
+/// - それ以外 (SoundCloud、Bandcamp、添付、直リンク) は渡された値 (解決で分かったもの、`track_meta` に残した値)。
+///   無ければ画像なし
 ///
 /// # 引数
 /// - `ui`: URL の雛形
@@ -600,7 +667,7 @@ fn track_fields(
 ) -> EmbedBuilder {
 	let link = title_link(
 		&truncate(&track.title, CARD_TITLE_LIMIT),
-		&track_url(ui, track.guild, &track.key),
+		&card_track_url(ui, track),
 		FIELD_VALUE_LIMIT,
 	);
 	let builder = builder

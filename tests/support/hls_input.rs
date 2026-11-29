@@ -294,7 +294,7 @@ impl MediaSource for PullSource {
 }
 
 /// メディアを開き、音声のトラックの番号を返す。
-fn probe(source: Box<dyn MediaSource>) -> (Box<dyn FormatReader>, u32) {
+pub fn probe(source: Box<dyn MediaSource>) -> (Box<dyn FormatReader>, u32) {
 	let stream = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
 	let format = symphonia::default::get_probe()
 		.probe(

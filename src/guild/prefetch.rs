@@ -23,6 +23,10 @@ pub(crate) struct StartedStream {
 	pub thumbnail: Option<String>,
 	/// 解決で分かった長さの秒数。一覧の要素に長さが無かった曲 (Bandcamp のアルバムの曲など) に当てる。
 	pub duration_s: Option<u32>,
+	/// 解決で分かった題名。SoundCloud の曲の仮の題名 (プレイリストの要素の URL の名前など) を替えるのに使う。
+	pub title: String,
+	/// 解決で分かった曲のページの URL。SoundCloud の番号の形の曲の、再生中のカードのリンクに使う。
+	pub webpage_url: Option<String>,
 }
 
 impl StartedStream {
@@ -32,7 +36,7 @@ impl StartedStream {
 	/// - `stream`: 解決したストリーム
 	///
 	/// # 戻り値
-	/// 形式、画像の URL、長さ
+	/// 形式、画像の URL、長さ、題名、曲のページの URL
 	///
 	/// # 呼び出し例
 	/// ```ignore
@@ -43,6 +47,8 @@ impl StartedStream {
 			format_id: stream.format_id.clone(),
 			thumbnail: stream.thumbnail.clone(),
 			duration_s: stream.duration_s,
+			title: stream.title.clone(),
+			webpage_url: stream.webpage_url.clone(),
 		}
 	}
 }
@@ -397,6 +403,8 @@ mod tests {
 			format_id: FORMAT.to_owned(),
 			thumbnail: None,
 			duration_s: None,
+			title: String::new(),
+			webpage_url: None,
 		}
 	}
 

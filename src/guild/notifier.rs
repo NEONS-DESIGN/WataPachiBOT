@@ -101,6 +101,8 @@ pub struct TrackCard {
 	pub duration_s: Option<u32>,
 	/// 解決で分かった画像の URL。YouTube は使わず (識別子から決める)、分からなければ None (画像を付けない)
 	pub thumbnail: Option<String>,
+	/// 解決で分かった曲のページの URL。SoundCloud の番号の形の曲だけ、カードのリンクに使う。分からなければ None
+	pub webpage_url: Option<String>,
 	pub requester: UserId,
 	/// カードを作った時点のキューの曲数 (キューに追加のカードは追加した後の曲数)
 	pub waiting: u32,
