@@ -1,9 +1,14 @@
-//! アクターが送る通知の組み立て。
+//! アクターが送る通知の組み立てと、通知を順に送るタスク。
+//! - `spawn_notice_task` がアクターごとの通知のタスク。準備中のメッセージの編集による置き換えもここで行う
 //! - キーと差し込みの名前は `keys` にまとめる。messages/ja.toml・messages/en.toml と src/messages.rs の NOTICE_KEYS に同じキーがある
 //! - 呼び出し: `self.notify(channel, titled(keys::QUEUED, &title));`
 
+use std::sync::Arc;
+
+use tokio::sync::mpsc;
+
 use super::message::LookupKind;
-use super::notifier::{Card, Notice, PlaylistCard};
+use super::notifier::{Card, MessageRef, Notice, Notifier, PlaylistCard};
 use crate::audio::access::{Denial, VoicePermission};
 use crate::domain::{ChannelId, ResolveError, ResolveErrorCode};
 use crate::ui::embed::{code_span_text, escape_markdown};
@@ -294,4 +299,74 @@ pub(super) fn counted(card: PlaylistCard) -> Notice {
 		card: Some(Card::Playlist(card)),
 		..Notice::text(key, args)
 	}
+}
+
+/// 通知のタスクへ渡す 1 件。
+pub(super) struct QueuedNotice {
+	/// 送り先のテキストチャンネル
+	pub(super) channel: ChannelId,
+	pub(super) notice: Notice,
+	/// 同じチャンネルの準備中のメッセージを、この通知で置き換えるか。
+	/// セッションの準備の結果 (再生の開始、準備の失敗) だけが置き換える (`GuildActor::notify_outcome`)
+	pub(super) replaces_preparing: bool,
+}
+
+/// 通知を順に送る専用のタスクを起動する。アクターが送信口を捨てると、残りを送り切って終わる。
+///
+/// - `play.preparing` は送り、その場所を準備中のメッセージとして覚える
+/// - `play.slow` は準備中のメッセージを編集する。無いか編集に失敗したら新しく送り、それを準備中のメッセージにする
+/// - 準備の結果の通知 (`replaces_preparing`) は、同じチャンネルの準備中のメッセージがあれば編集して置き換え、
+///   覚えを消す。編集に失敗したら新しく送る
+/// - それ以外 (別の人のコマンドへの応答など) は新しく送り、準備中のメッセージは残す
+///
+/// # 引数
+/// - `notifier`: 通知の送り先
+///
+/// # 戻り値
+/// 通知を渡す送信口 (待たずに渡せる)
+///
+/// # 呼び出し例
+/// ```ignore
+/// let notices = spawn_notice_task(deps.notifier.clone());
+/// notices.send(QueuedNotice { channel, notice, replaces_preparing: false })?;
+/// ```
+pub(super) fn spawn_notice_task(
+	notifier: Arc<dyn Notifier>,
+) -> mpsc::UnboundedSender<QueuedNotice> {
+	let (tx, mut rx) = mpsc::unbounded_channel::<QueuedNotice>();
+	tokio::spawn(async move {
+		let mut preparing: Option<MessageRef> = None;
+		while let Some(QueuedNotice {
+			channel,
+			notice,
+			replaces_preparing,
+		}) = rx.recv().await
+		{
+			match notice.key {
+				keys::PREPARING => {
+					preparing = notifier.send(channel, notice).await;
+				}
+				keys::SLOW => {
+					if let Some(target) = preparing.filter(|t| t.channel == channel) {
+						if notifier.edit(target, notice.clone()).await {
+							continue;
+						}
+					}
+					preparing = notifier.send(channel, notice).await;
+				}
+				_ => {
+					if let Some(target) =
+						preparing.filter(|t| replaces_preparing && t.channel == channel)
+					{
+						preparing = None;
+						if notifier.edit(target, notice.clone()).await {
+							continue;
+						}
+					}
+					notifier.send(channel, notice).await;
+				}
+			}
+		}
+	});
+	tx
 }

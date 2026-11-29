@@ -21,11 +21,11 @@ use super::supervise::Trigger;
 use super::GuildActor;
 use crate::db::{playback, settings};
 use crate::domain::ChannelId;
-use crate::guild::actor::{check_access, AccessPurpose};
 use crate::guild::message::{ClearRange, CommandContext, GuildCommand};
 use crate::guild::notices::{denial_notice, keys, plain, titled, with_args};
 use crate::guild::state::{PlayerState, SessionChannels};
 use crate::guild::store::{self, QueueEdit};
+use crate::guild::voice_call::{check_access, AccessPurpose};
 
 /// `?vol` で受け付ける百分率の下限。
 const VOLUME_PERCENT_MIN: u16 = 1;

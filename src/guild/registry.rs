@@ -16,6 +16,7 @@ use tokio::time::Instant;
 use super::actor;
 use super::message::{GuildMessage, VoiceLink};
 use super::notifier::Notifier;
+use super::voice_call;
 use crate::audio::access::VoiceAccess;
 use crate::audio::backend::AudioBackend;
 use crate::audio::limits::VoiceLimits;
@@ -411,7 +412,7 @@ impl RegistryInner {
 		{
 			tracing::warn!(guild = guild.get(), "引き継げなかった接続を切断します");
 			let limit = VoiceLimits::new(&self.deps.config.voice).disconnect();
-			tokio::spawn(actor::disconnect_within(guild, limit, voice));
+			tokio::spawn(voice_call::disconnect_within(guild, limit, voice));
 		}
 	}
 }
