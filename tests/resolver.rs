@@ -15,7 +15,8 @@ use watapachi_bot::config::{CacheConfig, DbConfig, PlaybackConfig};
 use watapachi_bot::db::Database;
 use watapachi_bot::domain::{Priority, ResolveError, ResolveErrorCode, VideoId};
 use watapachi_bot::resolver::cached::{
-	normalize_query, parse_content_range_total, CachedResolver, HttpStreamLength, StreamLength,
+	available_wait, normalize_query, parse_content_range_total, CachedResolver, HttpStreamLength,
+	StreamLength,
 };
 use watapachi_bot::resolver::protocol::WorkerRequest;
 use watapachi_bot::resolver::Resolver;
@@ -64,6 +65,11 @@ fn cache_config() -> CacheConfig {
 }
 
 fn fixture(replies: Vec<Result<Value, ResolveError>>) -> Fixture {
+	fixture_with(replies, playback())
+}
+
+/// `[playback]` の設定を指定して一式を作る。
+fn fixture_with(replies: Vec<Result<Value, ResolveError>>, playback: PlaybackConfig) -> Fixture {
 	let dir = tempfile::tempdir().unwrap();
 	let db = Database::open(
 		&dir.path().join("t.db"),
@@ -81,7 +87,7 @@ fn fixture(replies: Vec<Result<Value, ResolveError>>) -> Fixture {
 		db.handles.clone(),
 		length.clone(),
 		cache_config(),
-		playback(),
+		playback,
 	);
 	Fixture {
 		resolver,
@@ -223,6 +229,59 @@ async fn missing_filesize_is_filled_by_stream_length() {
 		.unwrap();
 	assert_eq!(s2.filesize, 777);
 	assert_eq!(f.length.calls(), 1);
+}
+
+/// 全長の補完の前に、`available_at` まで待つこと。
+#[tokio::test]
+async fn stream_length_waits_for_available_at() {
+	let available_at = now() + 2;
+	let mut reply = resolve_reply(3600, None).unwrap();
+	reply["available_at"] = json!(available_at);
+	let f = fixture(vec![Ok(reply)]);
+	let s = f
+		.resolver
+		.resolve(&vid(), Priority::Interactive)
+		.await
+		.unwrap();
+	assert_eq!(s.filesize, 777);
+	assert_eq!(f.length.calls(), 1);
+	assert!(
+		f.length.last_called_ms() >= available_at * 1000,
+		"available_at より前に全長を取った"
+	);
+}
+
+/// `available_at` までの待ちは `available_wait_max_secs` で抑えること。
+#[tokio::test]
+async fn stream_length_wait_is_capped() {
+	let start_ms = now() * 1000;
+	let mut reply = resolve_reply(3600, None).unwrap();
+	reply["available_at"] = json!(now() + 3600);
+	let mut config = playback();
+	config.available_wait_max_secs = 1;
+	let f = fixture_with(vec![Ok(reply)], config);
+	f.resolver
+		.resolve(&vid(), Priority::Interactive)
+		.await
+		.unwrap();
+	assert_eq!(f.length.calls(), 1);
+	let waited_ms = f.length.last_called_ms() - start_ms;
+	assert!(
+		(1_000..10_000).contains(&waited_ms),
+		"待ちが上限で抑えられていない: {waited_ms} ms"
+	);
+}
+
+#[test]
+fn available_wait_is_bounded() {
+	let max = Duration::from_secs(60);
+	assert_eq!(available_wait(None, 0, max), Duration::ZERO);
+	assert_eq!(available_wait(Some(10), 9_000, max), Duration::from_secs(1));
+	// 過ぎていれば待たない
+	assert_eq!(available_wait(Some(10), 10_001, max), Duration::ZERO);
+	// 上限で抑える
+	assert_eq!(available_wait(Some(1_000), 0, max), max);
+	assert_eq!(available_wait(Some(i64::MAX), 0, max), max);
 }
 
 #[tokio::test]

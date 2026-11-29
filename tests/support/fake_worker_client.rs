@@ -2,8 +2,9 @@
 //! - 応答は呼び出し順に取り出す。記録した要求で呼び出し回数と内容を確かめる
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -53,6 +54,8 @@ impl WorkerClient for FakeWorkerClient {
 pub struct FakeLength {
 	pub size: u64,
 	pub calls: AtomicUsize,
+	/// 最後に呼ばれた時刻 (UNIX ミリ秒)。呼ばれていなければ 0
+	pub last_called_ms: AtomicI64,
 }
 
 impl FakeLength {
@@ -60,11 +63,17 @@ impl FakeLength {
 		Self {
 			size,
 			calls: AtomicUsize::new(0),
+			last_called_ms: AtomicI64::new(0),
 		}
 	}
 
 	pub fn calls(&self) -> usize {
 		self.calls.load(Ordering::SeqCst)
+	}
+
+	/// 最後に呼ばれた時刻 (UNIX ミリ秒)。
+	pub fn last_called_ms(&self) -> i64 {
+		self.last_called_ms.load(Ordering::SeqCst)
 	}
 }
 
@@ -76,6 +85,11 @@ impl StreamLength for FakeLength {
 		_headers: &BTreeMap<String, String>,
 	) -> Result<u64, ResolveError> {
 		self.calls.fetch_add(1, Ordering::SeqCst);
+		let now_ms = SystemTime::now()
+			.duration_since(UNIX_EPOCH)
+			.map(|elapsed| elapsed.as_millis() as i64)
+			.unwrap_or(0);
+		self.last_called_ms.store(now_ms, Ordering::SeqCst);
 		Ok(self.size)
 	}
 }

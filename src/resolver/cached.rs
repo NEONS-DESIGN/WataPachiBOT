@@ -9,7 +9,8 @@
 //! - 時刻は実時間。期限の判断は `expires_at` と `playback.url_refresh_margin_secs` で行う
 //! - `expires_at` が不明 (None) の結果はキャッシュしない
 //! - 応答の型は厳密に検査する。必須項目の欠落は `Worker(Internal)`、一覧の不正な要素は捨てる
-//! - `filesize` が無い応答は `StreamLength` で全長を取る
+//! - `filesize` が無い応答は `StreamLength` で全長を取る。`available_at` が先なら、その時刻
+//!   (今から `playback.available_wait_max_secs` までに抑える) まで待ってから取る。それまで URL は 403 で拒まれるため
 //! - ミスのときのキャッシュの保存は切り離して行い、結果を待たずに返す。保存の失敗は警告ログだけにする
 //!
 //! 呼び出し方:
@@ -22,7 +23,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -56,6 +57,8 @@ const UNAVAILABLE_CODES: [ResolveErrorCode; 3] = [
 const HTTPS_PROTOCOL: &str = "https";
 /// 浮動小数で正確に表せる整数の上限 (2^53)。
 const MAX_EXACT_FLOAT_INT: f64 = 9_007_199_254_740_992.0;
+/// 1 秒のミリ秒。
+const MILLIS_PER_SEC: i64 = 1_000;
 
 /// ストリームの全長 (バイト) を得る手段。`filesize` が無い応答の補完に使う。
 ///
@@ -172,6 +175,46 @@ impl StreamLength for HttpStreamLength {
 		}
 		Err(internal(format!("全長の取得で HTTP {status}")))
 	}
+}
+
+/// 全長を取る前に `available_at` まで待つ時間。
+///
+/// - `available_at` までは URL が 403 で拒まれるため、それまで待つ
+/// - 待ちは `max` (`playback.available_wait_max_secs`) までに抑える。チャンクの最初の取得の待ちと同じ考え方
+///
+/// # 引数
+/// - `available_at`: 解決結果の利用開始時刻 (UNIX 秒)。None は待たない
+/// - `now_ms`: 今の時刻 (UNIX ミリ秒)
+/// - `max`: 待つ時間の上限
+///
+/// # 戻り値
+/// 待つ時間。過ぎていれば、または None なら ZERO
+///
+/// # 例
+/// `assert_eq!(available_wait(Some(10), 9_000, Duration::from_secs(60)), Duration::from_secs(1));`
+pub fn available_wait(available_at: Option<i64>, now_ms: i64, max: Duration) -> Duration {
+	let Some(available_at) = available_at else {
+		return Duration::ZERO;
+	};
+	let remaining = available_at
+		.saturating_mul(MILLIS_PER_SEC)
+		.saturating_sub(now_ms);
+	u64::try_from(remaining)
+		.map(Duration::from_millis)
+		.unwrap_or(Duration::ZERO)
+		.min(max)
+}
+
+/// 今の時刻 (UNIX ミリ秒)。時計が 1970 年より前なら 0。
+///
+/// # 例
+/// `let wait = available_wait(stream.available_at, unix_millis_now(), max);`
+fn unix_millis_now() -> i64 {
+	SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.ok()
+		.and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+		.unwrap_or(0)
 }
 
 /// 検索語をキャッシュの鍵にそろえる。NFKC にして小文字化する。
@@ -560,6 +603,7 @@ impl CachedResolver {
 
 	/// ワーカーに解決させ、全長を補完し、キャッシュの保存を切り離して始める。
 	///
+	/// - 全長の補完が要り、`available_at` が先なら、その時刻 (上限は `playback.available_wait_max_secs`) まで待つ
 	/// - ワーカーが動画を使えない (削除済み、非公開、地域制限) と返したら、その動画を指す検索のキャッシュの
 	///   削除を切り離して始める。削除は待たない
 	///
@@ -600,6 +644,16 @@ impl CachedResolver {
 		let filesize = match parsed.filesize {
 			Some(size) => size,
 			None if !parsed.is_live && parsed.protocol == HTTPS_PROTOCOL => {
+				let max = Duration::from_secs(self.playback.available_wait_max_secs);
+				let wait = available_wait(parsed.available_at, unix_millis_now(), max);
+				if !wait.is_zero() {
+					tracing::info!(
+						video_id = %video_id.0,
+						wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+						"全長を取る前に available_at まで待ちます"
+					);
+					tokio::time::sleep(wait).await;
+				}
 				self.length
 					.length(&parsed.url, &parsed.http_headers)
 					.await?
