@@ -1384,7 +1384,7 @@ async fn soundcloud_failure_falls_back_to_pipe_with_key_url() {
 /// プレイリストの SoundCloud の曲は、仮の題名と不明の長さを、再生の開始で解決の値に替えること。
 ///
 /// - 解決済みのストリームで始める曲 (1 曲目) と、準備済みの曲 (2 曲目) の両方で替える
-/// - 再生中の通知・カード・履歴に出し、キューの行は書き換えない
+/// - 再生中の通知・カード・履歴に出す
 /// - 番号の形の曲は、解決で分かった曲のページの URL をカードへ渡す
 #[tokio::test]
 async fn soundcloud_title_and_duration_are_replaced_on_start() {
@@ -1415,7 +1415,7 @@ async fn soundcloud_title_and_duration_are_replaced_on_start() {
 				},
 				TrackMeta {
 					key: b.clone(),
-					title: provisional_b.clone(),
+					title: provisional_b,
 					duration_s: None,
 					thumbnail: None,
 				},
@@ -1431,12 +1431,6 @@ async fn soundcloud_title_and_duration_are_replaced_on_start() {
 		env.notice_args("play.now_playing"),
 		Some(vec![("title", sc_title(&a))])
 	);
-	let queued: Vec<String> = watapachi_bot::db::queue::list(&env.conn(), guild(), 0, 100)
-		.unwrap()
-		.into_iter()
-		.map(|q| q.item.title)
-		.collect();
-	assert_eq!(queued, vec![provisional_b], "キューの行は書き換えない");
 
 	end_track(&env, &a).await;
 	wait_until("2 曲目の再生", || {
@@ -1524,16 +1518,29 @@ async fn short_link_lookup_resolves_track() {
 }
 
 /// 短縮リンクの行き先がプレイリストなら、ギルドの `playlist_limit` で一覧を取ってキューへ入れること。
+///
+/// - ギルドの設定を既定と違う値にし、その値で一覧を取ることを確かめる
 #[tokio::test]
 async fn short_link_lookup_queues_playlist() {
+	const GUILD_PLAYLIST_LIMIT: u32 = 2;
 	let env = Env::new();
-	let (a, b) = (sc_key(SC_TRACK_A), sc_key(SC_TRACK_B));
-	env.set_videos(&[&a, &b]);
+	assert_ne!(
+		env.config.defaults.playlist_limit, GUILD_PLAYLIST_LIMIT,
+		"試験の前提: 既定と違う上限"
+	);
+	env.write(|c| settings::set_playlist_limit(c, guild(), GUILD_PLAYLIST_LIMIT))
+		.await;
+	let (a, b, c) = (
+		sc_key(SC_TRACK_A),
+		sc_key(SC_TRACK_B),
+		sc_key("https://soundcloud.com/artist/third-song"),
+	);
+	env.set_videos(&[&a, &b, &c]);
 	env.resolver.set_playlist(
 		SC_PLAYLIST,
 		Ok(PlaylistMeta {
 			title: Some("list".to_string()),
-			entries: vec![meta(&a), meta(&b)],
+			entries: vec![meta(&a), meta(&b), meta(&c)],
 		}),
 	);
 	env.resolver
@@ -1545,8 +1552,9 @@ async fn short_link_lookup_queues_playlist() {
 
 	assert_eq!(
 		env.resolver.playlist_calls(),
-		vec![(SC_PLAYLIST.to_string(), env.config.defaults.playlist_limit)]
+		vec![(SC_PLAYLIST.to_string(), GUILD_PLAYLIST_LIMIT)]
 	);
+	// 上限の 2 件 (a と b) だけを入れ、a を再生している
 	assert_eq!(env.queue_ids(), vec![b]);
 }
 

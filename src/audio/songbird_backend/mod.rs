@@ -170,6 +170,7 @@ impl InputFactory {
 	///
 	/// - `use_pipe` なら `PipeInput` を起動する。URL は、YouTube は `watch_url` の `{id}` を動画 ID にしたもの、
 	///   SoundCloud と Bandcamp は識別子の URL そのもの (SoundCloud はページの形も番号の形も yt-dlp が扱う)。
+	///   SoundCloud の曲は Cookie の指定 (`PipeSpec::cookie_args`) を外して起動する。
 	///   子の起動を伴う同期の処理のため、非同期の文脈からは `spawn_blocking` の中で呼ぶ
 	/// - 解決結果が断片の目録 (`hls`) を持てば、`HlsRequest` を SoundCloud 用の Client (`hls_client`) で作る。
 	///   音声の層からは `ChunkedRequest` と同じに見える (取り消しは `InputCancel::Chunk`)
@@ -201,7 +202,13 @@ impl InputFactory {
 				TrackKind::YouTube => self.watch_url.replace(VIDEO_ID_PLACEHOLDER, &request.key.0),
 				_ => request.key.0.clone(),
 			};
-			let pipe = PipeInput::spawn(&self.pipe.load(), &url, &self.job)?;
+			// SoundCloud の取得にはブラウザの Cookie を使わない。YouTube と Bandcamp は設定のまま付ける
+			let spec = self.pipe.load();
+			let pipe = if request.key.kind() == TrackKind::SoundCloud {
+				PipeInput::spawn(&spec.without_cookies(), &url, &self.job)?
+			} else {
+				PipeInput::spawn(&spec, &url, &self.job)?
+			};
 			let failure = pipe.failure();
 			let cancel = InputCancel::Pipe(pipe.cancel_handle());
 			let activity = pipe.read_activity();

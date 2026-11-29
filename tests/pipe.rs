@@ -44,6 +44,7 @@ fn fake_spec() -> PipeSpec {
 	PipeSpec {
 		python: python::test_python(),
 		args: vec![fixture("fake_ytdlp.py")],
+		cookie_args: Vec::new(),
 	}
 }
 
@@ -124,6 +125,7 @@ fn pipe_spawn_failure_is_audio_error() {
 	let spec = PipeSpec {
 		python: PathBuf::from("Z:/no/such/python.exe"),
 		args: vec![],
+		cookie_args: Vec::new(),
 	};
 	let result = PipeInput::spawn(&spec, FIXTURE_URL, &Job::new().unwrap());
 	assert!(matches!(result, Err(AudioError::Failed(_))));
@@ -240,12 +242,47 @@ fn spec_from_config_builds_ytdlp_args() {
 	assert_eq!(spec.python, python);
 	assert_eq!(&spec.args[..2], ["-m", "yt_dlp"]);
 	assert!(spec.args.windows(2).any(|w| w == ["-o", "-"]));
-	assert!(spec
-		.args
-		.windows(2)
-		.any(|w| w == ["--cookies-from-browser", "firefox"]));
+	// Cookie の指定は別の欄に持ち、SoundCloud 用の写しでは外れる
+	assert_eq!(spec.cookie_args, ["--cookies-from-browser", "firefox"]);
+	assert!(!spec.args.contains(&"--cookies-from-browser".to_owned()));
+	let without = spec.without_cookies();
+	assert!(without.cookie_args.is_empty());
+	assert_eq!(without.args, spec.args);
+	assert_eq!(without.python, spec.python);
 	config.worker.cookies_browser.clear();
-	assert!(!PipeSpec::from_config(&config, python)
-		.args
-		.contains(&"--cookies-from-browser".to_owned()));
+	assert!(PipeSpec::from_config(&config, python)
+		.cookie_args
+		.is_empty());
+}
+
+/// 起動の引数は `args`、`cookie_args`、`--`、URL の順に並ぶこと。
+#[test]
+fn spawn_appends_cookie_args_before_url() {
+	let dir = tempfile::tempdir().unwrap();
+	let wav_path = dir.path().join("a.wav");
+	std::fs::write(&wav_path, wav::sine_wav(0.1)).unwrap();
+	let args_path = dir.path().join("args.txt");
+	let encode = |path: &Path| -> String {
+		url::form_urlencoded::byte_serialize(path.to_string_lossy().as_bytes()).collect()
+	};
+	let url = format!(
+		"http://fixture.invalid/?file={}&args={}",
+		encode(&wav_path),
+		encode(&args_path)
+	);
+	let spec = PipeSpec {
+		cookie_args: vec!["--cookies-from-browser".to_owned(), "firefox".to_owned()],
+		..fake_spec()
+	};
+	// Job を捨てると子が終わるため、読み終えるまで持つ
+	let job = Job::new().unwrap();
+	let input = PipeInput::spawn(&spec, &url, &job).unwrap();
+	assert!(!read_all_raw(input.into_input()).is_empty());
+	let recorded = std::fs::read_to_string(&args_path).unwrap();
+	let recorded: Vec<&str> = recorded.lines().collect();
+	assert_eq!(
+		recorded,
+		vec!["--cookies-from-browser", "firefox"],
+		"偽 yt-dlp は python の後のスクリプトのパスを数えない"
+	);
 }

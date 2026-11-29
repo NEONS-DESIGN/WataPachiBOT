@@ -52,6 +52,8 @@ use crate::platform::CREATE_NO_WINDOW;
 const URL_PLACEHOLDER: &str = "<url>";
 /// 子に渡してよい URL のスキーム。
 const ALLOWED_SCHEMES: [&str; 2] = ["http", "https"];
+/// ブラウザの Cookie を使わせる yt-dlp のオプション。
+const COOKIES_FROM_BROWSER: &str = "--cookies-from-browser";
 /// これより後の引数をオプションとして読ませない区切り。
 const END_OF_OPTIONS: &str = "--";
 /// 標準出力の終わりから子の終了を待つ上限。設定項目に無いため固定値にする。
@@ -67,8 +69,11 @@ pub struct PipeSpec {
 	pub python: PathBuf,
 	/// python の後に付ける引数。本番は
 	/// `["-m", "yt_dlp", "--quiet", "--no-warnings", "--no-playlist", "-f", <pipe_format>, "-o", "-"]`
-	/// と Cookie の指定。`--` と URL は `PipeInput::spawn` が最後に足す。
+	/// と User-Agent の指定。`--` と URL は `PipeInput::spawn` が最後に足す。
 	pub args: Vec<String>,
+	/// Cookie の指定 (`["--cookies-from-browser", <ブラウザ>]`)。使わなければ空。
+	/// `args` の後に付ける。SoundCloud の曲では付けない (`without_cookies`)
+	pub cookie_args: Vec<String>,
 }
 
 impl PipeSpec {
@@ -76,7 +81,7 @@ impl PipeSpec {
 	///
 	/// - 引数の `python` を python にする (起動時に選んだ環境の python.exe)
 	/// - `playback.pipe_format` を `-f` に渡す
-	/// - `worker.cookies_browser` が空でなければ `--cookies-from-browser` を付ける
+	/// - `worker.cookies_browser` が空でなければ、`cookie_args` を `--cookies-from-browser <ブラウザ>` にする
 	/// - `worker.user_agent` が空でなければ `--user-agent` を付ける
 	///
 	/// # 引数
@@ -103,17 +108,38 @@ impl PipeSpec {
 		args.push(config.playback.pipe_format.clone());
 		args.push("-o".to_owned());
 		args.push("-".to_owned());
-		if !config.worker.cookies_browser.is_empty() {
-			args.push("--cookies-from-browser".to_owned());
-			args.push(config.worker.cookies_browser.clone());
-		}
 		if !config.worker.user_agent.is_empty() {
 			args.push("--user-agent".to_owned());
 			args.push(config.worker.user_agent.clone());
 		}
+		let cookie_args = if config.worker.cookies_browser.is_empty() {
+			Vec::new()
+		} else {
+			vec![
+				COOKIES_FROM_BROWSER.to_owned(),
+				config.worker.cookies_browser.clone(),
+			]
+		};
 		PipeSpec {
 			python: python.to_path_buf(),
 			args,
+			cookie_args,
+		}
+	}
+
+	/// Cookie の指定を外した起動方法を返す。SoundCloud の曲の PipeInput に使う。
+	///
+	/// - SoundCloud の取得にブラウザのログインの Cookie を使わないため。`args` はそのまま
+	///
+	/// # 戻り値
+	/// `cookie_args` を空にした写し
+	///
+	/// # 例
+	/// `let pipe = PipeInput::spawn(&spec.without_cookies(), url, &job)?;`
+	pub fn without_cookies(&self) -> PipeSpec {
+		PipeSpec {
+			cookie_args: Vec::new(),
+			..self.clone()
 		}
 	}
 }
@@ -268,7 +294,8 @@ pub struct PipeInput {
 impl PipeInput {
 	/// 子を起動して Job に入れる。
 	///
-	/// - `url` は http / https だけを受ける。`--` の後の最後の引数として渡す (シェルを通さない)
+	/// - 引数は `spec.args`、`spec.cookie_args`、`--`、`url` の順 (シェルを通さない)
+	/// - `url` は http / https だけを受ける。`--` の後の最後の引数として渡す
 	/// - 標準入力は閉じ、標準出力はパイプにする。標準エラーは読み取りスレッドへ渡す
 	/// - `job` (Bot 全体) と子ごとの Job の両方に入れる。子ごとの Job は取り消しの口が持つ
 	///
@@ -289,6 +316,7 @@ impl PipeInput {
 			.map_err(|error| AudioError::Failed(format!("yt-dlp の Job を作れません: {error}")))?;
 		let mut child = Command::new(&spec.python)
 			.args(&spec.args)
+			.args(&spec.cookie_args)
 			.arg(END_OF_OPTIONS)
 			.arg(url)
 			.stdin(Stdio::null())

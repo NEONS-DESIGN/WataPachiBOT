@@ -512,6 +512,22 @@ fn now_playing_card_uses_webpage_url_for_api_form() {
 	let embed = card_notice_embed("play.now_playing", Card::NowPlaying(page_form), None);
 	assert_eq!(embed.fields[0].value, format!("[曲名]({SOUNDCLOUD_KEY})"));
 
+	// 前後の空白・途中の改行とタブは、読み直した URL では消える (リンクの記法を崩さない)
+	for padded in [
+		format!("  {SOUNDCLOUD_PAGE}\n"),
+		"https://soundcloud.com/artist/api\n-song".to_owned(),
+		"https://soundcloud.com/artist/\tapi-song".to_owned(),
+	] {
+		let mut card = card.clone();
+		card.webpage_url = Some(padded.clone());
+		let embed = card_notice_embed("play.now_playing", Card::NowPlaying(card), None);
+		assert_eq!(
+			embed.fields[0].value,
+			format!("[曲名]({SOUNDCLOUD_PAGE})"),
+			"{padded:?}"
+		);
+	}
+
 	// 曲のページとして読めない値は使わない
 	let mut odd = card;
 	odd.webpage_url = Some("https://example.com/x".to_owned());

@@ -382,6 +382,8 @@ pub fn track_url(ui: &UiConfig, guild: GuildId, key: &TrackKey) -> String {
 /// - SoundCloud の番号の形 (`api-v2.soundcloud.com/tracks/<番号>`) の曲は、解決で分かった曲のページの URL
 ///   (`webpage_url`) を使う。番号の形の URL はブラウザで開いても曲のページにならないため
 /// - 曲のページの URL は、https の `soundcloud.com` のものだけを使う。そうでなければ (無いときも) `track_url` と同じ
+/// - 返すのは読み直した URL の文字列 (`Url::as_str`)。前後の空白や途中の改行・タブは読み直しで消えるか
+///   符号化されるため、Markdown のリンクを崩さない
 /// - キューの一覧の行は `track_url` のまま (行は解決の結果を持たないため)
 ///
 /// # 引数
@@ -400,9 +402,9 @@ pub fn card_track_url(ui: &UiConfig, track: &TrackCard) -> String {
 		.webpage_url
 		.as_deref()
 		.filter(|_| is_soundcloud_api_key(&track.key))
-		.filter(|page| is_soundcloud_page(page));
+		.and_then(soundcloud_page);
 	match page {
-		Some(page) => page.to_owned(),
+		Some(page) => page.as_str().to_owned(),
 		None => track_url(ui, track.guild, &track.key),
 	}
 }
@@ -422,18 +424,19 @@ fn is_soundcloud_api_key(key: &TrackKey) -> bool {
 		&& Url::parse(&key.0).is_ok_and(|url| url.host_str() == Some(SOUNDCLOUD_API_HOST))
 }
 
-/// SoundCloud の曲のページとして使える URL か (https で、ホストが `soundcloud.com`)。
+/// 解決で分かった曲のページの URL を読み、SoundCloud の曲のページとして使えるものだけを返す
+/// (https で、ホストが `soundcloud.com`)。
 ///
 /// # 引数
 /// - `url`: 解決で分かった曲のページの URL
 ///
 /// # 戻り値
-/// カードのリンクに使えるなら true
+/// 読み直した URL。読めない、または使えなければ None
 ///
 /// # 例
-/// `assert!(is_soundcloud_page("https://soundcloud.com/a/b"));`
-fn is_soundcloud_page(url: &str) -> bool {
-	Url::parse(url).is_ok_and(|url| {
+/// `let page = soundcloud_page("https://soundcloud.com/a/b");`
+fn soundcloud_page(url: &str) -> Option<Url> {
+	Url::parse(url).ok().filter(|url| {
 		url.scheme() == SOUNDCLOUD_PAGE_SCHEME && url.host_str() == Some(SOUNDCLOUD_HOST)
 	})
 }

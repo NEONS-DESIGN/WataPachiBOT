@@ -60,6 +60,8 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const QUIET: Duration = Duration::from_millis(500);
 /// 試験で使う動画 ID。
 const VIDEO_ID: &str = "dQw4w9WgXcQ";
+/// 試験の PipeSpec の Cookie の指定 (本番の `--cookies-from-browser firefox` と同じ形)。
+const TEST_COOKIE_ARGS: [&str; 2] = ["--cookies-from-browser", "firefox"];
 
 /// 取り直しを常に失敗させる偽の UrlRefresher。
 struct NoRefresh;
@@ -159,6 +161,7 @@ fn factory_parts(
 		pipe: Arc::new(ArcSwap::from_pointee(PipeSpec {
 			python: python::test_python(),
 			args: vec![fixture("fake_ytdlp.py")],
+			cookie_args: TEST_COOKIE_ARGS.iter().map(|s| (*s).to_owned()).collect(),
 		})),
 		job: Arc::new(Job::new().unwrap()),
 		watch_url: watch_url.to_owned(),
@@ -773,20 +776,13 @@ fn factory_pipe_uses_watch_url() {
 	);
 }
 
-/// SoundCloud の曲の PipeInput は、`watch_url` ではなく識別子の URL そのものを yt-dlp に渡すこと。
-#[test]
-fn factory_pipe_uses_soundcloud_key_url() {
-	let dir = tempfile::tempdir().unwrap();
-	let bytes = wav::sine_wav(0.2);
-	std::fs::write(dir.path().join("sc.wav"), &bytes).unwrap();
-	let encoded: String =
-		url::form_urlencoded::byte_serialize(dir.path().to_string_lossy().as_bytes()).collect();
-	let key = TrackKey(format!(
-		"https://soundcloud.com/artist/track?file={encoded}/sc.wav"
-	));
-	assert_eq!(key.kind(), TrackKind::SoundCloud, "試験の前提");
-	// watch_url を使うと file の無い URL になり、偽 yt-dlp は失敗する
-	let inputs = factory("http://fixture.invalid/?id={id}");
+/// URL の問い合わせの値にするため、パスを符号化する。
+fn encode_path(path: &Path) -> String {
+	url::form_urlencoded::byte_serialize(path.to_string_lossy().as_bytes()).collect()
+}
+
+/// `use_pipe` の要求で入力を作って最後まで読み、出力と、偽 yt-dlp が記録した `--` より前の引数を返す。
+fn run_pipe(inputs: &InputFactory, key: TrackKey, args_path: &Path) -> (Vec<u8>, Vec<String>) {
 	let built = inputs
 		.build(&PlayRequest {
 			key,
@@ -801,8 +797,67 @@ fn factory_pipe_uses_soundcloud_key_url() {
 	};
 	let mut out = Vec::new();
 	stream.input.read_to_end(&mut out).unwrap();
+	assert!(failure.get().is_none(), "{:?}", failure.get());
+	let args = std::fs::read_to_string(args_path)
+		.unwrap()
+		.lines()
+		.map(str::to_owned)
+		.collect();
+	(out, args)
+}
+
+/// SoundCloud の曲の PipeInput は、識別子の URL そのものを yt-dlp に渡し、Cookie の指定を付けないこと。
+/// YouTube と Bandcamp の曲は、今までどおり Cookie の指定を付けること。
+#[test]
+fn factory_pipe_omits_cookies_only_for_soundcloud() {
+	let dir = tempfile::tempdir().unwrap();
+	let bytes = wav::sine_wav(0.2);
+	let wav_path = dir.path().join("a.wav");
+	std::fs::write(&wav_path, &bytes).unwrap();
+	let args_path = dir.path().join("args.txt");
+	let query = format!(
+		"file={}&args={}",
+		encode_path(&wav_path),
+		encode_path(&args_path)
+	);
+	// 偽 yt-dlp が記録するのは、スクリプトのパスの後から `--` の前までの引数
+	let with_cookies: Vec<String> = TEST_COOKIE_ARGS.iter().map(|s| (*s).to_owned()).collect();
+	let inputs = factory(&format!("http://fixture.invalid/?{query}&v={{id}}"));
+
+	let soundcloud = TrackKey(format!("https://soundcloud.com/artist/track?{query}"));
+	assert_eq!(soundcloud.kind(), TrackKind::SoundCloud, "試験の前提");
+	let (out, args) = run_pipe(&inputs, soundcloud, &args_path);
+	// watch_url を使っていれば v= の付いた URL になるが、中身はどちらも同じため、Cookie の有無で見分ける
 	assert_eq!(out, bytes);
-	assert!(failure.get().is_none());
+	assert!(args.is_empty(), "Cookie を付けない: {args:?}");
+
+	let (out, args) = run_pipe(&inputs, TrackKey(VIDEO_ID.to_owned()), &args_path);
+	assert_eq!(out, bytes);
+	assert_eq!(args, with_cookies, "YouTube は Cookie を付ける");
+
+	let bandcamp = TrackKey(format!("https://a.bandcamp.com/track/s?{query}"));
+	assert_eq!(bandcamp.kind(), TrackKind::Bandcamp, "試験の前提");
+	let (out, args) = run_pipe(&inputs, bandcamp, &args_path);
+	assert_eq!(out, bytes);
+	assert_eq!(args, with_cookies, "Bandcamp は Cookie を付ける");
+}
+
+/// SoundCloud の曲の PipeInput は、`watch_url` ではなく識別子の URL そのものを yt-dlp に渡すこと。
+#[test]
+fn factory_pipe_uses_soundcloud_key_url() {
+	let dir = tempfile::tempdir().unwrap();
+	let bytes = wav::sine_wav(0.2);
+	std::fs::write(dir.path().join("sc.wav"), &bytes).unwrap();
+	let args_path = dir.path().join("args.txt");
+	let key = TrackKey(format!(
+		"https://soundcloud.com/artist/track?file={}/sc.wav&args={}",
+		encode_path(dir.path()),
+		encode_path(&args_path)
+	));
+	// watch_url を使うと file の無い URL になり、偽 yt-dlp は失敗する
+	let inputs = factory("http://fixture.invalid/?id={id}");
+	let (out, _) = run_pipe(&inputs, key, &args_path);
+	assert_eq!(out, bytes);
 }
 
 /// PipeInput の子が異常終了したら、標準出力の終わりで失敗を記録し、曲の終わりを `TrackFailed` にすること。
