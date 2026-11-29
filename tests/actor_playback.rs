@@ -20,7 +20,9 @@ use fake_notifier::Logged::{Edited, Sent};
 use watapachi_bot::audio::backend::{AudioError, AudioEvent, PlayRequest};
 use watapachi_bot::db::queue::NewQueueItem;
 use watapachi_bot::db::settings;
-use watapachi_bot::domain::{ChannelId, GuildId, Priority, ResolveError, TrackKey, UserId};
+use watapachi_bot::domain::{
+	ChannelId, GuildId, PlaylistMeta, Priority, ResolveError, TrackKey, TrackMeta, UserId,
+};
 use watapachi_bot::guild::message::{
 	GuildCommand, GuildMessage, LookupKind, QueryResult, TickKind,
 };
@@ -164,6 +166,54 @@ async fn playlist_starts_first_and_queues_rest() {
 		vec![(PLAYLIST_URL.to_string(), env.config.defaults.playlist_limit)]
 	);
 	assert_eq!(env.playback()[0].item.key, a);
+}
+
+/// 一覧の要素に長さが無い曲 (Bandcamp のアルバムの曲など) は、解決で分かった長さを
+/// 再生中のカードと履歴に当てる。解決済みのストリームで始める曲と、準備済み (`preload`) の曲の両方で当てる。
+#[tokio::test]
+async fn playlist_entry_without_duration_takes_resolved_duration() {
+	let env = Env::new();
+	let (a, b) = (vid('a'), vid('b'));
+	env.set_videos(&[&a, &b]);
+	env.resolver.set_playlist(
+		PLAYLIST_URL,
+		Ok(PlaylistMeta {
+			title: Some("list".to_string()),
+			entries: [&a, &b]
+				.iter()
+				.map(|id| TrackMeta {
+					duration_s: None,
+					..meta(id)
+				})
+				.collect(),
+		}),
+	);
+	let resolved = stream(&a).duration_s;
+	assert!(resolved.is_some(), "試験の前提: 解決の結果は長さを持つ");
+
+	env.play(PLAYLIST_URL);
+	wait_until("1 曲目の再生", || env.has_notice("play.now_playing")).await;
+	wait_until("2 曲目の準備", || !preloads(&env.audio).is_empty()).await;
+	end_track(&env, &a).await;
+	wait_until("2 曲目の再生", || {
+		env.count_notice("play.now_playing") == 2
+	})
+	.await;
+	wait_until("1 曲目の履歴", || !env.history().is_empty()).await;
+
+	let cards: Vec<(TrackKey, Option<u32>)> = env
+		.notices()
+		.into_iter()
+		.filter(|(_, n)| n.key == "play.now_playing")
+		.filter_map(|(_, n)| match n.card {
+			Some(Card::NowPlaying(card)) => Some((card.key, card.duration_s)),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(cards, vec![(a.clone(), resolved), (b.clone(), resolved)]);
+	let history = env.history();
+	assert_eq!(history[0].item.key, a);
+	assert_eq!(history[0].item.duration_s, resolved);
 }
 
 #[tokio::test]

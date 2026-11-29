@@ -33,7 +33,7 @@ use super::notices::{
 	titled_code, with_args, QueuedNotice,
 };
 use super::notifier::{Card, Notice, PlaylistCard, TrackCard};
-use super::prefetch::Prefetcher;
+use super::prefetch::{Prefetcher, StartedStream};
 use super::query::{self, Query};
 use super::registry::{ActorDeps, RegistryInner};
 use super::state::{CurrentTrack, PlayerState, SessionChannels};
@@ -1149,8 +1149,8 @@ impl GuildActor {
 		let key = item.key.clone();
 		self.set_current(Some(item));
 		self.state = PlayerState::Preparing;
-		if let Some((track, format_id, thumbnail)) = self.prefetch.take_preloaded(&key) {
-			if self.start_preloaded(track, format_id, thumbnail).await {
+		if let Some((track, started)) = self.prefetch.take_preloaded(&key) {
+			if self.start_preloaded(track, started).await {
 				return Next::Stay;
 			}
 			self.drop_preloaded(track).await;
@@ -1200,25 +1200,19 @@ impl GuildActor {
 	///
 	/// # 引数
 	/// - `track`: `preload` で得た識別子
-	/// - `format_id`: 準備した形式
-	/// - `thumbnail`: 準備したときの解決で分かった画像の URL
+	/// - `started`: 準備したときの解決で分かった形式・画像の URL・長さ
 	///
 	/// # 戻り値
 	/// 始めたら true。失敗したら false (呼び出し側は解決済みのストリームで作り直す)
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// if self.start_preloaded(track, format_id, thumbnail).await { return; }
+	/// if self.start_preloaded(track, started).await { return; }
 	/// ```
-	async fn start_preloaded(
-		&mut self,
-		track: TrackId,
-		format_id: String,
-		thumbnail: Option<String>,
-	) -> bool {
+	async fn start_preloaded(&mut self, track: TrackId, started: StartedStream) -> bool {
 		match self.call_voice(|voice| voice.start_preloaded(track)).await {
 			Ok(()) => {
-				self.on_started(track, format_id, thumbnail, false).await;
+				self.on_started(track, started, false).await;
 				true
 			}
 			Err(error) => {
@@ -1257,8 +1251,7 @@ impl GuildActor {
 			.as_ref()
 			.map(|current| (current.start_at, current.use_pipe, current.pause_on_start))
 			.unwrap_or_default();
-		let format_id = stream.format_id.clone();
-		let thumbnail = stream.thumbnail.clone();
+		let started = StartedStream::of(&stream);
 		// 一時停止に戻す曲は、一時停止のまま載せる (始めてから止めると一瞬音が出るため)
 		let request = play_request(stream, volume, start_at, force_pipe, paused);
 		let limit = self.voice_limits().play();
@@ -1267,7 +1260,7 @@ impl GuildActor {
 			.await
 		{
 			Ok(track) => {
-				self.on_started(track, format_id, thumbnail, paused).await;
+				self.on_started(track, started, paused).await;
 				Next::Stay
 			}
 			Err(AudioError::Timeout) => {
@@ -1293,30 +1286,34 @@ impl GuildActor {
 	/// - 作り直した曲 (2 回目以降の再生) は、始めた位置と一時停止の状態をすぐ保存する
 	///   (`?rejoin` の前に一時停止中として保存した状態を、再開した状態に直すため)
 	/// - 取得の不調による飛ばしの連続 (`skip_streak`) を数え直す
+	/// - 長さの分からない (None か 0 の) 曲 (Bandcamp のアルバムの曲など) は、解決で分かった長さを当てる。
+	///   再生中のカード、`?np`、履歴に出る。キューの一覧と `playback_state` の行は書き換えない
 	///
 	/// # 引数
 	/// - `track`: 再生を始めた曲の識別子
-	/// - `format_id`: 再生した形式 (曲の失敗の後の取り直しで同じ形式に固定するため)
-	/// - `thumbnail`: 解決で分かった画像の URL (再生中のカードに使う)
+	/// - `started`: 解決で分かった形式 (曲の失敗の後の取り直しで同じ形式に固定する)・画像の URL・長さ
 	/// - `loaded_paused`: 一時停止のまま載せたか (`PlayRequest::paused`。今の曲の `pause_on_start` と同じ)
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// self.on_started(track, format_id, None, false).await;
+	/// self.on_started(track, StartedStream::of(&stream), false).await;
 	/// ```
-	async fn on_started(
-		&mut self,
-		track: TrackId,
-		format_id: String,
-		thumbnail: Option<String>,
-		loaded_paused: bool,
-	) {
+	async fn on_started(&mut self, track: TrackId, started: StartedStream, loaded_paused: bool) {
 		let Some(current) = self.current.as_mut() else {
 			return;
 		};
+		let StartedStream {
+			format_id,
+			thumbnail,
+			duration_s,
+		} = started;
 		let first_start = current.started_at.is_none();
 		current.mark_started(track, now_secs());
 		current.format_id = Some(format_id);
+		// 0 も不明として扱う (表示の `format_duration` と同じ)
+		if current.item.duration_s.filter(|secs| *secs > 0).is_none() {
+			current.item.duration_s = duration_s;
+		}
 		let restored = current.restored;
 		let start_at = current.start_at;
 		let item = current.item.clone();
@@ -1693,8 +1690,7 @@ impl GuildActor {
 			self.prefetch.mark_preload_failed(key);
 			return;
 		}
-		let format_id = stream.format_id.clone();
-		let thumbnail = stream.thumbnail.clone();
+		let started = StartedStream::of(&stream);
 		let volume = self.settings().await.volume;
 		let request = play_request(stream, volume, Duration::ZERO, false, false);
 		let limit = self.voice_limits().play();
@@ -1702,9 +1698,7 @@ impl GuildActor {
 			.call_voice_within(limit, move |voice| voice.preload(request))
 			.await
 		{
-			Ok(track) => self
-				.prefetch
-				.mark_preloaded(key, track, format_id, thumbnail),
+			Ok(track) => self.prefetch.mark_preloaded(key, track, started),
 			Err(error) => {
 				tracing::warn!(guild = self.guild.get(), %error, "次の曲を準備できません");
 				self.prefetch.mark_preload_failed(key);

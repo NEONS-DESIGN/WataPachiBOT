@@ -576,8 +576,9 @@ pub enum ResolveErrorCode {
 /// 解決処理全体のエラー。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ResolveError {
-	/// ワーカーがエラーコード付きで返した。
-	#[error("ワーカーのエラー: {code:?}: {message}")]
+	/// エラーコード付きの解決の失敗。ワーカーの応答のほか、Bot 内で解決する添付と直リンクの失敗も入る
+	/// (コードの `Blocked` などで見分ける)。
+	#[error("解決のエラー: {code:?}: {message}")]
 	Worker {
 		code: ResolveErrorCode,
 		message: String,

@@ -527,12 +527,12 @@ fn now_playing_without_card_is_plain() {
 
 #[test]
 fn format_duration_cases() {
-	// 旧 Bot と同じ MM:SS / HH:MM:SS。不明と 0 は 00:00
-	assert_eq!(format_duration(None), "00:00");
+	// 旧 Bot と同じ MM:SS / HH:MM:SS。不明と 0 は長さ不明の --:--
+	assert_eq!(format_duration(None), "--:--");
 	assert_eq!(format_duration(Some(65)), "01:05");
 	assert_eq!(format_duration(Some(3 * 3600 + 69)), "03:01:09");
 	assert_eq!(format_duration(Some(3725)), "01:02:05");
-	assert_eq!(format_duration(Some(0)), "00:00");
+	assert_eq!(format_duration(Some(0)), "--:--");
 }
 
 #[test]
@@ -563,7 +563,7 @@ fn track_page_lines() {
 	let cut = format!("{}...", "い".repeat(42));
 	assert_eq!(
 		rows[1],
-		format!("**2.** [{cut}](https://www.youtube.com/watch?v=bbbbbbbbbbb) `[00:00]`")
+		format!("**2.** [{cut}](https://www.youtube.com/watch?v=bbbbbbbbbbb) `[--:--]`")
 	);
 }
 

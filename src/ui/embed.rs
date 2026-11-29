@@ -41,8 +41,8 @@ const LIST_TITLE_LIMIT: usize = 45;
 pub const PER_PAGE: u32 = 10;
 /// Embed の題名の上限文字数。
 pub const TITLE_LIMIT: usize = 256;
-/// 長さが分からない (0 を含む) ときの表示。旧 Bot と同じ
-const UNKNOWN_DURATION: &str = "00:00";
+/// 長さが分からない (0 を含む) ときの表示。長さ不明を、時刻のように見える `00:00` で出さない
+const UNKNOWN_DURATION: &str = "--:--";
 /// 切り詰めた文字列の末尾。
 const ELLIPSIS: &str = "...";
 /// 部品の並び (`Notice::lists`) をつなぐ区切りの部品の文字列のキー。
@@ -83,7 +83,7 @@ pub fn truncate(text: &str, limit: usize) -> String {
 	out
 }
 
-/// 秒数を `MM:SS` (1 時間以上は `HH:MM:SS`) にする。None と 0 は `00:00` (旧 Bot と同じ)。
+/// 秒数を `MM:SS` (1 時間以上は `HH:MM:SS`) にする。None と 0 は長さ不明の `--:--`。
 ///
 /// # 引数
 /// - `secs`: 長さの秒数 (分からなければ None)
@@ -95,7 +95,7 @@ pub fn truncate(text: &str, limit: usize) -> String {
 /// ```
 /// # use watapachi_bot::ui::embed::format_duration;
 /// assert_eq!(format_duration(Some(65)), "01:05");
-/// assert_eq!(format_duration(None), "00:00");
+/// assert_eq!(format_duration(None), "--:--");
 /// ```
 pub fn format_duration(secs: Option<u32>) -> String {
 	let Some(secs) = secs.filter(|s| *s > 0) else {
