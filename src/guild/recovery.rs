@@ -208,7 +208,14 @@ impl TrackAttempts {
 		};
 		let retryable = matches!(
 			code,
-			ResolveErrorCode::Internal | ResolveErrorCode::RateLimited
+			ResolveErrorCode::Internal
+				| ResolveErrorCode::AttachmentGone
+				| ResolveErrorCode::NoHistoryPermission
+				| ResolveErrorCode::DirectDisabled
+				| ResolveErrorCode::NotAudio
+				| ResolveErrorCode::NoRange
+				| ResolveErrorCode::Blocked
+				| ResolveErrorCode::RateLimited
 		);
 		if retryable && self.resolve_retries >= policy.max_retries {
 			return match code {
@@ -222,7 +229,13 @@ impl TrackAttempts {
 			ResolveErrorCode::GeoBlocked => ResolveAction::Skip(SkipReason::GeoBlocked),
 			ResolveErrorCode::AgeRestricted => ResolveAction::Skip(SkipReason::AgeRestricted),
 			ResolveErrorCode::UnsupportedUrl => ResolveAction::Skip(SkipReason::UnsupportedUrl),
-			ResolveErrorCode::Internal => {
+			ResolveErrorCode::Internal
+			| ResolveErrorCode::AttachmentGone
+			| ResolveErrorCode::NoHistoryPermission
+			| ResolveErrorCode::DirectDisabled
+			| ResolveErrorCode::NotAudio
+			| ResolveErrorCode::NoRange
+			| ResolveErrorCode::Blocked => {
 				self.resolve_retries += 1;
 				ResolveAction::RetryNow
 			}

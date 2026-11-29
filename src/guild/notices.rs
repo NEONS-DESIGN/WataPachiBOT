@@ -267,7 +267,17 @@ pub(super) fn lookup_failure_key(error: &ResolveError, kind: LookupKind) -> &'st
 		(ResolveErrorCode::AgeRestricted, _) => keys::LOOKUP_AGE_RESTRICTED,
 		(ResolveErrorCode::UnsupportedUrl, _) => keys::UNSUPPORTED_URL,
 		(ResolveErrorCode::RateLimited, _) => keys::RATE_LIMITED_LOOKUP,
-		(ResolveErrorCode::Internal, _) => keys::LOOKUP_FAILED,
+		// 添付と直リンクの専用の文面は後で割り当てる。それまでは Internal と同じ
+		(
+			ResolveErrorCode::Internal
+			| ResolveErrorCode::AttachmentGone
+			| ResolveErrorCode::NoHistoryPermission
+			| ResolveErrorCode::DirectDisabled
+			| ResolveErrorCode::NotAudio
+			| ResolveErrorCode::NoRange
+			| ResolveErrorCode::Blocked,
+			_,
+		) => keys::LOOKUP_FAILED,
 	}
 }
 

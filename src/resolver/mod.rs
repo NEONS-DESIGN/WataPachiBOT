@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use crate::domain::{PlaylistMeta, Priority, ResolveError, ResolvedStream, TrackKey, TrackMeta};
 
 pub mod cached;
+pub mod direct;
 pub mod pool;
 pub mod process;
 pub mod protocol;

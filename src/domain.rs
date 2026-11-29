@@ -236,6 +236,18 @@ pub enum ResolveErrorCode {
 	RateLimited,
 	UnsupportedUrl,
 	Internal,
+	/// 添付のメッセージや添付が消えている (Bot 内で決める。ワーカーは返さない)
+	AttachmentGone,
+	/// 添付のあるチャンネルの履歴を読む権限が無い (Bot 内で決める)
+	NoHistoryPermission,
+	/// 設定で直リンクを受け付けない (Bot 内で決める)
+	DirectDisabled,
+	/// 音声ではない種類のファイル (Bot 内で決める)
+	NotAudio,
+	/// 配信元が Range に対応しない (Bot 内で決める)
+	NoRange,
+	/// LAN などの公開されていないアドレス (Bot 内で決める)
+	Blocked,
 }
 
 /// 解決処理全体のエラー。
