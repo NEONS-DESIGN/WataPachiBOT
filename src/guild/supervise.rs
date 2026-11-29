@@ -149,6 +149,10 @@ fn skip_notice(reason: SkipReason) -> &'static str {
 		SkipReason::NoHistoryPermission => keys::ATTACHMENT_EXPIRED_NO_PERMISSION,
 		SkipReason::DirectUnavailable => keys::DIRECT_SKIPPED,
 		SkipReason::DirectDisabled => keys::DIRECT_DISABLED_SKIPPED,
+		SkipReason::Preview => keys::SOUNDCLOUD_PREVIEW_SKIPPED,
+		SkipReason::Drm => keys::DRM_SKIPPED,
+		SkipReason::SoundCloudDisabled => keys::SOUNDCLOUD_DISABLED_SKIPPED,
+		SkipReason::TooLong => keys::SOUNDCLOUD_TOO_LONG_SKIPPED,
 		SkipReason::UnsupportedUrl | SkipReason::Other => keys::TRACK_SKIPPED,
 	}
 }

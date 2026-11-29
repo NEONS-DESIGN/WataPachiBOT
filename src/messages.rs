@@ -37,6 +37,14 @@ pub const NOTICE_KEYS: &[&str] = &[
 	"error.lookup_age_restricted",
 	"error.lookup_timeout",
 	"error.lookup_playlist_unavailable",
+	"error.lookup_soundcloud_preview",
+	"error.lookup_drm",
+	"error.soundcloud_disabled",
+	"error.soundcloud_too_long",
+	"error.soundcloud_disabled_skipped",
+	"error.soundcloud_preview_skipped",
+	"error.soundcloud_too_long_skipped",
+	"error.drm_skipped",
 	"error.playlist_empty",
 	"error.track_skipped",
 	"error.connect_failed",
@@ -111,6 +119,7 @@ pub const NOTICE_KEYS: &[&str] = &[
 
 /// 部品の文字列のキー。Embed の項目名や一覧の題名など、単なる文字列で持つ。
 pub const TEXT_KEYS: &[&str] = &[
+	"play.title_loading",
 	"ui.field_title",
 	"ui.field_duration",
 	"ui.field_waiting_name",

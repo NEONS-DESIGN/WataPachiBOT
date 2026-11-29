@@ -414,6 +414,7 @@ mod tests {
 			is_live: false,
 			protocol: "https".to_string(),
 			thumbnail: None,
+			webpage_url: None,
 		}
 	}
 

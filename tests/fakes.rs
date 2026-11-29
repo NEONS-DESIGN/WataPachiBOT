@@ -42,6 +42,7 @@ fn stream(id: &str) -> ResolvedStream {
 		is_live: false,
 		protocol: "https".to_string(),
 		thumbnail: None,
+		webpage_url: None,
 	}
 }
 

@@ -25,8 +25,8 @@ use watapachi_bot::domain::{
 use watapachi_bot::gateway::attachments::{AttachmentSource, HistoryAccess};
 use watapachi_bot::net::guard::{guarded_client, is_blocked_ip, AddressFilter};
 use watapachi_bot::resolver::cached::{
-	available_wait, normalize_query, parse_content_range_total, CachedResolver, HttpStreamLength,
-	StreamLength,
+	available_wait, normalize_query, parse_content_range_total, provisional_soundcloud_title,
+	CachedResolver, HttpStreamLength, StreamLength,
 };
 use watapachi_bot::resolver::direct::DirectResolver;
 use watapachi_bot::resolver::protocol::WorkerRequest;
@@ -44,6 +44,9 @@ struct Fixture {
 	_db: Database,
 	_dir: TempDir,
 }
+
+/// SoundCloud の仮の題名に使う文面。
+const LOADING_TITLE_FOR_TEST: &str = "Loading title";
 
 fn now() -> i64 {
 	SystemTime::now()
@@ -101,6 +104,7 @@ fn fixture_with(replies: Vec<Result<Value, ResolveError>>, playback: PlaybackCon
 		length.clone(),
 		cache_config(),
 		playback,
+		LOADING_TITLE_FOR_TEST.to_owned(),
 	);
 	Fixture {
 		resolver,
@@ -1076,4 +1080,56 @@ async fn bandcamp_album_entries_become_track_keys() {
 	let keys: Vec<&str> = list.entries.iter().map(|e| e.key.0.as_str()).collect();
 	assert_eq!(keys, [BANDCAMP_TRACK, "bbbbbbbbbbb"]);
 	assert_eq!(list.entries[0].title, "Entropy");
+}
+
+#[test]
+fn soundcloud_provisional_title_follows_the_key_shape() {
+	let page = TrackKey("https://soundcloud.com/the-concept-band/world-on-fire-1".to_owned());
+	let id = TrackKey("https://api-v2.soundcloud.com/tracks/1378971022".to_owned());
+	assert_eq!(
+		provisional_soundcloud_title(&page, LOADING_TITLE_FOR_TEST),
+		"world-on-fire-1"
+	);
+	assert_eq!(
+		provisional_soundcloud_title(&id, LOADING_TITLE_FOR_TEST),
+		LOADING_TITLE_FOR_TEST
+	);
+}
+
+#[tokio::test]
+async fn soundcloud_playlist_entries_become_keys() {
+	let f = fixture(vec![Ok(json!({
+		"title": "set",
+		"entries": [
+			{"id": "75206121", "url": "https://soundcloud.com/the-concept-band/world-on-fire-1", "title": null, "duration": null},
+			{"id": "1378971022", "url": "https://api-v2.soundcloud.com/tracks/1378971022?secret_token=s-Tok", "title": null, "duration": null},
+			{"id": "5", "url": "https://soundcloud.com/a/b", "title": "Named", "duration": 3},
+			{"id": "9", "url": "https://example.com/x", "title": null, "duration": null},
+			{"id": "10", "title": null}
+		]
+	}))]);
+	let list = f
+		.resolver
+		.flat_playlist("https://soundcloud.com/a/sets/s", 10)
+		.await
+		.unwrap();
+	let keys: Vec<&str> = list.entries.iter().map(|e| e.key.0.as_str()).collect();
+	assert_eq!(
+		keys,
+		[
+			"https://soundcloud.com/the-concept-band/world-on-fire-1",
+			"https://api-v2.soundcloud.com/tracks/1378971022?secret_token=s-Tok",
+			"https://soundcloud.com/a/b",
+		]
+	);
+	assert_eq!(list.entries[0].title, "world-on-fire-1");
+	assert_eq!(list.entries[1].title, LOADING_TITLE_FOR_TEST);
+	assert_eq!(list.entries[2].title, "Named");
+	// 曲と見なせない 2 件は捨てた数に入り、全件とは言えない一覧になる
+	settle().await;
+	f.resolver
+		.flat_playlist("https://soundcloud.com/a/sets/s", 100)
+		.await
+		.unwrap_err();
+	assert_eq!(f.client.requests().len(), 2);
 }

@@ -90,6 +90,9 @@ use worker_launch::{check_worker_files, choose_python};
 /// HTTP クライアント側の失敗を先に受け取る。
 const CURRENT_USER_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// SoundCloud の曲の仮の題名の文面のキー。
+const LOADING_TITLE_KEY: &str = "play.title_loading";
+
 /// 終了でアクターの段が使い切らずに DB の段へ残す時間。全体が短いときは半分までに縮める。
 /// DbWriter に積んだ書き込み (終了時の位置の保存を含む) を書き出して閉じる時間に充てる。
 pub const DB_STAGE_RESERVE: Duration = Duration::from_secs(5);
@@ -455,6 +458,9 @@ async fn connect(
 		Arc::new(length),
 		config.cache.clone(),
 		config.playback.clone(),
+		catalog
+			.get(config.defaults.lang)
+			.render(LOADING_TITLE_KEY, &[]),
 	));
 	// 添付と直リンクの確かめと取得で 1 つを共有する。断る範囲は本番のフィルタに固定する (設定で外せない)
 	let guarded = guarded_client(AddressFilter::production(), config.direct.max_redirects)

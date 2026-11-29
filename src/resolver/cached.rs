@@ -18,7 +18,7 @@
 //! ```ignore
 //! let http = reqwest::Client::builder().build()?;
 //! let length = Arc::new(HttpStreamLength::new(http.clone(), Duration::from_secs(cfg.playback.chunk_fetch_timeout_secs)));
-//! let resolver = CachedResolver::new(pool, db.handles.clone(), length, cfg.cache, cfg.playback);
+//! let resolver = CachedResolver::new(pool, db.handles.clone(), length, cfg.cache, cfg.playback, loading_title);
 //! let stream = resolver.resolve(&key, Priority::Interactive).await?;
 //! ```
 
@@ -38,7 +38,7 @@ use crate::domain::{
 	is_video_id, PlaylistMeta, Priority, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey,
 	TrackKind, TrackMeta,
 };
-use crate::guild::query::normalize_bandcamp_track;
+use crate::guild::query::{normalize_bandcamp_track, normalize_soundcloud_track};
 use crate::resolver::pool::WorkerClient;
 use crate::resolver::protocol::WorkerRequest;
 use crate::resolver::Resolver;
@@ -58,6 +58,10 @@ const UNAVAILABLE_CODES: [ResolveErrorCode; 3] = [
 ];
 /// `https` 配信のプロトコル名。全長が要るのはこれだけ。
 const HTTPS_PROTOCOL: &str = "https";
+/// SoundCloud の曲の番号の形のホスト。曲の名前を持たない。
+const SOUNDCLOUD_API_HOST: &str = "api-v2.soundcloud.com";
+/// 曲のページの形のパスで、曲の名前にあたる区間の位置 (`/<利用者>/<曲>` の 2 つ目)。
+const SOUNDCLOUD_TRACK_NAME_SEGMENT: usize = 1;
 /// 浮動小数で正確に表せる整数の上限 (2^53)。
 const MAX_EXACT_FLOAT_INT: f64 = 9_007_199_254_740_992.0;
 /// 1 秒のミリ秒。
@@ -241,6 +245,7 @@ struct ParsedStream {
 	is_live: bool,
 	protocol: String,
 	thumbnail: Option<String>,
+	webpage_url: Option<String>,
 }
 
 /// 応答の形が不正なときのエラー。ワーカーの `internal` と同じ扱い。
@@ -452,6 +457,7 @@ fn parse_stream(value: &Value) -> Result<ParsedStream, ResolveError> {
 		is_live,
 		protocol,
 		thumbnail: lenient_string(map, "thumbnail"),
+		webpage_url: lenient_string(map, "webpage_url"),
 	})
 }
 
@@ -480,37 +486,99 @@ fn bandcamp_entry_key(map: &Map<String, Value>) -> Result<Option<TrackKey>, Reso
 	Ok(normalize_bandcamp_track(&url))
 }
 
+/// SoundCloud の曲の鍵から、題名が分かるまで表示する仮の題名を作る。
+///
+/// - 曲のページの形 (`https://soundcloud.com/<利用者>/<曲>`) は URL の曲の名前の部分
+/// - 曲の番号の形 (`https://api-v2.soundcloud.com/tracks/<番号>`) は名前を持たないので `loading`
+///
+/// # 引数
+/// - `key`: SoundCloud の曲の鍵
+/// - `loading`: 名前を取れない形に使う文面 (`play.title_loading`)
+///
+/// # 戻り値
+/// 仮の題名
+///
+/// # 例
+/// `let title = provisional_soundcloud_title(&key, "Loading title");`
+pub fn provisional_soundcloud_title(key: &TrackKey, loading: &str) -> String {
+	let Ok(url) = Url::parse(&key.0) else {
+		return loading.to_owned();
+	};
+	if url
+		.host_str()
+		.is_some_and(|host| host == SOUNDCLOUD_API_HOST)
+	{
+		return loading.to_owned();
+	}
+	url.path_segments()
+		.and_then(|mut segments| segments.nth(SOUNDCLOUD_TRACK_NAME_SEGMENT))
+		.filter(|name| !name.is_empty())
+		.map_or_else(|| loading.to_owned(), str::to_owned)
+}
+
 /// 一覧の要素を `TrackMeta` にする。
+///
+/// - SoundCloud の曲 (`url` が `normalize_soundcloud_track` を通る要素) だけ、題名が無くても受け付け、仮の題名で埋める
 ///
 /// # 引数
 /// - `value`: 一覧応答の `entries` の要素
+/// - `loading`: SoundCloud の曲の仮の題名に使う文面
 ///
 /// # 戻り値
-/// 曲の情報。`title` が無ければ `id` を題名にする。サムネイルは持たない。
-/// 鍵は動画 ID、または `url` が Bandcamp の曲のときその正規化した URL
+/// 曲の情報。`title` が無ければ `id` を題名にする (SoundCloud は仮の題名)。サムネイルは持たない。
+/// 鍵は動画 ID、または `url` が Bandcamp か SoundCloud の曲のときその正規化した URL
 ///
 /// # エラー
-/// 連想配列でない、`id` が無い、`id` が動画 ID の形でなく `url` も Bandcamp の曲でない、型が違う項目は `malformed` (`Internal`)
+/// 連想配列でない、`id` が無い、`id` が動画 ID の形でなく `url` も Bandcamp・SoundCloud の曲でない、型が違う項目は `malformed` (`Internal`)
 ///
 /// # 例
-/// `let track = parse_entry(&json!({"id": "abcdefghijk", "title": "A", "duration": 1}))?;`
-fn parse_entry(value: &Value) -> Result<TrackMeta, ResolveError> {
+/// `let track = parse_entry(&json!({"id": "abcdefghijk", "title": "A", "duration": 1}), "Loading title")?;`
+fn parse_entry(value: &Value, loading: &str) -> Result<TrackMeta, ResolveError> {
 	let map = value
 		.as_object()
 		.ok_or_else(|| malformed("要素が連想配列ではありません"))?;
 	let id = required_string(map, "id")?;
-	let key = if is_video_id(&id) {
-		TrackKey(id.clone())
+	let (key, provisional) = if is_video_id(&id) {
+		(TrackKey(id.clone()), None)
+	} else if let Some(key) = bandcamp_entry_key(map)? {
+		(key, None)
+	} else if let Some(key) = soundcloud_entry_key(map)? {
+		let title = provisional_soundcloud_title(&key, loading);
+		(key, Some(title))
 	} else {
-		bandcamp_entry_key(map)?
-			.ok_or_else(|| malformed(format!("id が動画 ID の形ではありません: {id}")))?
+		return Err(malformed(format!("id が動画 ID の形ではありません: {id}")));
 	};
 	Ok(TrackMeta {
-		title: opt_string(map, "title")?.unwrap_or_else(|| id.clone()),
+		title: opt_string(map, "title")?
+			.or(provisional)
+			.unwrap_or_else(|| id.clone()),
 		key,
 		duration_s: opt_secs(map, "duration")?,
 		thumbnail: None,
 	})
+}
+
+/// 一覧の要素の `url` から SoundCloud の曲の鍵を得る。
+///
+/// # 引数
+/// - `map`: 一覧の要素
+///
+/// # 戻り値
+/// `url` が SoundCloud の曲なら正規化した鍵。`url` が無い、解釈できない、曲でないなら `None`
+///
+/// # エラー
+/// `url` が文字列でない (`malformed`)
+///
+/// # 例
+/// `let key = soundcloud_entry_key(&map)?;`
+fn soundcloud_entry_key(map: &Map<String, Value>) -> Result<Option<TrackKey>, ResolveError> {
+	let Some(text) = opt_string(map, "url")? else {
+		return Ok(None);
+	};
+	let Ok(url) = Url::parse(&text) else {
+		return Ok(None);
+	};
+	Ok(normalize_soundcloud_track(&url))
 }
 
 /// 一覧応答を解釈した結果。
@@ -545,6 +613,7 @@ impl ParsedList {
 ///
 /// # 引数
 /// - `value`: ワーカーの成功応答の `result`
+/// - `loading`: SoundCloud の曲の仮の題名に使う文面
 ///
 /// # 戻り値
 /// 解釈した一覧
@@ -553,8 +622,8 @@ impl ParsedList {
 /// 応答全体の形が違うとき (`malformed`、`Internal`)
 ///
 /// # 例
-/// `let list = parse_list(&value)?;`
-fn parse_list(value: &Value) -> Result<ParsedList, ResolveError> {
+/// `let list = parse_list(&value, &self.loading_title)?;`
+fn parse_list(value: &Value, loading: &str) -> Result<ParsedList, ResolveError> {
 	let map = value
 		.as_object()
 		.ok_or_else(|| malformed("一覧の result が連想配列ではありません"))?;
@@ -572,7 +641,7 @@ fn parse_list(value: &Value) -> Result<ParsedList, ResolveError> {
 	let mut entries = Vec::with_capacity(raw.len());
 	let mut skipped = 0;
 	for item in raw {
-		match parse_entry(item) {
+		match parse_entry(item, loading) {
 			Ok(entry) => entries.push(entry),
 			Err(e) => {
 				skipped += 1;
@@ -635,6 +704,8 @@ pub struct CachedResolver {
 	length: Arc<dyn StreamLength>,
 	cache: CacheConfig,
 	playback: PlaybackConfig,
+	/// SoundCloud の曲の題名が分かるまでの仮の題名 (`play.title_loading`)
+	loading_title: String,
 }
 
 impl CachedResolver {
@@ -646,12 +717,14 @@ impl CachedResolver {
 	/// - `length`: `filesize` が無い応答の補完手段
 	/// - `cache`: `[cache]` の設定
 	/// - `playback`: `[playback]` の設定
+	/// - `loading_title`: SoundCloud の曲の題名が分かるまでの仮の題名 (`play.title_loading` の文面)
 	pub fn new(
 		client: Arc<dyn WorkerClient>,
 		db: DbHandles,
 		length: Arc<dyn StreamLength>,
 		cache: CacheConfig,
 		playback: PlaybackConfig,
+		loading_title: String,
 	) -> Self {
 		Self {
 			client,
@@ -659,6 +732,7 @@ impl CachedResolver {
 			length,
 			cache,
 			playback,
+			loading_title,
 		}
 	}
 
@@ -742,6 +816,7 @@ impl CachedResolver {
 			is_live: parsed.is_live,
 			protocol: parsed.protocol,
 			thumbnail: parsed.thumbnail,
+			webpage_url: parsed.webpage_url,
 		};
 		let to_store = stream.clone();
 		store_detached(&self.db.writer, "ストリーム", move |c| {
@@ -819,7 +894,7 @@ impl Resolver for CachedResolver {
 			limit: SEARCH_LIMIT,
 		};
 		let value = self.client.submit(request, priority).await?;
-		let meta = parse_list(&value)?
+		let meta = parse_list(&value, &self.loading_title)?
 			.entries
 			.into_iter()
 			.next()
@@ -853,7 +928,7 @@ impl Resolver for CachedResolver {
 			limit,
 		};
 		let value = self.client.submit(request, Priority::Interactive).await?;
-		let list = parse_list(&value)?;
+		let list = parse_list(&value, &self.loading_title)?;
 		// 捨てた要素がある、またはワーカーが途中までにした一覧は、件数が上限に満たなくても全件とは言えない。
 		// 取得時の上限を保存件数に下げ、これより大きい limit では取り直させる
 		let fetch_limit = if list.incomplete() {

@@ -114,6 +114,16 @@ max_redirects = 5  # 追うリダイレクトの上限回数 (0〜20)
 probe_timeout_secs = 10  # URL の種類と Range の対応を確かめる通信の上限
 discord_fetch_timeout_secs = 5  # 添付のメッセージを Discord から取り直す通信の上限
 
+# SoundCloud の曲とプレイリストの再生。節ごと省略できる (省略時は下の値)
+[soundcloud]
+enabled = true  # false にすると SoundCloud の再生を断る。キューに残った曲も飛ばす (YouTube と Bandcamp は影響しない)
+segment_hosts = ["playback.media-streaming.soundcloud.cloud"]  # 一覧と断片の取得を許すホスト。https で完全一致するものだけに要求を送る
+header_bytes = 4096  # 断片の先頭から読む初期化部の最大の大きさ (1024〜65536)
+index_concurrency = 16  # 断片の長さを調べる通信の同時の数 (1〜64)
+index_timeout_secs = 15  # 断片の長さの索引を作る処理全体の上限
+max_segments = 2000  # 1 曲で扱う断片の数の上限 (1〜10000)。超える曲は断る
+short_link_timeout_secs = 5  # 短縮 URL の転送先を調べる通信の上限
+
 [gateway]
 ready_wait_secs = 30  # Ready の後、全ギルドの情報を待つ上限。過ぎたら復元とコマンドの受付を始める
 event_send_timeout_secs = 5  # ボイスの状態の変化をアクターへ届けるまで、混雑時にやり直す上限

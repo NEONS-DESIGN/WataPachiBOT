@@ -34,11 +34,15 @@ pub enum ErrorCode {
 	/// YouTube 以外のホストなど、ワーカーが受け付けない URL。
 	UnsupportedUrl,
 	Internal,
+	/// SoundCloud の試聴しか取れない曲。
+	Preview,
+	/// 暗号化 (DRM) された曲。
+	Drm,
 }
 
 impl ErrorCode {
 	/// protocol.json の `error_codes` と同じ順序の全種類。
-	pub const ALL: [ErrorCode; 7] = [
+	pub const ALL: [ErrorCode; 9] = [
 		ErrorCode::NotFound,
 		ErrorCode::Private,
 		ErrorCode::GeoBlocked,
@@ -46,6 +50,8 @@ impl ErrorCode {
 		ErrorCode::RateLimited,
 		ErrorCode::UnsupportedUrl,
 		ErrorCode::Internal,
+		ErrorCode::Preview,
+		ErrorCode::Drm,
 	];
 
 	/// プロトコル上の文字列表現を返す。
@@ -64,6 +70,8 @@ impl ErrorCode {
 			ErrorCode::RateLimited => "rate_limited",
 			ErrorCode::UnsupportedUrl => "unsupported_url",
 			ErrorCode::Internal => "internal",
+			ErrorCode::Preview => "preview",
+			ErrorCode::Drm => "drm",
 		}
 	}
 
@@ -98,6 +106,8 @@ impl From<ErrorCode> for ResolveErrorCode {
 			ErrorCode::RateLimited => ResolveErrorCode::RateLimited,
 			ErrorCode::UnsupportedUrl => ResolveErrorCode::UnsupportedUrl,
 			ErrorCode::Internal => ResolveErrorCode::Internal,
+			ErrorCode::Preview => ResolveErrorCode::Preview,
+			ErrorCode::Drm => ResolveErrorCode::Drm,
 		}
 	}
 }

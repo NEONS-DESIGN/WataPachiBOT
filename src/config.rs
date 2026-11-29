@@ -164,6 +164,64 @@ fn default_discord_fetch_timeout() -> u64 {
 	DEFAULT_DISCORD_FETCH_TIMEOUT_SECS
 }
 
+/// `soundcloud.enabled` の省略時の値。
+pub const DEFAULT_SOUNDCLOUD_ENABLED: bool = true;
+/// `soundcloud.segment_hosts` の省略時の値。一覧と断片の取得を許すホスト
+pub const DEFAULT_SOUNDCLOUD_SEGMENT_HOST: &str = "playback.media-streaming.soundcloud.cloud";
+/// `soundcloud.header_bytes` の省略時の値 (バイト)。
+pub const DEFAULT_SOUNDCLOUD_HEADER_BYTES: u32 = 4096;
+/// `soundcloud.header_bytes` の下限 (バイト)。
+pub const MIN_SOUNDCLOUD_HEADER_BYTES: u32 = 1024;
+/// `soundcloud.header_bytes` の上限 (バイト)。
+pub const MAX_SOUNDCLOUD_HEADER_BYTES: u32 = 65536;
+/// `soundcloud.index_concurrency` の省略時の値。
+pub const DEFAULT_SOUNDCLOUD_INDEX_CONCURRENCY: u32 = 16;
+/// `soundcloud.index_concurrency` の上限。
+pub const MAX_SOUNDCLOUD_INDEX_CONCURRENCY: u32 = 64;
+/// `soundcloud.index_timeout_secs` の省略時の値 (秒)。
+pub const DEFAULT_SOUNDCLOUD_INDEX_TIMEOUT_SECS: u64 = 15;
+/// `soundcloud.max_segments` の省略時の値。
+pub const DEFAULT_SOUNDCLOUD_MAX_SEGMENTS: u32 = 2000;
+/// `soundcloud.max_segments` の上限。
+pub const MAX_SOUNDCLOUD_MAX_SEGMENTS: u32 = 10000;
+/// `soundcloud.short_link_timeout_secs` の省略時の値 (秒)。
+pub const DEFAULT_SOUNDCLOUD_SHORT_LINK_TIMEOUT_SECS: u64 = 5;
+
+/// serde の既定値。`DEFAULT_SOUNDCLOUD_ENABLED` を返す。
+fn default_soundcloud_enabled() -> bool {
+	DEFAULT_SOUNDCLOUD_ENABLED
+}
+
+/// serde の既定値。`DEFAULT_SOUNDCLOUD_SEGMENT_HOST` だけの一覧を返す。
+fn default_soundcloud_segment_hosts() -> Vec<String> {
+	vec![DEFAULT_SOUNDCLOUD_SEGMENT_HOST.to_owned()]
+}
+
+/// serde の既定値。`DEFAULT_SOUNDCLOUD_HEADER_BYTES` を返す。
+fn default_soundcloud_header_bytes() -> u32 {
+	DEFAULT_SOUNDCLOUD_HEADER_BYTES
+}
+
+/// serde の既定値。`DEFAULT_SOUNDCLOUD_INDEX_CONCURRENCY` を返す。
+fn default_soundcloud_index_concurrency() -> u32 {
+	DEFAULT_SOUNDCLOUD_INDEX_CONCURRENCY
+}
+
+/// serde の既定値。`DEFAULT_SOUNDCLOUD_INDEX_TIMEOUT_SECS` を返す。
+fn default_soundcloud_index_timeout() -> u64 {
+	DEFAULT_SOUNDCLOUD_INDEX_TIMEOUT_SECS
+}
+
+/// serde の既定値。`DEFAULT_SOUNDCLOUD_MAX_SEGMENTS` を返す。
+fn default_soundcloud_max_segments() -> u32 {
+	DEFAULT_SOUNDCLOUD_MAX_SEGMENTS
+}
+
+/// serde の既定値。`DEFAULT_SOUNDCLOUD_SHORT_LINK_TIMEOUT_SECS` を返す。
+fn default_soundcloud_short_link_timeout() -> u64 {
+	DEFAULT_SOUNDCLOUD_SHORT_LINK_TIMEOUT_SECS
+}
+
 /// 設定全体。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -186,6 +244,9 @@ pub struct Config {
 	/// 添付ファイルと音声ファイルの URL の再生。節ごと省略できる
 	#[serde(default)]
 	pub direct: DirectConfig,
+	/// SoundCloud の再生。節ごと省略できる
+	#[serde(default)]
+	pub soundcloud: SoundCloudConfig,
 }
 
 /// `[direct]` 添付ファイルと音声ファイルの直リンクの再生。すべての項目を省略できる。
@@ -216,6 +277,50 @@ impl Default for DirectConfig {
 			max_redirects: DEFAULT_MAX_REDIRECTS,
 			probe_timeout_secs: DEFAULT_PROBE_TIMEOUT_SECS,
 			discord_fetch_timeout_secs: DEFAULT_DISCORD_FETCH_TIMEOUT_SECS,
+		}
+	}
+}
+
+/// `[soundcloud]` SoundCloud の曲とプレイリストの再生。すべての項目を省略できる。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SoundCloudConfig {
+	/// SoundCloud の再生を受け付けるか。
+	/// - false なら `?p` を `error.soundcloud_disabled` で断り、キューや復元に残った SoundCloud の曲も飛ばす
+	/// - YouTube、Bandcamp、添付と直リンクの曲には効かない
+	#[serde(default = "default_soundcloud_enabled")]
+	pub enabled: bool,
+	/// 一覧と断片の取得を許すホスト。https で、ホストが完全一致するものだけに要求を送る
+	#[serde(default = "default_soundcloud_segment_hosts")]
+	pub segment_hosts: Vec<String>,
+	/// 断片の先頭から読む初期化部の最大の大きさ (バイト。1024 以上 65536 以下)
+	#[serde(default = "default_soundcloud_header_bytes")]
+	pub header_bytes: u32,
+	/// 断片の長さを調べる通信の同時の数 (1 以上 64 以下)
+	#[serde(default = "default_soundcloud_index_concurrency")]
+	pub index_concurrency: u32,
+	/// 断片の長さの索引を作る処理全体の上限 (秒)
+	#[serde(default = "default_soundcloud_index_timeout")]
+	pub index_timeout_secs: u64,
+	/// 1 曲で扱う断片の数の上限 (1 以上 10000 以下)。超える曲は `error.soundcloud_too_long` で断る
+	#[serde(default = "default_soundcloud_max_segments")]
+	pub max_segments: u32,
+	/// 短縮 URL (`on.soundcloud.com`) の転送先を調べる通信の上限 (秒)
+	#[serde(default = "default_soundcloud_short_link_timeout")]
+	pub short_link_timeout_secs: u64,
+}
+
+impl Default for SoundCloudConfig {
+	/// 各項目を省略したときの値で作る。
+	fn default() -> Self {
+		Self {
+			enabled: DEFAULT_SOUNDCLOUD_ENABLED,
+			segment_hosts: default_soundcloud_segment_hosts(),
+			header_bytes: DEFAULT_SOUNDCLOUD_HEADER_BYTES,
+			index_concurrency: DEFAULT_SOUNDCLOUD_INDEX_CONCURRENCY,
+			index_timeout_secs: DEFAULT_SOUNDCLOUD_INDEX_TIMEOUT_SECS,
+			max_segments: DEFAULT_SOUNDCLOUD_MAX_SEGMENTS,
+			short_link_timeout_secs: DEFAULT_SOUNDCLOUD_SHORT_LINK_TIMEOUT_SECS,
 		}
 	}
 }
@@ -746,6 +851,34 @@ impl Config {
 			&format!("0 以上 {MAX_REDIRECTS_LIMIT} 以下"),
 		)?;
 
+		let s = &self.soundcloud;
+		check_secs(s.index_timeout_secs, 1, "soundcloud.index_timeout_secs")?;
+		check_secs(
+			s.short_link_timeout_secs,
+			1,
+			"soundcloud.short_link_timeout_secs",
+		)?;
+		check(
+			(MIN_SOUNDCLOUD_HEADER_BYTES..=MAX_SOUNDCLOUD_HEADER_BYTES).contains(&s.header_bytes),
+			"soundcloud.header_bytes",
+			&format!("{MIN_SOUNDCLOUD_HEADER_BYTES} 以上 {MAX_SOUNDCLOUD_HEADER_BYTES} 以下"),
+		)?;
+		check(
+			(1..=MAX_SOUNDCLOUD_INDEX_CONCURRENCY).contains(&s.index_concurrency),
+			"soundcloud.index_concurrency",
+			&format!("1 以上 {MAX_SOUNDCLOUD_INDEX_CONCURRENCY} 以下"),
+		)?;
+		check(
+			(1..=MAX_SOUNDCLOUD_MAX_SEGMENTS).contains(&s.max_segments),
+			"soundcloud.max_segments",
+			&format!("1 以上 {MAX_SOUNDCLOUD_MAX_SEGMENTS} 以下"),
+		)?;
+		check(
+			s.segment_hosts.iter().all(|host| is_plain_host(host)),
+			"soundcloud.segment_hosts",
+			"ホスト名だけの文字列 (空、スキーム、パス、ポート、空白を含まない)",
+		)?;
+
 		let g = &self.gateway;
 		check_secs(g.ready_wait_secs, 1, "gateway.ready_wait_secs")?;
 		check_secs(
@@ -775,6 +908,23 @@ fn check_secs(value: u64, min: u64, key: &str) -> Result<(), ConfigError> {
 		key,
 		&format!("{min} 以上 {MAX_DURATION_SECS} 以下"),
 	)
+}
+
+/// ホスト名だけの文字列か判定する。
+///
+/// # 引数
+/// - `host`: 設定のホスト名
+///
+/// # 戻り値
+/// 空でなく、ASCII の英数字・`.`・`-` だけなら true
+///
+/// # 例
+/// `assert!(is_plain_host("playback.media-streaming.soundcloud.cloud"));`
+fn is_plain_host(host: &str) -> bool {
+	!host.is_empty()
+		&& host
+			.chars()
+			.all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
 }
 
 /// 条件が偽なら `ConfigError::Invalid` を返す。

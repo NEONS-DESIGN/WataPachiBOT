@@ -33,6 +33,14 @@ pub(super) mod keys {
 	pub const LOOKUP_GEO_BLOCKED: &str = "error.lookup_geo_blocked";
 	pub const LOOKUP_AGE_RESTRICTED: &str = "error.lookup_age_restricted";
 	pub const LOOKUP_TIMEOUT: &str = "error.lookup_timeout";
+	pub const LOOKUP_SOUNDCLOUD_PREVIEW: &str = "error.lookup_soundcloud_preview";
+	pub const LOOKUP_DRM: &str = "error.lookup_drm";
+	pub const SOUNDCLOUD_DISABLED: &str = "error.soundcloud_disabled";
+	pub const SOUNDCLOUD_TOO_LONG: &str = "error.soundcloud_too_long";
+	pub const SOUNDCLOUD_DISABLED_SKIPPED: &str = "error.soundcloud_disabled_skipped";
+	pub const SOUNDCLOUD_PREVIEW_SKIPPED: &str = "error.soundcloud_preview_skipped";
+	pub const SOUNDCLOUD_TOO_LONG_SKIPPED: &str = "error.soundcloud_too_long_skipped";
+	pub const DRM_SKIPPED: &str = "error.drm_skipped";
 	pub const LOOKUP_PLAYLIST_UNAVAILABLE: &str = "error.lookup_playlist_unavailable";
 	pub const PLAYLIST_EMPTY: &str = "error.playlist_empty";
 	pub const TRACK_SKIPPED: &str = "error.track_skipped";
@@ -284,6 +292,10 @@ pub(super) fn lookup_failure_key(error: &ResolveError, kind: LookupKind) -> &'st
 		(ResolveErrorCode::NoRange, _) => keys::DIRECT_NO_RANGE,
 		(ResolveErrorCode::Blocked, _) => keys::DIRECT_BLOCKED,
 		(ResolveErrorCode::DirectDisabled, _) => keys::DIRECT_DISABLED,
+		(ResolveErrorCode::Preview, _) => keys::LOOKUP_SOUNDCLOUD_PREVIEW,
+		(ResolveErrorCode::Drm, _) => keys::LOOKUP_DRM,
+		(ResolveErrorCode::SoundCloudDisabled, _) => keys::SOUNDCLOUD_DISABLED,
+		(ResolveErrorCode::TooLong, _) => keys::SOUNDCLOUD_TOO_LONG,
 		(ResolveErrorCode::DirectUnreachable, _) => keys::DIRECT_UNREACHABLE,
 		(
 			ResolveErrorCode::Internal

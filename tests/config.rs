@@ -802,3 +802,65 @@ fn direct_timeouts_and_redirects_are_bounded() {
 	let none = with_key_in_section("[direct]", "max_redirects", "0");
 	assert_eq!(invalid_key(&none), None);
 }
+
+#[test]
+fn soundcloud_config_defaults_and_bounds() {
+	// 節ごと省略しても既定値で読める
+	let config = load_text(&without_section_and_keys("[soundcloud]", &[])).unwrap();
+	assert!(config.soundcloud.enabled);
+	assert_eq!(
+		config.soundcloud.segment_hosts,
+		vec!["playback.media-streaming.soundcloud.cloud".to_owned()]
+	);
+	assert_eq!(
+		(
+			config.soundcloud.header_bytes,
+			config.soundcloud.index_concurrency,
+			config.soundcloud.max_segments
+		),
+		(4096, 16, 2000)
+	);
+	assert_eq!(
+		(
+			config.soundcloud.index_timeout_secs,
+			config.soundcloud.short_link_timeout_secs
+		),
+		(15, 5)
+	);
+	// 例の設定の値も既定値と同じ
+	let example = load_text(&example_text()).unwrap();
+	assert_eq!(example.soundcloud.max_segments, 2000);
+	for (key, bad) in [
+		("header_bytes", "512"),
+		("header_bytes", "70000"),
+		("index_concurrency", "0"),
+		("index_concurrency", "65"),
+		("max_segments", "0"),
+		("max_segments", "10001"),
+		("index_timeout_secs", "0"),
+		("short_link_timeout_secs", "0"),
+		("segment_hosts", "[\"https://example.com\"]"),
+		("segment_hosts", "[\"\"]"),
+	] {
+		assert!(
+			load_text(&with_key_in_section("[soundcloud]", key, bad)).is_err(),
+			"{key} = {bad}"
+		);
+	}
+	for (key, ok) in [
+		("header_bytes", "1024"),
+		("header_bytes", "65536"),
+		("index_concurrency", "64"),
+		("max_segments", "10000"),
+	] {
+		assert!(
+			load_text(&with_key_in_section("[soundcloud]", key, ok)).is_ok(),
+			"{key} = {ok}"
+		);
+	}
+}
+
+#[test]
+fn soundcloud_section_rejects_unknown_keys() {
+	assert!(load_text(&with_key_in_section("[soundcloud]", "bogus", "1")).is_err());
+}

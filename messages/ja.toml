@@ -19,6 +19,7 @@ pipe_fallback = { title = "🔄 再生方式の切り替え", text = "再生に�
 restored = { title = "▶️ 再生の復元", text = "再起動の前の続きから再生します: {title}", color = "green" }
 restored_paused = { title = "⏸️ 再生の復元", text = "再起動の前の曲を一時停止の状態で復元しました。{prefix}resume で再開できます: {title}", color = "yellow" }
 attachment_no_history = { title = "⚠️ 通知", text = "BOT にこのチャンネルの「メッセージ履歴を読む」権限が無いため、添付ファイルの曲は約 24 時間後から再生できなくなります。長く使う場合は権限を付けてください。", color = "yellow" }
+title_loading = "題名を読み込み中"
 completed = { title = "✅ 全てのトラックの再生が終了しました。", color = "green" }
 
 [error]
@@ -55,6 +56,14 @@ direct_disabled_skipped = { title = "⚠️ スキップ", text = "`{title}` を
 video_not_found = { title = "⚠️ スキップ", text = "`{title}` の読み込みに失敗したためスキップします。\n動画が見つかりませんでした。削除・非公開になっていないか、URL が正しいか確認してください。", color = "yellow" }
 video_geo_blocked = { title = "⚠️ スキップ", text = "`{title}` の読み込みに失敗したためスキップします。\n地域制限により、この動画は再生できません。", color = "yellow" }
 video_age_restricted = { title = "⚠️ スキップ", text = "`{title}` の読み込みに失敗したためスキップします。\n年齢制限のある動画のため再生できません。", color = "yellow" }
+lookup_soundcloud_preview = { title = "⚠️ 読み込みエラー", text = "試聴しか取れない曲のため再生できません。", color = "yellow" }
+lookup_drm = { title = "⚠️ 読み込みエラー", text = "暗号化（DRM）された曲のため再生できません。", color = "yellow" }
+soundcloud_disabled = { title = "⚠️ 読み込みエラー", text = "SoundCloud の再生は無効になっています。", color = "yellow" }
+soundcloud_too_long = { title = "⚠️ 読み込みエラー", text = "曲が長すぎるため再生できません。", color = "yellow" }
+soundcloud_disabled_skipped = { title = "⚠️ スキップ", text = "`{title}` をスキップします。\nSoundCloud の再生が無効のため、曲を飛ばしました。", color = "yellow" }
+soundcloud_preview_skipped = { title = "⚠️ スキップ", text = "`{title}` をスキップします。\n試聴しか取れない曲のため、飛ばしました。", color = "yellow" }
+soundcloud_too_long_skipped = { title = "⚠️ スキップ", text = "`{title}` をスキップします。\n曲が長すぎるため再生できません。", color = "yellow" }
+drm_skipped = { title = "⚠️ スキップ", text = "`{title}` をスキップします。\n暗号化（DRM）された曲のため、飛ばしました。", color = "yellow" }
 live_skipped = { title = "⚠️ スキップ", text = "`{title}` の読み込みに失敗したためスキップします。\nライブ配信には対応していません。", color = "yellow" }
 connect_failed = { title = "❌ 接続エラー", text = "ボイスチャンネルに接続できませんでした。", color = "red" }
 voice_no_permission = { title = "❌ 接続エラー", text = "BOTに {channel} へ入る権限がありません。\n不足している権限: **{permissions}**\nサーバーの管理者に、BOTの役職かチャンネルの権限の設定を依頼してください。", color = "red" }

@@ -84,6 +84,7 @@ fn stream(n: u32, expires_at: i64) -> ResolvedStream {
 		is_live: false,
 		protocol: "https".to_string(),
 		thumbnail: None,
+		webpage_url: None,
 	}
 }
 

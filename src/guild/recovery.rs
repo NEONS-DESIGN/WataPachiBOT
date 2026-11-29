@@ -42,6 +42,14 @@ pub(crate) enum SkipReason {
 	DirectUnavailable,
 	/// 設定で添付と直リンクの再生を無効にしている。
 	DirectDisabled,
+	/// SoundCloud の試聴しか取れない曲。
+	Preview,
+	/// 暗号化 (DRM) された曲。
+	Drm,
+	/// 設定で SoundCloud の再生を無効にしている。
+	SoundCloudDisabled,
+	/// 断片の数が上限を超える長い曲。
+	TooLong,
 	/// やり直しの上限に達した (理由を特定しない)。取得の不調 (ワーカーの停止、通信の障害) を含む。
 	Other,
 }
@@ -175,6 +183,7 @@ impl TrackAttempts {
 	///   `rate_limited` と同じ倍々の待ち時間の後にやり直し、その後は飛ばす。待機中の通知は求めない
 	///   (プールは起動できるワーカーが無いとすぐ `Unavailable` を返すため、すぐにやり直すとキューを使い切る)
 	/// - `unsupported_url`: やり直さずに飛ばす
+	/// - SoundCloud の失敗 (`preview` `drm` `soundcloud_disabled` `too_long`): やり直さずに飛ばす。何度取っても同じ結果になる
 	/// - 添付と直リンクの失敗 (`attachment_gone` `no_history_permission` `direct_disabled` `not_audio`
 	///   `no_range` `blocked` `direct_unreachable`): やり直さずに飛ばす。何度取っても同じ結果になり、
 	///   取り直しは Discord や相手のサーバーへの要求を増やすだけのため
@@ -239,6 +248,12 @@ impl TrackAttempts {
 				ResolveAction::Skip(SkipReason::NoHistoryPermission)
 			}
 			ResolveErrorCode::DirectDisabled => ResolveAction::Skip(SkipReason::DirectDisabled),
+			ResolveErrorCode::Preview => ResolveAction::Skip(SkipReason::Preview),
+			ResolveErrorCode::Drm => ResolveAction::Skip(SkipReason::Drm),
+			ResolveErrorCode::SoundCloudDisabled => {
+				ResolveAction::Skip(SkipReason::SoundCloudDisabled)
+			}
+			ResolveErrorCode::TooLong => ResolveAction::Skip(SkipReason::TooLong),
 			ResolveErrorCode::NotAudio
 			| ResolveErrorCode::NoRange
 			| ResolveErrorCode::Blocked
@@ -502,6 +517,13 @@ mod tests {
 				SkipReason::NoHistoryPermission,
 			),
 			(ResolveErrorCode::DirectDisabled, SkipReason::DirectDisabled),
+			(ResolveErrorCode::Preview, SkipReason::Preview),
+			(ResolveErrorCode::Drm, SkipReason::Drm),
+			(
+				ResolveErrorCode::SoundCloudDisabled,
+				SkipReason::SoundCloudDisabled,
+			),
+			(ResolveErrorCode::TooLong, SkipReason::TooLong),
 			(ResolveErrorCode::NotAudio, SkipReason::DirectUnavailable),
 			(ResolveErrorCode::NoRange, SkipReason::DirectUnavailable),
 			(ResolveErrorCode::Blocked, SkipReason::DirectUnavailable),

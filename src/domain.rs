@@ -679,6 +679,7 @@ impl AttachmentRef {
 			is_live: false,
 			protocol: ATTACHMENT_PROTOCOL.to_owned(),
 			thumbnail: None,
+			webpage_url: None,
 		}
 	}
 }
@@ -724,6 +725,9 @@ pub struct ResolvedStream {
 	pub protocol: String,
 	#[serde(default)]
 	pub thumbnail: Option<String>,
+	/// ワーカーが返す曲のページの URL。無ければ None
+	#[serde(default)]
+	pub webpage_url: Option<String>,
 }
 
 /// ワーカーが返す解決エラーの分類。
@@ -751,6 +755,14 @@ pub enum ResolveErrorCode {
 	Blocked,
 	/// 直リンクの配信元に届かない、または取得を拒まれた (Bot 内で決める)
 	DirectUnreachable,
+	/// SoundCloud の試聴しか取れない曲 (ワーカーが返す)
+	Preview,
+	/// 暗号化 (DRM) された曲。YouTube の DRM の動画でも返る (ワーカーが返す)
+	Drm,
+	/// 設定で SoundCloud の再生を受け付けない (Bot 内で決める)
+	SoundCloudDisabled,
+	/// 曲が長すぎて断片の一覧が上限を超える (Bot 内で決める)
+	TooLong,
 }
 
 /// 解決処理全体のエラー。

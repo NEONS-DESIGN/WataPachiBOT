@@ -363,6 +363,7 @@ impl DirectResolver {
 			is_live: false,
 			protocol: PROTOCOL.to_owned(),
 			thumbnail: None,
+			webpage_url: None,
 		})
 	}
 }

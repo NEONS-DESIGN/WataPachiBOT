@@ -106,6 +106,7 @@ pub fn get_stream(
 					is_live: false,
 					protocol: CACHEABLE_PROTOCOL.to_string(),
 					thumbnail: r.get(8)?,
+					webpage_url: None,
 				})
 			},
 		)

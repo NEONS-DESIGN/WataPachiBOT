@@ -15,6 +15,7 @@ pipe_fallback = { title = "🔄 Switching Playback Method", text = "A playback p
 restored = { title = "▶️ Playback Restored", text = "Resuming from where playback stopped before the restart: {title}", color = "green" }
 restored_paused = { title = "⏸️ Playback Restored", text = "Restored the track from before the restart in a paused state. Use {prefix}resume to continue: {title}", color = "yellow" }
 attachment_no_history = { title = "⚠️ Notice", text = "The bot lacks the \"Read Message History\" permission in this channel, so attached tracks will stop being playable after about 24 hours. Grant the permission if you plan to keep them queued.", color = "yellow" }
+title_loading = "Loading title"
 completed = { title = "✅ Finished playing all tracks.", color = "green" }
 
 [error]
@@ -51,6 +52,14 @@ direct_disabled_skipped = { title = "⚠️ Skipped", text = "Skipped `{title}`.
 video_not_found = { title = "⚠️ Skipped", text = "Failed to load `{title}`, so it was skipped.\nThe video was not found. Please check that it has not been deleted or made private, and that the URL is correct.", color = "yellow" }
 video_geo_blocked = { title = "⚠️ Skipped", text = "Failed to load `{title}`, so it was skipped.\nThis video is not available in this region.", color = "yellow" }
 video_age_restricted = { title = "⚠️ Skipped", text = "Failed to load `{title}`, so it was skipped.\nThis video is age-restricted and cannot be played.", color = "yellow" }
+lookup_soundcloud_preview = { title = "⚠️ Load Error", text = "This track only offers a preview and cannot be played.", color = "yellow" }
+lookup_drm = { title = "⚠️ Load Error", text = "This track is DRM-protected and cannot be played.", color = "yellow" }
+soundcloud_disabled = { title = "⚠️ Load Error", text = "SoundCloud playback is disabled.", color = "yellow" }
+soundcloud_too_long = { title = "⚠️ Load Error", text = "This track is too long to play.", color = "yellow" }
+soundcloud_disabled_skipped = { title = "⚠️ Skipped", text = "Skipped `{title}`.\nSkipped a track because SoundCloud playback is disabled.", color = "yellow" }
+soundcloud_preview_skipped = { title = "⚠️ Skipped", text = "Skipped `{title}`.\nSkipped a track that only offers a preview.", color = "yellow" }
+soundcloud_too_long_skipped = { title = "⚠️ Skipped", text = "Skipped `{title}`.\nThis track is too long to play.", color = "yellow" }
+drm_skipped = { title = "⚠️ Skipped", text = "Skipped `{title}`.\nSkipped a DRM-protected track.", color = "yellow" }
 live_skipped = { title = "⚠️ Skipped", text = "Failed to load `{title}`, so it was skipped.\nLive streams are not supported.", color = "yellow" }
 connect_failed = { title = "❌ Connection Error", text = "Could not connect to the voice channel.", color = "red" }
 voice_no_permission = { title = "❌ Connection Error", text = "The Bot does not have permission to join {channel}.\nMissing permissions: **{permissions}**\nAsk a server admin to update the Bot's roles or the channel permissions.", color = "red" }
