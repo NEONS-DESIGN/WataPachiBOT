@@ -21,6 +21,7 @@ use super::{
 use crate::config::Config;
 use crate::logging::LogGuard;
 use crate::platform::job::Job;
+use crate::platform::single_instance::SingleInstance;
 use crate::resolver::process::WorkerSpec;
 use crate::update::envs::EnvStore;
 use crate::update::procedure::{UpdateOutcome, Updater};
@@ -57,8 +58,13 @@ const OUTCOME_STOPPED: &str = "途中で終了しました。現在の環境は�
 /// `let finished = runtime.block_on(update_worker(AppPaths::standard()));`
 pub async fn update_worker(paths: AppPaths) -> Finished<UpdateOutcome> {
 	let mut log_guard = None;
-	let result = run_update_worker(&paths, &mut log_guard).await;
-	Finished { result, log_guard }
+	let mut instance = None;
+	let result = run_update_worker(&paths, &mut log_guard, &mut instance).await;
+	Finished {
+		result,
+		log_guard,
+		instance,
+	}
 }
 
 /// `update_worker` の本体。ログを初期化したら guard を `log_guard` に置く。
@@ -66,6 +72,7 @@ pub async fn update_worker(paths: AppPaths) -> Finished<UpdateOutcome> {
 /// # 引数
 /// - `paths`: 設定とメッセージの場所
 /// - `log_guard`: ログの guard の置き場所。ログの初期化の前に失敗したら None のまま
+/// - `instance`: 二重起動を防ぐミューテックスの置き場所。取る前に失敗したら None のまま
 ///
 /// # 戻り値
 /// 更新の結果
@@ -74,17 +81,18 @@ pub async fn update_worker(paths: AppPaths) -> Finished<UpdateOutcome> {
 /// `update_worker` と同じ
 ///
 /// # 例
-/// `let result = run_update_worker(&paths, &mut log_guard).await;`
+/// `let result = run_update_worker(&paths, &mut log_guard, &mut instance).await;`
 async fn run_update_worker(
 	paths: &AppPaths,
 	log_guard: &mut Option<LogGuard>,
+	instance: &mut Option<SingleInstance>,
 ) -> anyhow::Result<UpdateOutcome> {
 	install_crypto_provider();
 
 	let config = load_config(&paths.config)?;
 	*log_guard = Some(init_logging(&config)?);
 
-	let _instance = acquire_instance(|| anyhow!(UPDATE_WORKER_BOT_RUNNING))?;
+	*instance = Some(acquire_instance(|| anyhow!(UPDATE_WORKER_BOT_RUNNING))?);
 	let job = Arc::new(Job::new().context("Job Object を作れません")?);
 
 	let template = worker_spec(&config, &config.paths.worker_python);

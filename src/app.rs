@@ -18,6 +18,7 @@
 //! - トークンはログにもエラーの文言にも出さない
 //! - 相対パスはカレントディレクトリ基準 (実行ファイルの場所ではない)
 //! - ログの guard は実行の結果と一緒に返し、ランタイムを閉じた後に破棄する (`shutdown_runtime`)
+//! - 二重起動を防ぐミューテックスも一緒に返し、ログの guard の後に手放す
 //! - 子のモジュール: `.env` の読み取り (`env_file`)、ワーカーの起動指定と切り替え (`worker_launch`)、
 //!   `update-worker` と更新役 (`update_cli`)、ランタイムの作成と片付け (`runtime`)
 //!
@@ -225,8 +226,13 @@ pub async fn run(paths: AppPaths) -> Finished<()> {
 /// ```
 pub async fn run_with(paths: AppPaths, mode: RunMode) -> Finished<()> {
 	let mut log_guard = None;
-	let result = start_and_run(paths, mode, &mut log_guard).await;
-	Finished { result, log_guard }
+	let mut instance = None;
+	let result = start_and_run(paths, mode, &mut log_guard, &mut instance).await;
+	Finished {
+		result,
+		log_guard,
+		instance,
+	}
 }
 
 /// `run_with` の本体。ログを初期化したら guard を `log_guard` に置く。
@@ -235,16 +241,18 @@ pub async fn run_with(paths: AppPaths, mode: RunMode) -> Finished<()> {
 /// - `paths`: 設定、メッセージ、`.env` の場所
 /// - `mode`: 終了の合図の待ち方
 /// - `log_guard`: ログの guard の置き場所。ログの初期化の前に失敗したら None のまま
+/// - `instance`: 二重起動を防ぐミューテックスの置き場所。取る前に失敗したら None のまま
 ///
 /// # エラー
 /// `run_with` と同じ
 ///
 /// # 例
-/// `let result = start_and_run(paths, mode, &mut log_guard).await;`
+/// `let result = start_and_run(paths, mode, &mut log_guard, &mut instance).await;`
 async fn start_and_run(
 	paths: AppPaths,
 	mode: RunMode,
 	log_guard: &mut Option<LogGuard>,
+	instance: &mut Option<SingleInstance>,
 ) -> anyhow::Result<()> {
 	install_crypto_provider();
 
@@ -256,7 +264,7 @@ async fn start_and_run(
 	*log_guard = Some(init_logging(&config)?);
 	tracing::info!(version = env!("CARGO_PKG_VERSION"), "起動します");
 
-	let result = run_logged(token, Arc::new(config), Arc::new(catalog), mode).await;
+	let result = run_logged(token, Arc::new(config), Arc::new(catalog), mode, instance).await;
 	match &result {
 		Ok(()) => tracing::info!("終了しました"),
 		Err(error) => tracing::error!("異常終了します: {error:#}"),
@@ -271,20 +279,24 @@ async fn start_and_run(
 /// - `config`: 検証済みの設定
 /// - `catalog`: 言語ごとのメッセージ表
 /// - `mode`: 終了の合図の待ち方
+/// - `instance`: 取ったミューテックスを置く場所。呼び出し側がランタイムとログの片付けの後まで持つ
 ///
 /// # エラー
 /// `run_with` の「ログの初期化の後」のエラー
 ///
 /// # 例
-/// `run_logged(token, Arc::new(config), Arc::new(catalog), RunMode::Console).await?;`
+/// `run_logged(token, Arc::new(config), Arc::new(catalog), RunMode::Console, &mut instance).await?;`
 async fn run_logged(
 	token: String,
 	config: Arc<Config>,
 	catalog: Arc<MessageCatalog>,
 	mut mode: RunMode,
+	instance: &mut Option<SingleInstance>,
 ) -> anyhow::Result<()> {
 	// 型のまま渡す。main が二重起動を見分けて専用の終了コードを返すため
-	let _instance = acquire_instance(|| anyhow::Error::new(SingleInstanceError::AlreadyRunning))?;
+	*instance = Some(acquire_instance(|| {
+		anyhow::Error::new(SingleInstanceError::AlreadyRunning)
+	})?);
 	// 二重起動の防止の後に作る (`stop` はミューテックスの有無で Bot の終わりを知るため)
 	let mut stop_request = match StopListener::create(STOP_EVENT_NAME) {
 		Ok(listener) => Some(listener),

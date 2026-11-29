@@ -10,11 +10,12 @@ use std::time::Duration;
 use tokio::time::Instant;
 use twilight_model::gateway::presence::{ActivityType, Status};
 use watapachi_bot::app::{
-	actors_deadline, describe_outcome, join_or_abort, parse_env_value, read_token, worker_spec,
-	DB_STAGE_RESERVE,
+	actors_deadline, build_runtime, describe_outcome, join_or_abort, parse_env_value, read_token,
+	shutdown_runtime, worker_spec, Finished, DB_STAGE_RESERVE,
 };
 use watapachi_bot::config::Config;
 use watapachi_bot::gateway::shard::presence;
+use watapachi_bot::platform::single_instance::{SingleInstance, SingleInstanceError};
 use watapachi_bot::update::procedure::{UpdateOutcome, UpdateStage};
 
 /// config.example.toml を読む。
@@ -196,4 +197,23 @@ fn presence_uses_configured_prefix() {
 	config.bot.prefix = "!".to_owned();
 	let payload = presence(&config.bot).unwrap();
 	assert_eq!(payload.activities[0].name, "!help");
+}
+
+/// 二重起動を防ぐミューテックスは、ランタイムとログの片付けを終えるまで手放さないこと。
+#[test]
+fn instance_is_held_until_shutdown_runtime_ends() {
+	let name = format!("Local\\WataPachiBOT-test-shutdown-{}", std::process::id());
+	let runtime = build_runtime().unwrap();
+	let finished = Finished {
+		result: Ok(()),
+		log_guard: None,
+		instance: Some(SingleInstance::acquire(&name).unwrap()),
+	};
+	// 実行を終えて結果を受け取った後も、片付けの前は持ったまま
+	assert!(matches!(
+		SingleInstance::acquire(&name),
+		Err(SingleInstanceError::AlreadyRunning)
+	));
+	shutdown_runtime(runtime, finished).unwrap();
+	assert!(SingleInstance::acquire(&name).is_ok());
 }
