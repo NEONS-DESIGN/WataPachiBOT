@@ -1022,6 +1022,7 @@ class Worker:
 		- 張り直すのは放置の判定を満たすときだけ。ping のたびに通信しない
 		- 温めるのは前の要求の後に 1 回だけ。次の要求までは温め直さない
 		- 温めは IDLE_REWARM_LIMIT_SECONDS 以内に収める。次の要求はメインループが読むまで待つため、温め終えてから処理する
+		- 張り直しで閉じたインスタンス (形式を固定した分を含む) をすべて温める。固定した分は上限の残りで温める
 		- 温めの成否によらず、終えた時刻を「前の通信」とする (温めた直後の要求で再び張り直さない。
 			失敗しても次の要求は抽出時に接続し直すだけで、ping のたびに温め直さない)
 		- 例外は送出しない (失敗は標準エラーへ記録し、次の要求は通常どおり処理する)
@@ -1037,8 +1038,9 @@ class Worker:
 		started = _now()
 		try:
 			reset_connections(self._main_instances())
+			pinned = [instance for instance in self._pinned.values() if instance is not self.stream]
 			targets = speedups.connection_targets(
-				self.stream, self.flat, bool(self._stream_base.get("cookiesfrombrowser")))
+				self.stream, self.flat, bool(self._stream_base.get("cookiesfrombrowser")), pinned)
 			warmed = speedups.warm_up_connections(targets, IDLE_REWARM_LIMIT_SECONDS)
 			speedups.log(f"idle_rewarm: {'ok' if warmed else 'partial'} in {_now() - started:.2f}s")
 		except Exception as error:  # 温めの失敗は次の要求で接続し直すだけ。メインループは止めない

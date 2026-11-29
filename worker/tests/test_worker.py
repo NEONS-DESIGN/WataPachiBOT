@@ -694,6 +694,33 @@ def test_ping_after_idle_rewarms_after_the_response(monkeypatch, deno_on_path):
 	assert director.closed == 1
 
 
+def test_rewarm_includes_pinned_instances(monkeypatch, deno_on_path):
+	"""放置の後の張り直しで閉じた、形式を固定したインスタンスも温め直す"""
+	import worker as worker_module
+
+	worker, clock, opened = rewarm_worker(monkeypatch, None)
+	pinned = worker._pinned_instance("251")
+	assert pinned is not worker.stream
+	director = FakeDirector()
+	pinned.__dict__["_request_director"] = director
+	warmed: list[Any] = []
+	original = type(pinned).urlopen
+
+	def recording_urlopen(self: Any, request: Any) -> Any:
+		"""温めた YoutubeDL を記録してから元の urlopen を呼ぶ"""
+		warmed.append(self)
+		return original(self, request)
+
+	monkeypatch.setattr(type(pinned), "urlopen", recording_urlopen)
+	clock[0] += worker_module.IDLE_RESET_SECONDS + 1
+	worker.handle({"op": "ping"})
+	worker.after_response()
+	assert director.closed == 1
+	# Cookie なしは www を解決用・一覧用・固定した分で 1 回ずつ。固定した分は最後
+	assert [url for url, _ in opened] == [speedups.WARMUP_URL] * 3
+	assert warmed == [worker.stream, worker.flat, pinned]
+
+
 def test_ping_without_idle_does_not_touch_the_network(monkeypatch, deno_on_path):
 	"""放置の閾値に届かない ping では通信しない。閾値を超えたときだけ 1 回温める"""
 	import worker as worker_module

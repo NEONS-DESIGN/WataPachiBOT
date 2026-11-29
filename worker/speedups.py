@@ -20,7 +20,7 @@ import shutil
 import sys
 import time
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 # プレイヤーキャッシュの補助は resident_jsc と共有するため別のモジュールに置く。従来の名前でも参照できるようにする
 from player_cache import PLAYER_CACHE_KEY_PREFIX, player_cache_files  # noqa: F401
@@ -288,23 +288,29 @@ def _prune_player_cache(ydl: Any) -> bool:
 	return succeeded
 
 
-def connection_targets(stream: Any, flat: Any, cookies: bool) -> list[tuple[Any, tuple[str, ...]]]:
+def connection_targets(
+	stream: Any, flat: Any, cookies: bool, pinned: Iterable[Any] = (),
+) -> list[tuple[Any, tuple[str, ...]]]:
 	"""
 	接続を温める YoutubeDL と URL の組を返す。解決用は Cookie があれば web_music の API のホストも温める。
+	- 形式を固定した解決用 (pinned) は解決用と同じ URL を温める。解決用と一覧用の後に並べる
+		(合計の上限があるとき、よく使う方を先に温めるため)
 
 	Args:
 		stream: 解決用の YoutubeDL
 		flat: 一覧用の YoutubeDL
 		cookies: Cookie を使うなら True
+		pinned: 形式を固定した解決用の YoutubeDL (stream を含めない)。既定は無し
 	Returns:
 		warm_up_connections に渡す一覧
 	Raises:
 		なし
 	Example:
 		connection_targets(worker.stream, worker.flat, True)
+		connection_targets(worker.stream, worker.flat, False, [pinned_251])
 	"""
 	stream_urls = (WARMUP_URL, WARMUP_MUSIC_URL) if cookies else (WARMUP_URL,)
-	return [(stream, stream_urls), (flat, (WARMUP_URL,))]
+	return [(stream, stream_urls), (flat, (WARMUP_URL,)), *((instance, stream_urls) for instance in pinned)]
 
 
 def warm_up_connections(targets: list[tuple[Any, tuple[str, ...]]], total_limit: float | None = None) -> bool:
