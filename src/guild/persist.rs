@@ -129,7 +129,8 @@ impl GuildActor {
 	/// 起動時の復元の要求を受ける。
 	///
 	/// - Idle 以外なら復元しない (セッションを二重に始めない)。`playback_state` は今のセッションの行なので消さない。
-	///   曲が今のセッションの曲 (読み込みが今のセッションの書き込みの後だった) でなければ、キューの先頭へ戻す
+	///   曲が今のセッションの曲 (読み込みが今のセッションの書き込みの後だった) でなければ、キューの先頭へ戻す。
+	///   聴者の数も今のセッションのチャンネルのものを残す (復元の聴者の数で上書きしない)
 	/// - Idle で聞き手が 0 人 (チャンネルが無い場合を含む) なら再参加しない。
 	///   行が読み込んだときと同じなら、曲をキューの先頭へ戻して `playback_state` を消す (1 トランザクション)
 	/// - Idle で聞き手が居れば、保存されていたボイスチャンネルとテキストチャンネルでセッションを始め、
@@ -150,7 +151,6 @@ impl GuildActor {
 			state: saved,
 			listeners,
 		} = request;
-		self.listeners = listeners;
 		if self.state != PlayerState::Idle {
 			if self.is_session_state(&saved) {
 				tracing::info!(
@@ -167,6 +167,8 @@ impl GuildActor {
 			self.requeue_restored(saved.item).await;
 			return;
 		}
+		// 聴者の数は復元するチャンネルのもの。セッション中 (別のチャンネルの再生中もある) には上書きしない
+		self.listeners = listeners;
 		if listeners == 0 {
 			tracing::info!(guild = self.guild.get(), "聞き手が居ないため再参加しません");
 			let _ = self.requeue_saved_state(saved).await;
