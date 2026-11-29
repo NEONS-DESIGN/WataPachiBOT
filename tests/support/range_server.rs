@@ -4,6 +4,7 @@
 //! - 失敗の注入: 403 を N 回返す、任意の状態コードを N 回返す、接続を N 回切る、応答を遅らせる、
 //!   Range を無視して 200 で全体を返す、
 //!   Content-Length を要求より 1 バイト多くして本文の途中で止まる
+//! - 応答の Content-Type と Content-Disposition を設定できる (既定は送らない)
 //! - 受けた要求のパスと Range を記録する
 //!
 //! 呼び出し方:
@@ -49,6 +50,10 @@ struct Faults {
 	delay: Duration,
 	ignore_range: bool,
 	oversized_stall: bool,
+	/// 応答に付ける Content-Type。None なら送らない
+	content_type: Option<String>,
+	/// 応答に付ける Content-Disposition。None なら送らない
+	content_disposition: Option<String>,
 	recorded: Vec<Recorded>,
 }
 
@@ -78,6 +83,21 @@ fn parse_range(value: &str, len: u64) -> Option<(u64, u64)> {
 	Some((start, end))
 }
 
+/// 設定されていれば Content-Type と Content-Disposition を応答に付ける。
+fn with_content_headers(
+	mut builder: axum::http::response::Builder,
+	content_type: &Option<String>,
+	content_disposition: &Option<String>,
+) -> axum::http::response::Builder {
+	if let Some(value) = content_type {
+		builder = builder.header(header::CONTENT_TYPE, value.as_str());
+	}
+	if let Some(value) = content_disposition {
+		builder = builder.header(header::CONTENT_DISPOSITION, value.as_str());
+	}
+	builder
+}
+
 /// すべてのパスを受ける処理。
 async fn handle(State(shared): State<Arc<Shared>>, uri: Uri, headers: HeaderMap) -> Response {
 	let len = shared.data.len() as u64;
@@ -85,7 +105,16 @@ async fn handle(State(shared): State<Arc<Shared>>, uri: Uri, headers: HeaderMap)
 		.get(header::RANGE)
 		.and_then(|v| v.to_str().ok())
 		.and_then(|v| parse_range(v, len));
-	let (forbidden, disconnect, status, delay, ignore_range, oversized_stall) = {
+	let (
+		forbidden,
+		disconnect,
+		status,
+		delay,
+		ignore_range,
+		oversized_stall,
+		content_type,
+		content_disposition,
+	) = {
 		let mut faults = shared.faults.lock().unwrap();
 		faults.recorded.push(Recorded {
 			path: uri.path().to_owned(),
@@ -114,6 +143,8 @@ async fn handle(State(shared): State<Arc<Shared>>, uri: Uri, headers: HeaderMap)
 			faults.delay,
 			faults.ignore_range,
 			faults.oversized_stall,
+			faults.content_type.clone(),
+			faults.content_disposition.clone(),
 		)
 	};
 	if !delay.is_zero() {
@@ -132,11 +163,14 @@ async fn handle(State(shared): State<Arc<Shared>>, uri: Uri, headers: HeaderMap)
 			.unwrap();
 	}
 	if ignore_range {
-		return Response::builder()
-			.status(StatusCode::OK)
-			.header(header::CONTENT_LENGTH, len)
-			.body(Body::from(shared.data.clone()))
-			.unwrap();
+		return with_content_headers(
+			Response::builder().status(StatusCode::OK),
+			&content_type,
+			&content_disposition,
+		)
+		.header(header::CONTENT_LENGTH, len)
+		.body(Body::from(shared.data.clone()))
+		.unwrap();
 	}
 	let (start, end) = range.unwrap_or((0, len.saturating_sub(1)));
 	if start >= len || end < start {
@@ -162,12 +196,15 @@ async fn handle(State(shared): State<Arc<Shared>>, uri: Uri, headers: HeaderMap)
 		let parts: Vec<Result<Bytes, Infallible>> = vec![Ok(slice.clone())];
 		Body::from_stream(futures::stream::iter(parts))
 	};
-	Response::builder()
-		.status(StatusCode::PARTIAL_CONTENT)
-		.header(header::CONTENT_LENGTH, slice.len())
-		.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"))
-		.body(body)
-		.unwrap()
+	with_content_headers(
+		Response::builder().status(StatusCode::PARTIAL_CONTENT),
+		&content_type,
+		&content_disposition,
+	)
+	.header(header::CONTENT_LENGTH, slice.len())
+	.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"))
+	.body(body)
+	.unwrap()
 }
 
 impl RangeServer {
@@ -224,6 +261,20 @@ impl RangeServer {
 	/// - Content-Length を本文の前に確かめる実装だけがすぐに失敗する。確かめない実装はタイムアウトまで待つ
 	pub fn set_oversized_stall(&self, enabled: bool) {
 		self.shared.faults.lock().unwrap().oversized_stall = enabled;
+	}
+
+	/// 応答の Content-Type を設定する。`None` なら送らない (既定)。
+	///
+	/// 呼び出し例: `server.set_content_type(Some("audio/mpeg"));`
+	pub fn set_content_type(&self, value: Option<&str>) {
+		self.shared.faults.lock().unwrap().content_type = value.map(str::to_owned);
+	}
+
+	/// 応答の Content-Disposition を設定する。`None` なら送らない (既定)。
+	///
+	/// 呼び出し例: `server.set_content_disposition(Some("attachment; filename=a.mp3"));`
+	pub fn set_content_disposition(&self, value: Option<&str>) {
+		self.shared.faults.lock().unwrap().content_disposition = value.map(str::to_owned);
 	}
 
 	/// これまでに受けた要求。
