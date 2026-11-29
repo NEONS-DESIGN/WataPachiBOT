@@ -192,12 +192,19 @@ RESOLVE_KEYS = (
 	"ext", "acodec", "protocol", "format_id", "abr",
 )
 
+# 標準エラーへ出さない yt-dlp の警告 (本文にこの文字列を含むもの)
+# - "Missing required Data Sync ID": Cookie ありの web_music の解決で webpage の取得を省くと、要求のたびに出る。
+#   Premium では web_music に PO Token が要らず、PO Token のプロバイダも入れていないため、対処のしようがない
+# - PO Token が本当に要るときの警告 ("formats require a GVS PO Token which was not provided") は別の文で、そちらは出す
+SUPPRESSED_WARNINGS = ("Missing required Data Sync ID",)
+
 
 class StderrLogger:
 	"""
-	yt-dlp のログをすべて標準エラーへ出すロガー。呼び出しは yt-dlp が行う。
+	yt-dlp のログを標準エラーへ出すロガー。呼び出しは yt-dlp が行う。
 	- recording の間は、そのスレッドで出た警告を記録する (Cookie 関連の失敗の判定に使う)
 	- yt-dlp は only_once の警告も、logger があれば毎回 warning を呼ぶ
+	- SUPPRESSED_WARNINGS に当たる警告は標準エラーへ出さない (記録はする)
 
 	呼び出し例:
 		yt_dlp.YoutubeDL({"logger": StderrLogger()})
@@ -239,8 +246,12 @@ class StderrLogger:
 		self._write("info", message)
 
 	def warning(self, message: str) -> None:
-		"""warning レベルを出し、記録中なら記録する。Args: message は本文。Example: logger.warning("abc")"""
-		self._write("warning", message)
+		"""
+		warning レベルを出し、記録中なら記録する。SUPPRESSED_WARNINGS に当たるものは出さずに記録だけする。
+		Args: message は本文。Example: logger.warning("abc")
+		"""
+		if not any(pattern in message for pattern in SUPPRESSED_WARNINGS):
+			self._write("warning", message)
 		warnings = getattr(self._local, "warnings", None)
 		if warnings is not None:
 			warnings.append(message)

@@ -280,6 +280,28 @@ def test_logger_records_warnings_of_the_current_thread(capsys):
 	assert "[warning] a" in err and "[warning] b" in err and "[warning] c" in err
 
 
+DATA_SYNC_ID_WARNING = (
+	"Unable to fetch GVS PO Token for web_music client: Missing required Data Sync ID for account. "
+	'You may need to pass a Data Sync ID with --extractor-args "youtube:data_sync_id=XXX"'
+)
+POT_SKIPPED_WARNING = (
+	"abcdefghijk: web_music client https formats require a GVS PO Token which was not provided. "
+	"They will be skipped as they may yield HTTP Error 403."
+)
+
+
+def test_logger_suppresses_data_sync_id_warning(capsys):
+	"""Data Sync ID の警告は標準エラーへ出さずに記録だけし、形式が外される PO Token の警告は出す"""
+	logger = StderrLogger()
+	with logger.recording() as warnings:
+		logger.warning(DATA_SYNC_ID_WARNING)
+		logger.warning(POT_SKIPPED_WARNING)
+	assert warnings == [DATA_SYNC_ID_WARNING, POT_SKIPPED_WARNING]
+	err = capsys.readouterr().err
+	assert "Data Sync ID" not in err
+	assert f"[warning] {POT_SKIPPED_WARNING}" in err
+
+
 def test_protocol_constants_match_protocol_json():
 	definition = json.loads(PROTOCOL_JSON.read_text(encoding="utf-8"))
 	assert list(OPS) == definition["ops"]
