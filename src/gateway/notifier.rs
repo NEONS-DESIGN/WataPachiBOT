@@ -1,5 +1,6 @@
 //! Discord への通知の送信 (`Notifier` の実装)。
-//! - 文面は送り先のチャンネルのサーバーの言語で作る (チャンネルからサーバーはキャッシュで引く)
+//! - 文面は送り先のチャンネルのサーバーの言語で作る (チャンネルからサーバーはキャッシュで引く)。
+//!   サーバーが分かっている送り手は `send_in` で渡す (`Ready` の直後で `GuildCreate` の前は、キャッシュにチャンネルが無く引けないため)
 //! - 通知は `notice_embed` で Embed にして送る。本文に置いた利用者のメンションは Embed の中なので通知音を鳴らさない
 //! - カードは、送る時点のキャッシュからリクエストした人の名前とアイコンを引いてフッターに出す
 //! - Discord がカードを拒んだら (400 の応答、送る前の検査の失敗)、旧 Bot と同じ簡易表示で送り直す
@@ -21,7 +22,7 @@ use twilight_model::channel::message::Embed;
 
 use super::requester::lookup_requester;
 use crate::config::UiConfig;
-use crate::domain::ChannelId;
+use crate::domain::{ChannelId, GuildId};
 use crate::guild::notifier::{MessageRef, Notice, Notifier};
 use crate::lang::GuildLangs;
 use crate::messages::{MessageCatalog, Messages};
@@ -111,11 +112,13 @@ impl DiscordNotifier {
 		}
 	}
 
-	/// 送り先のチャンネルのサーバーの言語のメッセージ表。
+	/// 送り先のサーバーの言語のメッセージ表。
 	///
-	/// - チャンネルからサーバーをキャッシュで引く。引けなければ既定の言語
+	/// - `guild` があればそのサーバーの言語。無ければチャンネルからサーバーをキャッシュで引く。
+	///   引けなければ既定の言語
 	///
 	/// # 引数
+	/// - `guild`: 送り手が知っている送り先のサーバー (知らなければ None)
 	/// - `channel`: 送り先のテキストチャンネル (スレッドも可)
 	///
 	/// # 戻り値
@@ -123,20 +126,22 @@ impl DiscordNotifier {
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// let embed = notice_embed(self.messages_for(channel), &self.ui, &self.prefix, notice, None);
+	/// let embed = notice_embed(self.messages_for(None, channel), &self.ui, &self.prefix, notice, None);
 	/// ```
-	fn messages_for(&self, channel: ChannelId) -> &Messages {
-		let guild = self
-			.cache
-			.channel(channel)
-			.and_then(|channel| channel.guild_id);
+	fn messages_for(&self, guild: Option<GuildId>, channel: ChannelId) -> &Messages {
+		let guild = guild.or_else(|| {
+			self.cache
+				.channel(channel)
+				.and_then(|channel| channel.guild_id)
+		});
 		self.catalog.get(self.langs.get(guild))
 	}
 
 	/// 通知を Embed にする。カードなら、キャッシュからリクエストした人の表示を引いて渡す。
 	///
 	/// # 引数
-	/// - `channel`: 送り先のテキストチャンネル (文面の言語を決める)
+	/// - `guild`: 送り先のサーバー (知らなければ None。文面の言語を決める)
+	/// - `channel`: 送り先のテキストチャンネル (`guild` が無いとき文面の言語を決める)
 	/// - `notice`: 通知
 	///
 	/// # 戻り値
@@ -144,15 +149,15 @@ impl DiscordNotifier {
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// let embed = self.embed(channel, &notice);
+	/// let embed = self.embed(None, channel, &notice);
 	/// ```
-	fn embed(&self, channel: ChannelId, notice: &Notice) -> Embed {
+	fn embed(&self, guild: Option<GuildId>, channel: ChannelId, notice: &Notice) -> Embed {
 		let requester = notice.card.as_ref().and_then(|card| {
 			let (guild, user) = card.requester();
 			lookup_requester(&self.cache, &self.ui, guild, user)
 		});
 		notice_embed(
-			self.messages_for(channel),
+			self.messages_for(guild, channel),
 			&self.ui,
 			&self.prefix,
 			notice,
@@ -163,7 +168,8 @@ impl DiscordNotifier {
 	/// カードの通知の簡易表示。カードでなければ None。
 	///
 	/// # 引数
-	/// - `channel`: 送り先のテキストチャンネル (文面の言語を決める)
+	/// - `guild`: 送り先のサーバー (知らなければ None。文面の言語を決める)
+	/// - `channel`: 送り先のテキストチャンネル (`guild` が無いとき文面の言語を決める)
 	/// - `notice`: 通知
 	///
 	/// # 戻り値
@@ -171,13 +177,59 @@ impl DiscordNotifier {
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// let fallback = self.fallback(channel, &notice)?;
+	/// let fallback = self.fallback(None, channel, &notice)?;
 	/// ```
-	fn fallback(&self, channel: ChannelId, notice: &Notice) -> Option<Embed> {
+	fn fallback(
+		&self,
+		guild: Option<GuildId>,
+		channel: ChannelId,
+		notice: &Notice,
+	) -> Option<Embed> {
 		notice
 			.card
 			.as_ref()
-			.map(|card| card_fallback_embed(self.messages_for(channel), notice.key, card))
+			.map(|card| card_fallback_embed(self.messages_for(guild, channel), notice.key, card))
+	}
+
+	/// 送り先のサーバーを指定して通知を送る。カードを拒まれたら簡易表示で送り直す。
+	///
+	/// - 文面は `guild` の言語で作る。None ならチャンネルからキャッシュで引く (`Notifier::send` と同じ)
+	/// - 送り手が文面に差し込む文を `guild` の言語で作ったときに使う (内と外で言語が混ざらないように)
+	///
+	/// # 引数
+	/// - `guild`: 送り先のサーバー (DM なら None)
+	/// - `channel`: 送り先のテキストチャンネル
+	/// - `notice`: 通知
+	///
+	/// # 戻り値
+	/// 送ったメッセージの場所。失敗したら None
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// notifier.send_in(Some(guild), channel, Notice::text(key, args)).await;
+	/// ```
+	pub async fn send_in(
+		&self,
+		guild: Option<GuildId>,
+		channel: ChannelId,
+		notice: Notice,
+	) -> Option<MessageRef> {
+		match self
+			.post(channel, self.embed(guild, channel, &notice), &[])
+			.await
+		{
+			Delivery::Done(sent) => sent,
+			Delivery::Rejected => {
+				let fallback = self.fallback(guild, channel, &notice)?;
+				tracing::warn!(
+					channel = channel.get(),
+					key = notice.key,
+					"カードを拒まれたため簡易表示で送り直します"
+				);
+				self.send_embed(channel, fallback, &[]).await
+			}
+			Delivery::Failed => None,
+		}
 	}
 
 	/// Embed とボタンを 1 通のメッセージとして送る。
@@ -390,6 +442,8 @@ fn classify(error: &HttpError) -> Delivery {
 impl Notifier for DiscordNotifier {
 	/// 通知を Embed にして送る。カードを拒まれたら簡易表示で送り直す。
 	///
+	/// - 文面の言語はチャンネルからキャッシュで引く (`send_in` に None を渡すのと同じ)
+	///
 	/// # 引数
 	/// - `channel`: 送り先のテキストチャンネル
 	/// - `notice`: 通知
@@ -402,19 +456,7 @@ impl Notifier for DiscordNotifier {
 	/// let sent = notifier.send(channel, notice).await;
 	/// ```
 	async fn send(&self, channel: ChannelId, notice: Notice) -> Option<MessageRef> {
-		match self.post(channel, self.embed(channel, &notice), &[]).await {
-			Delivery::Done(sent) => sent,
-			Delivery::Rejected => {
-				let fallback = self.fallback(channel, &notice)?;
-				tracing::warn!(
-					channel = channel.get(),
-					key = notice.key,
-					"カードを拒まれたため簡易表示で送り直します"
-				);
-				self.send_embed(channel, fallback, &[]).await
-			}
-			Delivery::Failed => None,
-		}
+		self.send_in(None, channel, notice).await
 	}
 
 	/// 送信済みのメッセージを通知の Embed に書き換える。カードを拒まれたら簡易表示に書き換える。
@@ -432,11 +474,11 @@ impl Notifier for DiscordNotifier {
 	/// ```
 	async fn edit(&self, target: MessageRef, notice: Notice) -> bool {
 		match self
-			.patch(target, self.embed(target.channel, &notice))
+			.patch(target, self.embed(None, target.channel, &notice))
 			.await
 		{
 			Delivery::Done(_) => true,
-			Delivery::Rejected => match self.fallback(target.channel, &notice) {
+			Delivery::Rejected => match self.fallback(None, target.channel, &notice) {
 				Some(fallback) => {
 					tracing::warn!(
 						key = notice.key,
@@ -448,5 +490,44 @@ impl Notifier for DiscordNotifier {
 			},
 			Delivery::Failed => false,
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::path::Path;
+
+	use super::*;
+	use crate::config::Config;
+	use crate::lang::Lang;
+
+	/// キャッシュにチャンネルが無くても (`GuildCreate` の前)、渡したサーバーの言語で文面を作ること。
+	///
+	/// - HTTP のクライアントを作るのに tokio のランタイムが要る (送信はしない)
+	#[tokio::test]
+	async fn messages_follow_given_guild_without_cache() {
+		let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+		let config = Config::load(&root.join("config.example.toml")).expect("見本の設定を読める");
+		let catalog = Arc::new(MessageCatalog::load(&root.join("messages")).expect("文面を読める"));
+		let guild = GuildId::new(1);
+		let langs = Arc::new(GuildLangs::new(Lang::Ja, vec![(guild, Lang::En)]));
+		let notifier = DiscordNotifier::new(
+			Arc::new(Client::new(String::new())),
+			Arc::new(DefaultInMemoryCache::new()),
+			Arc::clone(&catalog),
+			langs,
+			config.ui,
+			config.bot.prefix,
+		);
+		let channel = ChannelId::new(2);
+		assert!(std::ptr::eq(
+			notifier.messages_for(Some(guild), channel),
+			catalog.get(Lang::En)
+		));
+		// サーバーを渡さなければキャッシュで引き、引けなければ既定の言語
+		assert!(std::ptr::eq(
+			notifier.messages_for(None, channel),
+			catalog.get(Lang::Ja)
+		));
 	}
 }

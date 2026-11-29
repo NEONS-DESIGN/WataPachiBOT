@@ -45,7 +45,7 @@ use crate::config::Config;
 use crate::db::{now_secs, settings, DbError, DbHandles};
 use crate::domain::{ChannelId, GuildId, UserId};
 use crate::guild::message::{CommandContext, GuildCommand, GuildMessage};
-use crate::guild::notifier::{MessageRef, Notice, Notifier};
+use crate::guild::notifier::{MessageRef, Notice};
 use crate::guild::registry::{GuildRegistry, SendError};
 use crate::guild::restore::restore_all;
 use crate::lang::GuildLangs;
@@ -304,22 +304,28 @@ impl Dispatcher {
 
 	/// 通知を送る。失敗は送信側でログに残す。
 	///
+	/// - 文面はメッセージのサーバーの言語で作る (中に差し込む文と同じ言語にするため、チャンネルから引かない)
+	///
 	/// # 引数
+	/// - `guild`: メッセージのサーバー (DM なら None)
 	/// - `channel`: 送り先
 	/// - `key`: 文面のキー
 	/// - `args`: 文面に埋める値 (名前と値)
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// self.reply(channel, keys::BUSY, Vec::new()).await;
+	/// self.reply(Some(guild), channel, keys::BUSY, Vec::new()).await;
 	/// ```
 	async fn reply(
 		&self,
+		guild: Option<GuildId>,
 		channel: ChannelId,
 		key: &'static str,
 		args: Vec<(&'static str, String)>,
 	) {
-		self.notifier.send(channel, Notice::text(key, args)).await;
+		self.notifier
+			.send_in(guild, channel, Notice::text(key, args))
+			.await;
 	}
 
 	/// メッセージを振り分ける。待たずに戻る。
@@ -354,14 +360,19 @@ impl Dispatcher {
 			&incoming,
 		);
 		let channel = message.channel_id;
+		let guild = incoming.guild_id;
 		let this = Arc::clone(self);
 		match routed {
 			Route::Ignore => {}
 			Route::Starting => {
-				tokio::spawn(async move { this.reply(channel, keys::STARTING, Vec::new()).await });
+				tokio::spawn(async move {
+					this.reply(guild, channel, keys::STARTING, Vec::new()).await
+				});
 			}
 			Route::Mention => {
-				tokio::spawn(async move { this.reply(channel, keys::MENTION, Vec::new()).await });
+				tokio::spawn(
+					async move { this.reply(guild, channel, keys::MENTION, Vec::new()).await },
+				);
 			}
 			Route::ParseError(error) => {
 				let guild = incoming.guild_id;
@@ -408,12 +419,17 @@ impl Dispatcher {
 				let text = self
 					.messages_for(guild)
 					.render(usage, &[("prefix", prefix)]);
-				self.reply(channel, keys::INVALID_ARGUMENT, vec![("usage", text)])
-					.await;
+				self.reply(
+					guild,
+					channel,
+					keys::INVALID_ARGUMENT,
+					vec![("usage", text)],
+				)
+				.await;
 			}
 			ParseError::OutOfRange { min, max } => {
 				let args = vec![("min", min.to_string()), ("max", max.to_string())];
-				self.reply(channel, keys::OUT_OF_RANGE, args).await;
+				self.reply(guild, channel, keys::OUT_OF_RANGE, args).await;
 			}
 		}
 	}
@@ -490,7 +506,10 @@ impl Dispatcher {
 			);
 			let this = Arc::clone(self);
 			let channel = message.channel_id;
-			tokio::spawn(async move { this.reply(channel, keys::BUSY, Vec::new()).await });
+			tokio::spawn(async move {
+				this.reply(Some(guild), channel, keys::BUSY, Vec::new())
+					.await
+			});
 		}
 	}
 
@@ -559,14 +578,16 @@ impl Dispatcher {
 			Ok(Ok(None)) => {}
 			Ok(Err(error)) => {
 				tracing::error!(guild = guild.get(), %error, "一覧を読めませんでした");
-				self.reply(channel, keys::READ_FAILED, Vec::new()).await;
+				self.reply(Some(guild), channel, keys::READ_FAILED, Vec::new())
+					.await;
 			}
 			Err(_) => {
 				tracing::warn!(
 					guild = guild.get(),
 					"一覧の読み取りが上限時間を過ぎたため打ち切りました"
 				);
-				self.reply(channel, keys::READ_FAILED, Vec::new()).await;
+				self.reply(Some(guild), channel, keys::READ_FAILED, Vec::new())
+					.await;
 			}
 		}
 	}
@@ -711,7 +732,8 @@ impl Dispatcher {
 					Ok(Ok(found)) => found,
 					Ok(Err(error)) => {
 						tracing::error!(guild = guild.get(), %error, "Bot 管理者かを読めませんでした");
-						self.reply(channel, keys::READ_FAILED, Vec::new()).await;
+						self.reply(Some(guild), channel, keys::READ_FAILED, Vec::new())
+							.await;
 						return;
 					}
 					Err(_) => {
@@ -719,14 +741,16 @@ impl Dispatcher {
 							guild = guild.get(),
 							"Bot 管理者かの読み取りが上限時間を過ぎたため打ち切りました"
 						);
-						self.reply(channel, keys::READ_FAILED, Vec::new()).await;
+						self.reply(Some(guild), channel, keys::READ_FAILED, Vec::new())
+							.await;
 						return;
 					}
 				}
 			}
 		};
 		if !allowed {
-			self.reply(channel, keys::NO_PERMISSION, Vec::new()).await;
+			self.reply(Some(guild), channel, keys::NO_PERMISSION, Vec::new())
+				.await;
 			return;
 		}
 		self.apply_and_reply(guild, channel, command).await;
@@ -762,21 +786,24 @@ impl Dispatcher {
 					guild = guild.get(),
 					"設定の保存が上限時間を過ぎたため、待っていることを先に返します"
 				);
-				self.reply(channel, keys::SAVE_SLOW, Vec::new()).await;
+				self.reply(Some(guild), channel, keys::SAVE_SLOW, Vec::new())
+					.await;
 				task.await
 			}
 		};
 		match joined {
 			Ok(Ok(notice)) => {
-				self.notifier.send(channel, notice).await;
+				self.notifier.send_in(Some(guild), channel, notice).await;
 			}
 			Ok(Err(error)) => {
 				tracing::error!(guild = guild.get(), %error, "設定を保存できませんでした");
-				self.reply(channel, keys::SAVE_FAILED, Vec::new()).await;
+				self.reply(Some(guild), channel, keys::SAVE_FAILED, Vec::new())
+					.await;
 			}
 			Err(error) => {
 				tracing::error!(guild = guild.get(), %error, "設定の保存の処理が異常終了しました");
-				self.reply(channel, keys::SAVE_FAILED, Vec::new()).await;
+				self.reply(Some(guild), channel, keys::SAVE_FAILED, Vec::new())
+					.await;
 			}
 		}
 	}
