@@ -253,31 +253,37 @@ async fn builds_index_with_remuxed_head_and_expiry() {
 	let index = build_index(&client(), server.playlist(), &config(4096, 16))
 		.await
 		.unwrap();
-	assert_eq!(index.segments.len(), server.segment_count());
-	assert_eq!(&index.head[4..8], b"ftyp");
-	assert_eq!(index.segments[0].virtual_offset, index.head.len() as u64);
+	assert_eq!(index.segments().len(), server.segment_count());
+	assert_eq!(&index.head()[4..8], b"ftyp");
+	assert_eq!(
+		index.segments()[0].virtual_offset(),
+		index.head().len() as u64
+	);
 	assert!(index
-		.segments
+		.segments()
 		.windows(2)
-		.all(|w| w[0].virtual_offset + w[0].payload_len == w[1].virtual_offset));
-	let last = index.segments.last().unwrap();
-	assert_eq!(index.total_len, last.virtual_offset + last.payload_len);
-	assert_eq!(index.expires_at, Some(1_900_000_000));
+		.all(|w| w[0].virtual_offset() + w[0].payload_len() == w[1].virtual_offset()));
+	let last = index.segments().last().unwrap();
+	assert_eq!(
+		index.total_len(),
+		last.virtual_offset() + last.payload_len()
+	);
+	assert_eq!(index.expires_at(), Some(1_900_000_000));
 	// 先頭の取得は初期化の断片 1 件と各断片 1 件だけ
-	assert_eq!(server.requests().len(), index.segments.len() + 1);
+	assert_eq!(server.requests().len(), index.segments().len() + 1);
 	// 断片の全長と中身の位置が実物のファイルと合う
-	for (i, segment) in index.segments.iter().enumerate() {
+	for (i, segment) in index.segments().iter().enumerate() {
 		let file = server.file(server.segment_path(i));
-		assert_eq!(segment.file_len, file.len() as u64);
+		assert_eq!(segment.file_len(), file.len() as u64);
 		assert_eq!(
-			segment.payload_start + segment.payload_len,
+			segment.payload_start() + segment.payload_len(),
 			file.len() as u64
 		);
 	}
 	// 見出しの末尾は 64 ビットの大きさの mdat の見出し
-	let mdat = &index.head[index.head.len() - 16..];
+	let mdat = &index.head()[index.head().len() - 16..];
 	assert_eq!(&mdat[0..8], &[0, 0, 0, 1, b'm', b'd', b'a', b't']);
-	let payload_total: u64 = index.segments.iter().map(|s| s.payload_len).sum();
+	let payload_total: u64 = index.segments().iter().map(|s| s.payload_len()).sum();
 	assert_eq!(
 		u64::from_be_bytes(mdat[8..16].try_into().unwrap()),
 		16 + payload_total
@@ -294,9 +300,9 @@ async fn refetches_header_when_mdat_is_beyond_first_read() {
 	let normal = build_index(&client(), server.playlist(), &config(4096, 4))
 		.await
 		.unwrap();
-	assert_eq!(small.head, normal.head);
-	assert_eq!(small.segments, normal.segments);
-	assert_eq!(small.expires_at, None);
+	assert_eq!(small.head(), normal.head());
+	assert_eq!(small.segments(), normal.segments());
+	assert_eq!(small.expires_at(), None);
 	// 64 バイトでは mdat の見出しに届かないため、各断片で取り直しが起きる
 	assert!(small_requests > server.segment_count() + 1);
 	// 取り直しは前に取った位置の続きからで、同じ範囲を取り直さない

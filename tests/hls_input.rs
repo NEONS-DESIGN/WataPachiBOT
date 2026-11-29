@@ -1,0 +1,437 @@
+//! HlsRequest / HlsStream の試験。試験の HLS の配信 (127.0.0.1 の http) を使い、外部のネットワークは使わない。
+//!
+//! - 断片は ffmpeg で作った合成の正弦波 (`tests/fixtures/hls/`、16 断片で約 30 秒)
+//! - symphonia を使う試験は同期で読むため、多重スレッドの実行器で `block_in_place` の中で動かす
+//! - 時間の判定は余裕を大きく取る (負荷の高い PC でも通るように)
+
+#[path = "support/hls_input.rs"]
+mod hls_input_support;
+#[path = "support/hls_server.rs"]
+mod hls_server;
+
+use std::io::{Read, Seek, SeekFrom};
+use std::time::{Duration, Instant};
+
+use hls_input_support::*;
+use songbird::input::Compose;
+use symphonia::core::formats::{SeekMode, SeekTo};
+use symphonia::core::units::Time;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::runtime::Handle;
+use watapachi_bot::audio::chunked::ChunkError;
+use watapachi_bot::audio::hls::HlsRequest;
+
+/// io::Error から ChunkError を取り出す。
+fn chunk_error(error: &std::io::Error) -> Option<&ChunkError> {
+	error.get_ref().and_then(|e| e.downcast_ref::<ChunkError>())
+}
+
+/// 条件が成り立つまで最大 `limit` 待つ。
+async fn wait_until(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
+	let began = Instant::now();
+	while began.elapsed() < limit {
+		if condition() {
+			return true;
+		}
+		tokio::time::sleep(Duration::from_millis(20)).await;
+	}
+	condition()
+}
+
+/// 先読みの取得が落ち着くまで待つ時間 (同期の文脈で使う)。
+const SETTLE: Duration = Duration::from_millis(300);
+
+#[tokio::test]
+async fn reads_whole_file_identical_to_remuxed_layout() {
+	let (server, index) = fixture_index().await;
+	let bytes = read_all(request(&server, &index).into_stream()).await;
+	assert_eq!(bytes.len() as u64, index.total_len());
+	assert_eq!(bytes, expected_virtual_bytes(&server, &index));
+}
+
+#[tokio::test]
+async fn head_reads_do_not_hit_network() {
+	let (server, index) = fixture_index().await;
+	let mut stream = request(&server, &index).into_stream();
+	let before = server.requests().len();
+	let mut buf = vec![0; index.head().len()];
+	stream.read_exact(&mut buf).await.unwrap();
+	assert_eq!(buf, index.head().to_vec());
+	// 戻って見出しの途中を読んでも通信しない
+	stream.seek(SeekFrom::Start(4)).await.unwrap();
+	let mut part = vec![0; 4];
+	stream.read_exact(&mut part).await.unwrap();
+	assert_eq!(&part, b"ftyp");
+	assert_eq!(server.requests().len(), before);
+}
+
+/// 全長より先の読み取りは 0 バイト (終端) で、通信しないこと。
+#[tokio::test]
+async fn reads_past_end_return_eof() {
+	let (server, index) = fixture_index().await;
+	let mut stream = request(&server, &index).into_stream();
+	let before = server.requests().len();
+	let end = stream.seek(SeekFrom::End(0)).await.unwrap();
+	assert_eq!(end, index.total_len());
+	let mut buf = vec![0; 16];
+	assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
+	stream
+		.seek(SeekFrom::Start(index.total_len() + 1000))
+		.await
+		.unwrap();
+	assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
+	assert_eq!(server.requests().len(), before);
+}
+
+/// 頭から読むと、各断片の中身をちょうど 1 回ずつ、中身の範囲だけ取ること (断片の境目で次の断片の中身の先頭から先読みする)。
+#[tokio::test]
+async fn sequential_read_fetches_each_payload_once_and_crosses_boundaries() {
+	let (server, index) = fixture_index().await;
+	let mark = server.requests().len();
+	let bytes = read_all(request(&server, &index).into_stream()).await;
+	assert_eq!(bytes, expected_virtual_bytes(&server, &index));
+	let requests = &server.requests()[mark..];
+	for (i, segment) in index.segments().iter().enumerate() {
+		let mut ranges: Vec<(u64, u64)> = requests
+			.iter()
+			.filter(|r| r.path == server.segment_path(i))
+			.map(|r| r.range.expect("Range の無い要求"))
+			.collect();
+		ranges.sort();
+		assert_eq!(ranges[0].0, segment.payload_start(), "断片 {i}: {ranges:?}");
+		assert_eq!(
+			ranges.last().unwrap().1,
+			segment.file_len() - 1,
+			"断片 {i}: {ranges:?}"
+		);
+		assert!(
+			ranges.windows(2).all(|w| w[0].1 + 1 == w[1].0),
+			"断片 {i} の範囲が重なるか抜けている: {ranges:?}"
+		);
+		assert!(ranges
+			.iter()
+			.all(|(a, b)| b - a < CHUNK_SIZE && *a >= segment.payload_start()));
+	}
+	// 一覧も初期化の断片も取らない
+	assert_eq!(server.playlist_fetches(), 0);
+	assert!(requests.iter().all(|r| r.path != "/init.mp4"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn symphonia_seek_far_reads_only_target_segment_body() {
+	let (server, index) = fixture_index().await;
+	let req = request(&server, &index);
+	let total = index.total_len();
+	tokio::task::block_in_place(|| {
+		let (mut format, track) = open_with_symphonia(req, total);
+		// 開くときに始めた取得 (中身の先頭) が落ち着くのを待ってから数える
+		std::thread::sleep(SETTLE);
+		let before = server.body_bytes_served();
+		let mark = server.requests().len();
+		let seeked = format
+			.seek(
+				SeekMode::Accurate,
+				SeekTo::Time {
+					time: Time::try_from_secs_f64(25.0).unwrap(),
+					track_id: Some(track),
+				},
+			)
+			.unwrap();
+		let actual = seconds_of(format.as_ref(), track, seeked.actual_ts);
+		assert!((actual - 25.0).abs() < 0.1, "シークの先 {actual}");
+		decode_one_packet(&mut format);
+		std::thread::sleep(SETTLE);
+		let target = segment_containing(&index, Duration::from_secs(25));
+		let target_index = index_of(&index, target);
+		let served = server.body_bytes_served() - before;
+		assert!(
+			served <= target.payload_len() + CHUNK_SLACK,
+			"読んだ量 {served} / 狙いの断片の中身 {}",
+			target.payload_len()
+		);
+		let segments = server.segments_requested_since(mark);
+		assert!(!segments.is_empty());
+		assert!(
+			segments.iter().all(|i| *i >= target_index),
+			"狙い {target_index} より前の断片を取った: {segments:?}"
+		);
+	});
+}
+
+/// 開き、20 秒へシークして 1 パケット読んだ後、`secs` へシークし、近くに着いてパケットを読めることを確かめる。
+fn assert_seek_lands_near(request: HlsRequest, secs: f64) {
+	let (mut format, track) = open_through_adapter(request);
+	let first = format
+		.seek(
+			SeekMode::Accurate,
+			SeekTo::Time {
+				time: Time::try_from_secs_f64(20.0).unwrap(),
+				track_id: Some(track),
+			},
+		)
+		.unwrap();
+	assert!((seconds_of(format.as_ref(), track, first.actual_ts) - 20.0).abs() < 0.1);
+	decode_one_packet(&mut format);
+	let seeked = format
+		.seek(
+			SeekMode::Accurate,
+			SeekTo::Time {
+				time: Time::try_from_secs_f64(secs).unwrap(),
+				track_id: Some(track),
+			},
+		)
+		.unwrap();
+	let actual = seconds_of(format.as_ref(), track, seeked.actual_ts);
+	assert!((actual - secs).abs() < 0.05, "{secs} へのシークが {actual}");
+	let packet = decode_one_packet(&mut format);
+	assert!(!packet.data.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seek_edge_cases_do_not_panic() {
+	// 境目の近く、最後から 2 つ目の断片の中、最後の断片の中、後ろへ読んだ後の前へ
+	for secs in [2.0, 28.9, 29.99, 0.0] {
+		let (server, index) = fixture_index().await;
+		let req = request(&server, &index);
+		tokio::task::block_in_place(|| assert_seek_lands_near(req, secs));
+	}
+	// 全長の先へのシークは、panic せずにエラーになる
+	let (server, index) = fixture_index().await;
+	let req = request(&server, &index);
+	tokio::task::block_in_place(|| {
+		let (mut format, track) = open_through_adapter(req);
+		let result = format.seek(
+			SeekMode::Accurate,
+			SeekTo::Time {
+				time: Time::try_from_secs_f64(31.0).unwrap(),
+				track_id: Some(track),
+			},
+		);
+		assert!(result.is_err(), "全長の先へのシークが成功した: {result:?}");
+	});
+}
+
+#[tokio::test]
+async fn refreshes_urls_on_403_and_keeps_position() {
+	let (server, index) = fixture_index().await;
+	server.forbid_after(5); // 5 件目から古い URL を 403 にする
+	let refresher = server.fresh_refresher();
+	let req = request_with_refresher(&server, &index, refresher.clone());
+	let failure = req.failure();
+	let mark = server.requests().len();
+	let bytes = read_all(req.into_stream()).await;
+	assert_eq!(bytes, expected_virtual_bytes(&server, &index));
+	assert_eq!(server.playlist_fetches(), 1);
+	assert_eq!(refresher.calls(), 1);
+	assert!(failure.get().is_none());
+	// 取り直した後の断片の要求は、新しい URL (取り直しの回数の問い合わせ付き) を使う
+	let requests = &server.requests()[mark..];
+	let playlist_at = requests
+		.iter()
+		.position(|r| r.path == "/playlist.m3u8")
+		.unwrap();
+	assert!(requests[playlist_at + 1..]
+		.iter()
+		.all(|r| r.query.as_deref().is_some_and(|q| q.contains("gen=1"))));
+}
+
+#[tokio::test]
+async fn refresh_with_changed_extinf_fails_input() {
+	let (server, index) = fixture_index().await;
+	server.forbid_after(3);
+	server.alter_next_playlist_extinf(); // 取り直しの一覧の 1 つの EXTINF を変える
+	let failure = read_until_error(request_with_refresher(
+		&server,
+		&index,
+		server.fresh_refresher(),
+	))
+	.await;
+	let failure = failure.expect("失敗が記録されていない");
+	assert!(
+		matches!(*failure, ChunkError::PlaylistChanged),
+		"想定外のエラー: {failure:?}"
+	);
+	// 文言に URL (署名を含む) を出さない
+	assert!(!failure.to_string().contains(hls_server::TEST_HOST));
+	// 差し替えなかったため、取り直しの後に新しい URL で取得していない
+	assert!(server
+		.requests()
+		.iter()
+		.all(|r| !r.query.as_deref().is_some_and(|q| q.contains("gen="))));
+}
+
+/// 取り直しの後の断片の数が違えば失敗にすること。
+#[tokio::test]
+async fn refresh_with_changed_segment_count_fails_input() {
+	let (server, index) = fixture_index().await;
+	server.forbid_after(3);
+	// 最後の断片を一覧から落とす
+	let text = String::from_utf8(server.file("/playlist.m3u8").to_vec()).unwrap();
+	let mut lines: Vec<&str> = text.lines().collect();
+	let last = lines.iter().rposition(|l| l.starts_with("seg")).unwrap();
+	lines.drain(last - 1..=last);
+	server.replace_file("/playlist.m3u8", lines.join("\n").into_bytes());
+	let failure = read_until_error(request_with_refresher(
+		&server,
+		&index,
+		server.fresh_refresher(),
+	))
+	.await
+	.expect("失敗が記録されていない");
+	assert!(
+		matches!(*failure, ChunkError::PlaylistChanged),
+		"{failure:?}"
+	);
+}
+
+#[tokio::test]
+async fn refresh_before_expiry_margin() {
+	// 目録の期限が今から margin 以内なら、最初の中身の取得の前に一覧を取り直す
+	let (server, index) = fixture_index_expiring_in(Duration::from_secs(10)).await;
+	let mark = server.requests().len();
+	let refresher = server.fresh_refresher();
+	let _ =
+		read_some(request_with_refresher(&server, &index, refresher.clone()).into_stream()).await;
+	assert_eq!(server.playlist_fetches(), 1);
+	assert_eq!(refresher.calls(), 1);
+	let requests = &server.requests()[mark..];
+	assert_eq!(requests[0].path, "/playlist.m3u8", "{requests:?}");
+}
+
+/// 断片の全長が目録と違えば失敗にすること (取り直しで中身が差し替わったときなど)。
+#[tokio::test]
+async fn changed_segment_length_fails_input() {
+	let (server, index) = fixture_index().await;
+	let path = server.segment_path(0).to_owned();
+	let mut grown = server.file(&path).to_vec();
+	grown.extend_from_slice(&[0; 10]);
+	server.replace_file(&path, grown);
+	let failure = read_until_error(request(&server, &index))
+		.await
+		.expect("失敗が記録されていない");
+	assert!(
+		matches!(
+			*failure,
+			ChunkError::SegmentLengthChanged { segment: 0, old, new } if new == old + 10
+		),
+		"想定外のエラー: {failure:?}"
+	);
+	// 恒久的な失敗のため再試行しない
+	assert_eq!(server.request_count(&path), 2, "{:?}", server.requests());
+}
+
+/// 転送 (3xx) はたどらず、再試行もせずに失敗にすること。
+#[tokio::test]
+async fn redirect_is_permanent_failure() {
+	let (server, index) = fixture_index().await;
+	let mark = server.requests().len();
+	server.redirect_segment(0, "http://127.0.0.1:1/elsewhere");
+	let failure = read_until_error(request(&server, &index))
+		.await
+		.expect("失敗が記録されていない");
+	assert!(
+		matches!(*failure, ChunkError::Status(302)),
+		"想定外のエラー: {failure:?}"
+	);
+	assert_eq!(server.requests().len() - mark, 1);
+}
+
+#[tokio::test]
+async fn cancel_unblocks_reader_and_is_not_failure() {
+	let (server, index) = fixture_index().await;
+	server.set_delay(Duration::from_secs(30));
+	let req = request(&server, &index);
+	let cancel = req.cancel_handle();
+	let failure = req.failure();
+	let mut stream = req.into_stream();
+	let head_len = index.head().len() as u64;
+	let mark = server.requests().len();
+	let reader = tokio::spawn(async move {
+		stream.seek(SeekFrom::Start(head_len)).await?;
+		let mut out = vec![0u8; 10];
+		stream.read_exact(&mut out).await.map(|_| ())
+	});
+	let requested = wait_until(Duration::from_secs(3), || server.requests().len() > mark).await;
+	assert!(requested, "取得が始まらない");
+	let began = Instant::now();
+	cancel.cancel();
+	let result = tokio::time::timeout(Duration::from_secs(3), reader)
+		.await
+		.expect("取り消しても取得が終わらない")
+		.unwrap();
+	assert!(began.elapsed() < Duration::from_secs(1));
+	let error = result.unwrap_err();
+	assert!(
+		matches!(chunk_error(&error), Some(ChunkError::Cancelled)),
+		"想定外のエラー: {error:?}"
+	);
+	assert!(failure.get().is_none(), "取り消しを失敗として記録した");
+	assert!(cancel.is_cancelled());
+}
+
+/// 取り消した後も、見出しはメモリから読めること。中身は新しい取得を始めずに `Cancelled` で終わること。
+#[tokio::test]
+async fn read_after_cancel_does_not_fetch() {
+	let (server, index) = fixture_index().await;
+	let req = request(&server, &index);
+	let cancel = req.cancel_handle();
+	let mut stream = req.into_stream();
+	cancel.cancel();
+	let before = server.requests().len();
+	let mut out = vec![0u8; 8];
+	stream.read_exact(&mut out).await.unwrap();
+	stream
+		.seek(SeekFrom::Start(index.head().len() as u64))
+		.await
+		.unwrap();
+	let error = stream.read_exact(&mut out).await.unwrap_err();
+	assert!(matches!(chunk_error(&error), Some(ChunkError::Cancelled)));
+	tokio::time::sleep(Duration::from_millis(200)).await;
+	assert_eq!(server.requests().len(), before, "取り消した後に取得した");
+}
+
+/// 本番の包み (`Compose::create_async`) で頭から読むと、目録の並びと同じバイト列になること。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compose_path_reads_whole_file() {
+	let (server, index) = fixture_index().await;
+	let mut req = request(&server, &index);
+	let expected = expected_virtual_bytes(&server, &index);
+	tokio::task::block_in_place(|| {
+		let mut stream = Handle::current().block_on(req.create_async()).unwrap();
+		assert!(stream.input.is_seekable());
+		assert_eq!(stream.input.byte_len(), Some(index.total_len()));
+		let mut out = Vec::new();
+		stream.input.read_to_end(&mut out).unwrap();
+		assert_eq!(out, expected);
+	});
+}
+
+/// 本番の包みは読み取りの見張りで包まれ、取得の待ちの間は読み取り中と見えること。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compose_path_reports_stalled_read() {
+	let (server, index) = fixture_index().await;
+	let mut req = request(&server, &index);
+	let activity = req.read_activity();
+	let head_len = index.head().len() as u64;
+	let mut stream = req.create_async().await.unwrap();
+	server.set_delay(Duration::from_secs(1));
+	let reader = std::thread::spawn(move || {
+		stream.input.seek(SeekFrom::Start(head_len)).unwrap();
+		let mut out = vec![0u8; 10];
+		stream.input.read_exact(&mut out).map(|_| out)
+	});
+	let stalled = wait_until(Duration::from_secs(3), || {
+		activity
+			.reading_for()
+			.is_some_and(|d| d >= Duration::from_millis(200))
+	})
+	.await;
+	assert!(stalled, "取得の待ちが見張りに見えない");
+	let out = tokio::task::spawn_blocking(move || reader.join().unwrap())
+		.await
+		.unwrap()
+		.unwrap();
+	let expected = expected_virtual_bytes(&server, &index);
+	assert_eq!(out, expected[head_len as usize..head_len as usize + 10]);
+	assert!(activity.reading_for().is_none());
+}

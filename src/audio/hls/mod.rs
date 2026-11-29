@@ -2,14 +2,17 @@
 //! - `playlist` が一覧 (m3u8) の読み取りと、要求を送ってよい URL の判定 (`HostPolicy`)
 //! - `remux` が MP4 の箱の読み書き。初期化の断片と各断片の `moof` を読み、断片化していない `moov` を組む
 //! - `index` が目録 (`HlsIndex`) の組み立て。初期化の断片と各断片の先頭を並列で取る
+//! - `input` が目録から 1 つの MP4 を見せる Songbird の入力 (`HlsRequest`)。断片の中身を Range で読み、シークできる
 //!
 //! 一覧と断片の URL は署名を含むため、エラーの文言にもログにも URL を入れない。
 
 pub mod index;
+pub mod input;
 pub mod playlist;
 pub mod remux;
 
 pub use index::{build_index, HlsIndex, IndexedSegment};
+pub use input::{HlsRefreshConfig, HlsRequest, HlsStream};
 pub use playlist::{fetch_playlist, parse_playlist, HlsPlaylist, HostPolicy, PlaylistSegment};
 pub use remux::{parse_fragment, parse_init, remux_head, FragmentError, FragmentInfo, InitInfo};
 

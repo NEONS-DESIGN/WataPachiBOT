@@ -31,37 +31,124 @@ const EXPIRES_QUERY: &str = "expires";
 
 /// 目録の断片 1 件。
 ///
+/// - 作れるのは `build_index` だけ。URL は許可のホストのもの (`HlsPlaylist` から写す) に限られる
 /// - `Debug` は URL の問い合わせ (署名) を伏せる
 #[derive(Clone, PartialEq, Eq)]
 pub struct IndexedSegment {
 	/// 断片の URL (署名を含む。ログに出さない)
-	pub url: Url,
+	url: Url,
 	/// 断片のファイルの全長 (`Content-Range` の全長)
-	pub file_len: u64,
+	file_len: u64,
 	/// 断片のファイルの中の中身 (`mdat` の中身) の位置
-	pub payload_start: u64,
+	payload_start: u64,
 	/// 中身の大きさ
-	pub payload_len: u64,
+	payload_len: u64,
 	/// 仮想のファイル (見出し + 各断片の中身) の中の中身の位置
-	pub virtual_offset: u64,
+	virtual_offset: u64,
 	/// `EXTINF` の長さ
-	pub duration: Duration,
+	duration: Duration,
+}
+
+impl IndexedSegment {
+	/// 断片の URL (署名を含む。ログに出さない)。
+	///
+	/// # 呼び出し例
+	/// `let url = segment.url();`
+	pub fn url(&self) -> &Url {
+		&self.url
+	}
+
+	/// 断片のファイルの全長 (`Content-Range` の全長)。
+	///
+	/// # 呼び出し例
+	/// `if total != segment.file_len() { /* 失敗 */ }`
+	pub fn file_len(&self) -> u64 {
+		self.file_len
+	}
+
+	/// 断片のファイルの中の中身 (`mdat` の中身) の開始の位置。
+	///
+	/// # 呼び出し例
+	/// `let file_start = segment.payload_start() + offset;`
+	pub fn payload_start(&self) -> u64 {
+		self.payload_start
+	}
+
+	/// 中身の大きさ。
+	///
+	/// # 呼び出し例
+	/// `let end = segment.virtual_offset() + segment.payload_len();`
+	pub fn payload_len(&self) -> u64 {
+		self.payload_len
+	}
+
+	/// 仮想のファイル (見出し + 各断片の中身) の中の中身の開始の位置。
+	///
+	/// # 呼び出し例
+	/// `let offset = pos - segment.virtual_offset();`
+	pub fn virtual_offset(&self) -> u64 {
+		self.virtual_offset
+	}
+
+	/// `EXTINF` の長さ。
+	///
+	/// # 呼び出し例
+	/// `let secs = segment.duration().as_secs_f64();`
+	pub fn duration(&self) -> Duration {
+		self.duration
+	}
 }
 
 /// 断片の目録。1 つの断片化していない MP4 を見せるための情報。
 ///
 /// - 仮想のファイルの並びは `head`、断片 0 の中身、断片 1 の中身、…
+/// - 作れるのは `build_index` だけ。断片の URL は許可のホストのものに限られる
+///   (手で組んだ目録から許可の外へ要求を送らせないため、欄は読み取りの口だけを開ける)
 /// - `Debug` は見出しを大きさだけにし、URL の問い合わせ (署名) を伏せる
 #[derive(Clone, PartialEq, Eq)]
 pub struct HlsIndex {
 	/// 組み直した `ftyp` + `moov` + `mdat` の見出し (16 バイト)
-	pub head: Bytes,
+	head: Bytes,
 	/// 断片 (一覧の順)
-	pub segments: Vec<IndexedSegment>,
+	segments: Vec<IndexedSegment>,
 	/// 仮想のファイルの全長 (`head.len()` と全断片の中身の大きさの合計)
-	pub total_len: u64,
+	total_len: u64,
 	/// 断片の URL の `expires` の一番早い値 (UNIX 時刻の秒)。どの URL にも無ければ None
-	pub expires_at: Option<i64>,
+	expires_at: Option<i64>,
+}
+
+impl HlsIndex {
+	/// 組み直した `ftyp` + `moov` + `mdat` の見出し (仮想のファイルの先頭)。
+	///
+	/// # 呼び出し例
+	/// `let head_len = index.head().len() as u64;`
+	pub fn head(&self) -> &Bytes {
+		&self.head
+	}
+
+	/// 断片 (一覧の順)。
+	///
+	/// # 呼び出し例
+	/// `let count = index.segments().len();`
+	pub fn segments(&self) -> &[IndexedSegment] {
+		&self.segments
+	}
+
+	/// 仮想のファイルの全長。
+	///
+	/// # 呼び出し例
+	/// `let len = index.total_len();`
+	pub fn total_len(&self) -> u64 {
+		self.total_len
+	}
+
+	/// 断片の URL の `expires` の一番早い値 (UNIX 時刻の秒)。どの URL にも無ければ None。
+	///
+	/// # 呼び出し例
+	/// `let expires = index.expires_at();`
+	pub fn expires_at(&self) -> Option<i64> {
+		self.expires_at
+	}
 }
 
 impl fmt::Debug for IndexedSegment {
@@ -242,7 +329,7 @@ fn assemble(
 ///
 /// # 呼び出し例
 /// `let expires = expires_of(&url);`
-fn expires_of(url: &Url) -> Option<i64> {
+pub(crate) fn expires_of(url: &Url) -> Option<i64> {
 	url.query_pairs()
 		.find(|(name, _)| name == EXPIRES_QUERY)
 		.and_then(|(_, value)| value.parse().ok())
@@ -445,7 +532,7 @@ fn check_not_redirected(response: &reqwest::Response, url: &Url) -> Result<(), H
 ///
 /// # 呼び出し例
 /// `assert_eq!(parse_content_range("bytes 0-9/100"), Some((0, 9, 100)));`
-fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
 	let spec = value.trim().strip_prefix("bytes ")?;
 	let (range, total) = spec.split_once('/')?;
 	let (start, end) = range.split_once('-')?;

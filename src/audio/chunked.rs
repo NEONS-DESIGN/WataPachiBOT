@@ -64,6 +64,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
+use crate::audio::hls::HlsError;
 use crate::audio::watch::{ReadActivity, WatchedSource};
 use crate::config::Config;
 use crate::db::now_secs;
@@ -72,16 +73,16 @@ use crate::resolver::cached::CachedResolver;
 use crate::resolver::Resolver;
 
 /// 再試行の前に待つ時間。設定項目に無いため固定値にする。
-const RETRY_DELAY: Duration = Duration::from_millis(500);
+pub(crate) const RETRY_DELAY: Duration = Duration::from_millis(500);
 /// 期限前の取り直しを試みた後、次に期限を確認するまでの間隔。設定項目に無いため固定値にする。
 /// 取り直した期限がまだ余裕の内側でも、チャンクごとに取り直さないようにする。
 pub const EXPIRY_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// アダプターのリングバッファの大きさ。Songbird 標準の `HttpRequest` と同じ値。
-const ADAPTER_BUFFER: usize = 64 * 1024;
+pub(crate) const ADAPTER_BUFFER: usize = 64 * 1024;
 /// 現在のチャンクのこの割合 (分子 / 分母) まで読んだら次を先読みする。
 /// 読み取りのたびに参照するホットパスのため固定値にする。
-const PREFETCH_NUMERATOR: u64 = 1;
-const PREFETCH_DENOMINATOR: u64 = 2;
+pub(crate) const PREFETCH_NUMERATOR: u64 = 1;
+pub(crate) const PREFETCH_DENOMINATOR: u64 = 2;
 
 /// 現在時刻 (UNIX ミリ秒)。時計が UNIX 時刻より前なら 0。
 fn now_millis() -> i64 {
@@ -250,6 +251,15 @@ pub enum ChunkError {
 	/// PipeInput の子 (yt-dlp) が途中で失敗した (異常終了、標準出力の読み取りの失敗)。
 	#[error("yt-dlp が失敗しました: {0}")]
 	Pipe(String),
+	/// HLS の入力で、一覧の取り直しの失敗、許可の外の URL、断片の応答の形の崩れ。文言に URL を含まない。
+	#[error("HLS の取得に失敗しました: {0}")]
+	Hls(#[source] HlsError),
+	/// HLS の入力で、取り直した一覧の断片の数か長さ (`EXTINF`) が目録と違う。バイト位置が使えない。
+	#[error("取り直した一覧の断片が目録と違います")]
+	PlaylistChanged,
+	/// HLS の入力で、断片の全長 (`Content-Range` の全長) が目録と違う。バイト位置が使えない。
+	#[error("断片 {segment} の全長が変わりました: {old} -> {new}")]
+	SegmentLengthChanged { segment: usize, old: u64, new: u64 },
 }
 
 impl ChunkError {
@@ -257,7 +267,7 @@ impl ChunkError {
 	///
 	/// # 例
 	/// `let error = ChunkError::request(e);`
-	fn request(error: reqwest::Error) -> Self {
+	pub(crate) fn request(error: reqwest::Error) -> Self {
 		Self::Request(error.without_url().to_string())
 	}
 
@@ -315,7 +325,7 @@ impl ChunkCancel {
 	///
 	/// # 例
 	/// `let cancel = ChunkCancel::new();`
-	fn new() -> Self {
+	pub(crate) fn new() -> Self {
 		let (tx, _rx) = watch::channel(false);
 		Self(Arc::new(tx))
 	}
@@ -340,7 +350,7 @@ impl ChunkCancel {
 	///
 	/// # 例
 	/// `tokio::select! { _ = cancel.cancelled() => {}, _ = work => {} }`
-	async fn cancelled(&self) {
+	pub(crate) async fn cancelled(&self) {
 		let mut rx = self.0.subscribe();
 		// 送り手は self が持つため閉じない。閉じたときも待ち続けずに返る
 		let _ = rx.wait_for(|cancelled| *cancelled).await;
