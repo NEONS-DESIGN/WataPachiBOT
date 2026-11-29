@@ -3,7 +3,7 @@
 //! - 未知のキーは `deny_unknown_fields` で拒否する（綴り間違いを黙って無視しない）
 //! - 既定値は config.example.toml が持つ。コードに既定値を重ねて持たない
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -474,6 +474,11 @@ impl Config {
 			"空にできません",
 		)?;
 		check(
+			is_dedicated_dir(&self.paths.worker_envs),
+			"paths.worker_envs",
+			"専用のディレクトリ（空・\".\"・\"..\"・ドライブの直下は不可。\"..\" を含めない）",
+		)?;
+		check(
 			!u.packages.trim().is_empty(),
 			"update.packages",
 			"空にできません",
@@ -657,6 +662,28 @@ fn check(ok: bool, key: &str, reason: &str) -> Result<(), ConfigError> {
 			reason: reason.to_owned(),
 		})
 	}
+}
+
+/// 片付けで中を消してよい専用のディレクトリとして使えるパスか判定する。
+///
+/// - 空、`.`、`..`、ドライブやルートの直下 (`C:\`、`\`) を拒む
+/// - `..` を含むパスも拒む (`worker/..` のように親を指せるため)
+/// - 実在するかは見ない
+///
+/// # 引数
+/// - `path`: 設定のパス
+///
+/// # 戻り値
+/// 最後の要素が通常の名前で、`..` を含まなければ true。
+///
+/// # 例
+/// `assert!(is_dedicated_dir(Path::new("worker/envs")));`
+fn is_dedicated_dir(path: &Path) -> bool {
+	let has_parent = path
+		.components()
+		.any(|component| matches!(component, Component::ParentDir));
+	let ends_with_name = matches!(path.components().next_back(), Some(Component::Normal(_)));
+	!has_parent && ends_with_name
 }
 
 /// `HH:MM`（00:00 から 23:59）か判定する。

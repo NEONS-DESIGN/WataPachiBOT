@@ -13,8 +13,8 @@ use std::time::Duration;
 use tempfile::TempDir;
 use watapachi_bot::platform::job::Job;
 use watapachi_bot::update::envs::{
-	select_python, CleanupReport, EnvError, EnvRecord, EnvStore, FallbackReason, PythonSource,
-	CURRENT_FILE,
+	is_env_name, select_python, CleanupReport, EnvError, EnvRecord, EnvStore, FallbackReason,
+	PythonSource, CURRENT_FILE, VENV_MARKER,
 };
 
 #[path = "support/python.rs"]
@@ -35,6 +35,17 @@ const READY_LINE: &str = "ready";
 const ALIVE_CHECK_DELAY: Duration = Duration::from_millis(300);
 /// System32 の場所を得る環境変数。
 const ENV_SYSTEM_ROOT: &str = "SystemRoot";
+/// 試験の環境の名前 (`allocate` の形)。名前順は A < B < C < D < 残骸 X
+const ENV_A: &str = "20261101-040000";
+const ENV_B: &str = "20261102-040000";
+const ENV_C: &str = "20261103-040000";
+const ENV_D: &str = "20261104-040000";
+/// `ENV_A` を消す途中の名前。
+const ENV_A_DELETING: &str = "20261101-040000.deleting";
+/// `ENV_A` の名前を一時的に変えるときの名前。
+const ENV_A_PROBE: &str = "20261101-040000.probe";
+/// 前回の消し残しの名前。
+const RESIDUE_X: &str = "20261105-040000.deleting";
 
 /// 使用中の環境を作るための子プロセス。Drop で Job ごと終わらせる。
 struct Running {
@@ -146,12 +157,19 @@ fn setup() -> (TempDir, EnvStore) {
 	(dir, store)
 }
 
-/// 環境のディレクトリと python.exe (中身は空) を作る。
+/// 環境のディレクトリと python.exe (中身は空) と、venv の印 (`VENV_MARKER`) を作る。
 fn make_env(store: &EnvStore, name: &str) -> PathBuf {
 	let python = store.python_of(name);
 	fs::create_dir_all(python.parent().unwrap()).unwrap();
 	fs::write(&python, b"x").unwrap();
+	write_marker(&python);
 	python
+}
+
+/// python.exe の環境の直下に venv の印を書く。
+fn write_marker(python: &Path) {
+	let env_dir = python.parent().unwrap().parent().unwrap();
+	fs::write(env_dir.join(VENV_MARKER), b"home = x").unwrap();
 }
 
 /// 記録を作る。
@@ -168,7 +186,7 @@ fn record(store: &EnvStore, name: &str, previous: Option<&str>) -> EnvRecord {
 #[test]
 fn write_then_read_round_trip() {
 	let (dir, store) = setup();
-	let written = record(&store, "a", Some("b"));
+	let written = record(&store, ENV_A, Some(ENV_B));
 	store.write_current(&written).unwrap();
 	assert_eq!(store.read_current().unwrap(), Some(written));
 	// 一時ファイルが残らない
@@ -182,8 +200,8 @@ fn write_then_read_round_trip() {
 #[test]
 fn write_current_replaces_existing() {
 	let (_dir, store) = setup();
-	store.write_current(&record(&store, "a", None)).unwrap();
-	let second = record(&store, "b", Some("a"));
+	store.write_current(&record(&store, ENV_A, None)).unwrap();
+	let second = record(&store, ENV_B, Some(ENV_A));
 	store.write_current(&second).unwrap();
 	assert_eq!(store.read_current().unwrap(), Some(second));
 }
@@ -233,26 +251,26 @@ fn allocate_creates_root_only() {
 #[test]
 fn cleanup_keeps_current_and_previous() {
 	let (dir, store) = setup();
-	for name in ["a", "b", "c", "d"] {
+	for name in [ENV_A, ENV_B, ENV_C, ENV_D] {
 		make_env(&store, name);
 	}
-	fs::create_dir_all(dir.path().join("x.deleting").join("Lib")).unwrap();
+	fs::create_dir_all(dir.path().join(RESIDUE_X).join("Lib")).unwrap();
 	store
-		.write_current(&record(&store, "c", Some("b")))
+		.write_current(&record(&store, ENV_C, Some(ENV_B)))
 		.unwrap();
 	let report = store.cleanup().unwrap();
 	assert_eq!(
 		report,
 		CleanupReport {
-			removed: vec!["a".into(), "d".into(), "x.deleting".into()],
+			removed: vec![ENV_A.into(), ENV_D.into(), RESIDUE_X.into()],
 			kept_busy: vec![],
 		}
 	);
-	assert!(store.python_of("b").is_file());
-	assert!(store.python_of("c").is_file());
-	assert!(!dir.path().join("a").exists());
-	assert!(!dir.path().join("a.deleting").exists());
-	assert!(!dir.path().join("x.deleting").exists());
+	assert!(store.python_of(ENV_B).is_file());
+	assert!(store.python_of(ENV_C).is_file());
+	assert!(!dir.path().join(ENV_A).exists());
+	assert!(!dir.path().join(ENV_A_DELETING).exists());
+	assert!(!dir.path().join(RESIDUE_X).exists());
 	// current.json は触らない
 	assert!(dir.path().join(CURRENT_FILE).is_file());
 }
@@ -260,18 +278,18 @@ fn cleanup_keeps_current_and_previous() {
 #[test]
 fn cleanup_keeps_env_of_configured_python() {
 	let dir = TempDir::new().unwrap();
-	// 設定の paths.worker_python が置き場の下の環境 "a" を指している (字面で前方一致する形)
+	// 設定の paths.worker_python が置き場の下の環境 ENV_A を指している (字面で前方一致する形)
 	let plain = EnvStore::new(dir.path());
-	let fallback = plain.python_of("a");
+	let fallback = plain.python_of(ENV_A);
 	let store = plain.keep_python(&fallback);
-	for name in ["a", "b", "c"] {
+	for name in [ENV_A, ENV_B, ENV_C] {
 		make_env(&store, name);
 	}
-	store.write_current(&record(&store, "c", None)).unwrap();
+	store.write_current(&record(&store, ENV_C, None)).unwrap();
 	let report = store.cleanup().unwrap();
-	assert_eq!(report.removed, ["b"]);
+	assert_eq!(report.removed, [ENV_B]);
 	assert!(fallback.is_file(), "予備の python の環境は残るはず");
-	assert!(store.python_of("c").is_file());
+	assert!(store.python_of(ENV_C).is_file());
 }
 
 #[test]
@@ -282,17 +300,17 @@ fn cleanup_keeps_env_of_configured_python_written_differently() {
 	let store = EnvStore::new(root.join(".")).keep_python(
 		dir.path()
 			.join("ENVS")
-			.join("A")
+			.join(ENV_A)
 			.join("Scripts")
 			.join("python.exe"),
 	);
-	for name in ["a", "b", "c"] {
+	for name in [ENV_A, ENV_B, ENV_C] {
 		make_env(&store, name);
 	}
-	store.write_current(&record(&store, "c", None)).unwrap();
+	store.write_current(&record(&store, ENV_C, None)).unwrap();
 	let report = store.cleanup().unwrap();
-	assert_eq!(report.removed, ["b"]);
-	assert!(store.python_of("a").is_file());
+	assert_eq!(report.removed, [ENV_B]);
+	assert!(store.python_of(ENV_A).is_file());
 }
 
 #[test]
@@ -303,58 +321,59 @@ fn configured_python_outside_root_changes_nothing() {
 	fs::create_dir_all(outside.parent().unwrap()).unwrap();
 	fs::write(&outside, b"x").unwrap();
 	let store = EnvStore::new(&root).keep_python(&outside);
-	for name in ["a", "b"] {
+	for name in [ENV_A, ENV_B] {
 		make_env(&store, name);
 	}
-	store.write_current(&record(&store, "b", None)).unwrap();
+	store.write_current(&record(&store, ENV_B, None)).unwrap();
 	let report = store.cleanup().unwrap();
-	assert_eq!(report.removed, ["a"]);
+	assert_eq!(report.removed, [ENV_A]);
 	assert!(outside.is_file());
 }
 
 #[test]
 fn cleanup_without_record_removes_nothing() {
 	let (dir, store) = setup();
-	make_env(&store, "a");
-	fs::create_dir_all(dir.path().join("x.deleting")).unwrap();
+	make_env(&store, ENV_A);
+	fs::create_dir_all(dir.path().join(RESIDUE_X)).unwrap();
 	let report = store.cleanup().unwrap();
 	assert_eq!(report, CleanupReport::default());
-	assert!(store.python_of("a").is_file());
-	assert!(dir.path().join("x.deleting").is_dir());
+	assert!(store.python_of(ENV_A).is_file());
+	assert!(dir.path().join(RESIDUE_X).is_dir());
 }
 
 #[test]
 fn cleanup_skips_env_with_running_python() {
 	let (dir, store) = setup();
-	let busy_python = store.python_of("a");
+	let busy_python = store.python_of(ENV_A);
 	fs::create_dir_all(busy_python.parent().unwrap()).unwrap();
 	fs::copy(system_exe(SLEEPER_EXE), &busy_python).unwrap();
-	let lib = dir.path().join("a").join("Lib");
+	write_marker(&busy_python);
+	let lib = dir.path().join(ENV_A).join("Lib");
 	fs::create_dir_all(&lib).unwrap();
 	fs::write(lib.join("other.pyd"), b"y").unwrap();
 	fs::write(lib.join("module.py"), b"z").unwrap();
-	make_env(&store, "b");
-	make_env(&store, "c");
-	store.write_current(&record(&store, "c", None)).unwrap();
-	let before = files_under(&dir.path().join("a"));
+	make_env(&store, ENV_B);
+	make_env(&store, ENV_C);
+	store.write_current(&record(&store, ENV_C, None)).unwrap();
+	let before = files_under(&dir.path().join(ENV_A));
 
 	// 環境の中の python.exe (中身は ping.exe) を動かしたままにする
 	let mut running = Running::spawn(Command::new(&busy_python).args(SLEEPER_ARGS));
 	running.assert_alive();
 	// 前提: 動いている exe を含むディレクトリでも、Windows は名前の変更を拒まない (開発機で確認)。
 	// 名前の変更だけでは使用中を見分けられない
-	fs::rename(dir.path().join("a"), dir.path().join("a.probe")).unwrap();
-	fs::rename(dir.path().join("a.probe"), dir.path().join("a")).unwrap();
+	fs::rename(dir.path().join(ENV_A), dir.path().join(ENV_A_PROBE)).unwrap();
+	fs::rename(dir.path().join(ENV_A_PROBE), dir.path().join(ENV_A)).unwrap();
 
 	let report = store.cleanup().unwrap();
-	assert_eq!(report.kept_busy, ["a"]);
-	assert_eq!(report.removed, ["b"]);
+	assert_eq!(report.kept_busy, [ENV_A]);
+	assert_eq!(report.removed, [ENV_B]);
 	// 使用中の環境は 1 つも消えず、名前も元のまま
-	assert_eq!(files_under(&dir.path().join("a")), before);
-	assert!(!dir.path().join("a.deleting").exists());
-	assert!(matches!(store.discard("a"), Err(EnvError::InUse(_))));
-	assert_eq!(files_under(&dir.path().join("a")), before);
-	assert!(!dir.path().join("a.deleting").exists());
+	assert_eq!(files_under(&dir.path().join(ENV_A)), before);
+	assert!(!dir.path().join(ENV_A_DELETING).exists());
+	assert!(matches!(store.discard(ENV_A), Err(EnvError::InUse(_))));
+	assert_eq!(files_under(&dir.path().join(ENV_A)), before);
+	assert!(!dir.path().join(ENV_A_DELETING).exists());
 
 	// 終われば次の片付けで消える
 	running.stop();
@@ -362,20 +381,20 @@ fn cleanup_skips_env_with_running_python() {
 	assert_eq!(
 		report,
 		CleanupReport {
-			removed: vec!["a".into()],
+			removed: vec![ENV_A.into()],
 			kept_busy: vec![],
 		}
 	);
-	assert!(!dir.path().join("a").exists());
-	assert!(!dir.path().join("a.deleting").exists());
+	assert!(!dir.path().join(ENV_A).exists());
+	assert!(!dir.path().join(ENV_A_DELETING).exists());
 }
 
 #[test]
 fn cleanup_keeps_deleting_residue_with_loaded_pyd() {
 	let (dir, store) = setup();
-	make_env(&store, "c");
-	store.write_current(&record(&store, "c", None)).unwrap();
-	let residue = dir.path().join("x.deleting");
+	make_env(&store, ENV_C);
+	store.write_current(&record(&store, ENV_C, None)).unwrap();
+	let residue = dir.path().join(RESIDUE_X);
 	let site = residue.join("Lib").join("site-packages");
 	fs::create_dir_all(&site).unwrap();
 	let pyd = site.join("loaded.pyd");
@@ -393,36 +412,103 @@ fn cleanup_keeps_deleting_residue_with_loaded_pyd() {
 	running.wait_ready();
 
 	let report = store.cleanup().unwrap();
-	assert_eq!(report.kept_busy, ["x.deleting"]);
+	assert_eq!(report.kept_busy, [RESIDUE_X]);
 	assert!(report.removed.is_empty());
 	assert_eq!(files_under(&residue), before);
 
 	running.stop();
 	let report = store.cleanup().unwrap();
-	assert_eq!(report.removed, ["x.deleting"]);
+	assert_eq!(report.removed, [RESIDUE_X]);
 	assert!(report.kept_busy.is_empty());
 	assert!(!residue.exists());
 }
 
 #[test]
+fn cleanup_touches_only_env_shaped_dirs_with_marker() {
+	let (dir, store) = setup();
+	make_env(&store, ENV_C);
+	store.write_current(&record(&store, ENV_C, None)).unwrap();
+	// 環境の形でない名前 (置き場を誤って "." にしたときの src などに当たる)
+	for name in [
+		"src",
+		"a",
+		"2026110-040000",
+		"20261101-04000x",
+		"20261101-040000-",
+	] {
+		make_env(&store, name);
+	}
+	// 名前の形は合うが印を持たない
+	let unmarked = dir.path().join(ENV_A).join("Lib");
+	fs::create_dir_all(&unmarked).unwrap();
+	// 形の合わない残骸
+	fs::create_dir_all(dir.path().join("x.deleting")).unwrap();
+	// 通し番号の付いた環境は消える
+	let serial = "20261102-040000-2";
+	make_env(&store, serial);
+
+	let report = store.cleanup().unwrap();
+	assert_eq!(
+		report,
+		CleanupReport {
+			removed: vec![serial.into()],
+			kept_busy: vec![],
+		}
+	);
+	for name in [
+		"src",
+		"a",
+		"2026110-040000",
+		"20261101-04000x",
+		"20261101-040000-",
+	] {
+		assert!(store.python_of(name).is_file(), "{name} は消さないはず");
+	}
+	assert!(unmarked.is_dir());
+	assert!(dir.path().join("x.deleting").is_dir());
+	assert!(store.python_of(ENV_C).is_file());
+}
+
+#[test]
+fn env_name_shape() {
+	for name in ["20261118-040000", "20261118-040000-2", "20261118-040000-12"] {
+		assert!(is_env_name(name), "{name}");
+	}
+	for name in [
+		"",
+		"src",
+		"20261118",
+		"20261118-04000",
+		"20261118-0400000",
+		"2026111a-040000",
+		"20261118-040000-",
+		"20261118-040000-x",
+		"20261118-040000-2-3",
+		"20261118_040000",
+	] {
+		assert!(!is_env_name(name), "{name}");
+	}
+}
+
+#[test]
 fn discard_removes_env_and_stale_residue() {
 	let (dir, store) = setup();
-	make_env(&store, "a");
-	fs::create_dir_all(dir.path().join("a.deleting")).unwrap();
-	store.discard("a").unwrap();
-	assert!(!dir.path().join("a").exists());
-	assert!(!dir.path().join("a.deleting").exists());
+	make_env(&store, ENV_A);
+	fs::create_dir_all(dir.path().join(ENV_A_DELETING)).unwrap();
+	store.discard(ENV_A).unwrap();
+	assert!(!dir.path().join(ENV_A).exists());
+	assert!(!dir.path().join(ENV_A_DELETING).exists());
 }
 
 #[test]
 fn select_python_prefers_current() {
 	let (_dir, store) = setup();
-	let python = make_env(&store, "a");
-	store.write_current(&record(&store, "a", None)).unwrap();
+	let python = make_env(&store, ENV_A);
+	store.write_current(&record(&store, ENV_A, None)).unwrap();
 	let fallback = Path::new("fallback/python.exe");
 	assert_eq!(
 		select_python(&store, fallback),
-		(python, PythonSource::Current("a".to_owned()))
+		(python, PythonSource::Current(ENV_A.to_owned()))
 	);
 }
 
@@ -443,7 +529,7 @@ fn select_python_falls_back() {
 		expect(FallbackReason::Corrupt)
 	);
 
-	store.write_current(&record(&store, "a", None)).unwrap();
+	store.write_current(&record(&store, ENV_A, None)).unwrap();
 	assert_eq!(
 		select_python(&store, fallback),
 		expect(FallbackReason::MissingPython)
@@ -453,24 +539,24 @@ fn select_python_falls_back() {
 #[test]
 fn select_python_prefers_current_over_previous() {
 	let (_dir, store) = setup();
-	make_env(&store, "a");
-	let current = make_env(&store, "b");
+	make_env(&store, ENV_A);
+	let current = make_env(&store, ENV_B);
 	store
-		.write_current(&record(&store, "b", Some("a")))
+		.write_current(&record(&store, ENV_B, Some(ENV_A)))
 		.unwrap();
 	let fallback = Path::new("fallback/python.exe");
 	assert_eq!(
 		select_python(&store, fallback),
-		(current, PythonSource::Current("b".to_owned()))
+		(current, PythonSource::Current(ENV_B.to_owned()))
 	);
 }
 
 #[test]
 fn select_python_uses_previous_when_current_python_is_missing() {
 	let (_dir, store) = setup();
-	let previous = make_env(&store, "a");
+	let previous = make_env(&store, ENV_A);
 	store
-		.write_current(&record(&store, "b", Some("a")))
+		.write_current(&record(&store, ENV_B, Some(ENV_A)))
 		.unwrap();
 	let fallback = Path::new("fallback/python.exe");
 	assert_eq!(
@@ -478,8 +564,8 @@ fn select_python_uses_previous_when_current_python_is_missing() {
 		(
 			previous,
 			PythonSource::Previous {
-				name: "a".to_owned(),
-				current: "b".to_owned(),
+				name: ENV_A.to_owned(),
+				current: ENV_B.to_owned(),
 			}
 		)
 	);
@@ -496,14 +582,14 @@ fn select_python_falls_back_when_previous_python_is_missing_too() {
 
 	// previous の環境も無い
 	store
-		.write_current(&record(&store, "b", Some("a")))
+		.write_current(&record(&store, ENV_B, Some(ENV_A)))
 		.unwrap();
 	assert_eq!(select_python(&store, fallback), expect);
 
 	// previous が置き場の直下の名前でなければ、python があっても使わない
-	make_env(&store, "a");
+	make_env(&store, ENV_A);
 	store
-		.write_current(&record(&store, "b", Some("a/../a")))
+		.write_current(&record(&store, ENV_B, Some("a/../a")))
 		.unwrap();
 	assert_eq!(select_python(&store, fallback), expect);
 }

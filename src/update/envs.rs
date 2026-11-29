@@ -32,6 +32,14 @@ pub const DELETING_SUFFIX: &str = ".deleting";
 const TMP_SUFFIX: &str = ".tmp";
 /// 環境の名前の時刻の書式。
 const NAME_FORMAT: &str = "%Y%m%d-%H%M%S";
+/// `NAME_FORMAT` で作った名前の日付の桁数 (`%Y%m%d`)。
+const NAME_DATE_DIGITS: usize = 8;
+/// `NAME_FORMAT` で作った名前の時刻の桁数 (`%H%M%S`)。
+const NAME_TIME_DIGITS: usize = 6;
+/// 名前の日付と時刻、時刻と通し番号の区切り。
+const NAME_SEPARATOR: char = '-';
+/// venv の印のファイル。uv venv が環境の直下に作る。片付けはこれを持つディレクトリだけを環境とみなす
+pub const VENV_MARKER: &str = "pyvenv.cfg";
 /// 環境の中の python.exe の相対パス。
 pub const PYTHON_RELATIVE: [&str; 2] = ["Scripts", "python.exe"];
 /// 使用中かを調べるファイルの拡張子 (小文字で比べる)。動いている exe と読み込み中の DLL は書き込みで開けない。
@@ -281,6 +289,10 @@ impl EnvStore {
 
 	/// `current` と `previous` 以外の環境と、`.deleting` の残骸を消す。
 	///
+	/// - 環境とみなすのは、名前が `allocate` の形 (`%Y%m%d-%H%M%S`、または末尾に `-<番号>`) で、
+	///   直下に `VENV_MARKER` を持つディレクトリだけ。それ以外のディレクトリには触らない
+	///   (置き場の設定を誤って、環境でないものを消さないため)
+	/// - 残骸は `<環境の名前の形>.deleting` だけを消す。消す途中で印のファイルが消えていることがあるため、印は見ない
 	/// - `keep_python` で指定した python が置き場の下の環境にあれば、その環境も残す
 	///   (current と previous の python が無いときの最後の予備のため)
 	/// - `current.json` が無ければ何もしない (どれが現役か分からないため)
@@ -324,9 +336,14 @@ impl EnvStore {
 			let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
 				continue;
 			};
-			if name.ends_with(DELETING_SUFFIX) {
-				residues.insert(name);
-			} else if !keep.contains(name.as_str()) {
+			if let Some(base) = name.strip_suffix(DELETING_SUFFIX) {
+				if is_env_name(base) {
+					residues.insert(name);
+				}
+			} else if is_env_name(&name)
+				&& entry.path().join(VENV_MARKER).is_file()
+				&& !keep.contains(name.as_str())
+			{
 				envs.insert(name);
 			}
 		}
@@ -349,6 +366,36 @@ impl EnvStore {
 		report.kept_busy.sort();
 		Ok(report)
 	}
+}
+
+/// `allocate` が作る形の名前か (`%Y%m%d-%H%M%S`、または末尾に `-<番号>`)。
+///
+/// - 数字の桁数と区切りだけを見る。日付として正しいかは見ない
+///
+/// # 引数
+/// - `name`: ディレクトリ名
+///
+/// # 戻り値
+/// 環境の名前の形なら true
+///
+/// # 例
+/// `assert!(is_env_name("20261118-040000-2"));`
+pub fn is_env_name(name: &str) -> bool {
+	let digits = |text: &str, len: usize| {
+		text.len() == len && text.bytes().all(|byte| byte.is_ascii_digit())
+	};
+	let mut parts = name.split(NAME_SEPARATOR);
+	let (Some(date), Some(time)) = (parts.next(), parts.next()) else {
+		return false;
+	};
+	let serial_ok = match parts.next() {
+		None => true,
+		Some(serial) => !serial.is_empty() && serial.bytes().all(|byte| byte.is_ascii_digit()),
+	};
+	digits(date, NAME_DATE_DIGITS)
+		&& digits(time, NAME_TIME_DIGITS)
+		&& serial_ok
+		&& parts.next().is_none()
 }
 
 /// 消す途中の名前。

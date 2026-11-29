@@ -588,6 +588,34 @@ fn invalid_update_settings_are_rejected() {
 }
 
 #[test]
+fn worker_envs_must_be_a_dedicated_dir() {
+	let from = "worker_envs = \"worker/envs\"";
+	assert!(example_text().contains(from));
+	for bad in [
+		"",
+		".",
+		"./",
+		"..",
+		"worker/..",
+		"../envs",
+		"C:\\\\",
+		"\\\\",
+	] {
+		let text = example_text().replace(from, &format!("worker_envs = \"{bad}\""));
+		assert_eq!(
+			invalid_key(&text).as_deref(),
+			Some("paths.worker_envs"),
+			"{bad:?}"
+		);
+	}
+	// TOML の基本文字列に入れるため、`\` は 2 つ重ねる
+	for good in ["envs", "worker/envs/.", "C:\\\\bot\\\\envs"] {
+		let text = example_text().replace(from, &format!("worker_envs = \"{good}\""));
+		assert_eq!(invalid_key(&text), None, "{good:?}");
+	}
+}
+
+#[test]
 fn ui_avatar_urls_have_defaults() {
 	// 前の版の config.toml (アイコンの URL の雛形が無い) も読める
 	let text: String = example_text()

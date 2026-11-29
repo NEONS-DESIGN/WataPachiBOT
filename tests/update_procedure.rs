@@ -11,7 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tempfile::TempDir;
 use watapachi_bot::resolver::pool::RollingRestartError;
-use watapachi_bot::update::envs::{EnvError, EnvRecord, EnvStore, CURRENT_FILE};
+use watapachi_bot::update::envs::{EnvError, EnvRecord, EnvStore, CURRENT_FILE, VENV_MARKER};
 use watapachi_bot::update::procedure::{
 	EnvTools, UpdateError, UpdateOutcome, UpdateStage, Updater, WorkerSwitch,
 };
@@ -20,7 +20,7 @@ use watapachi_bot::update::procedure::{
 mod python;
 
 /// 古い環境の名前。
-const OLD: &str = "old";
+const OLD: &str = "20261115-040000";
 /// 古い環境の版。
 const OLD_VERSION: &str = "2026.11.15";
 /// 新しい環境の版。
@@ -65,7 +65,8 @@ impl EnvTools for FakeTools {
 		}
 		let python = dir.join("Scripts").join("python.exe");
 		fs::create_dir_all(python.parent().unwrap()).unwrap();
-		fs::write(python, b"x").unwrap();
+		fs::write(&python, b"x").unwrap();
+		write_marker(&python);
 		Ok(())
 	}
 
@@ -109,6 +110,12 @@ impl WorkerSwitch for FakeSwitch {
 	}
 }
 
+/// python.exe の環境の直下に venv の印 (`VENV_MARKER`) を書く。片付けは印のある環境だけを消す
+fn write_marker(python: &Path) {
+	let env_dir = python.parent().unwrap().parent().unwrap();
+	fs::write(env_dir.join(VENV_MARKER), b"home = x").unwrap();
+}
+
 /// 置き場を作り、古い環境 `old` と、それを指す `current.json` を置く。
 fn setup_with_old() -> (TempDir, EnvStore) {
 	let dir = TempDir::new().unwrap();
@@ -116,6 +123,7 @@ fn setup_with_old() -> (TempDir, EnvStore) {
 	let python = store.python_of(OLD);
 	fs::create_dir_all(python.parent().unwrap()).unwrap();
 	fs::write(&python, b"x").unwrap();
+	write_marker(&python);
 	store.write_current(&old_record(&store)).unwrap();
 	(dir, store)
 }
@@ -170,9 +178,11 @@ async fn update_switches_and_records() {
 #[tokio::test]
 async fn update_cleans_up_generations_older_than_previous() {
 	let (_dir, store) = setup_with_old();
-	let ancient = "ancient";
-	fs::create_dir_all(store.python_of(ancient).parent().unwrap()).unwrap();
-	fs::write(store.python_of(ancient), b"x").unwrap();
+	let ancient = "20261101-040000";
+	let ancient_python = store.python_of(ancient);
+	fs::create_dir_all(ancient_python.parent().unwrap()).unwrap();
+	fs::write(&ancient_python, b"x").unwrap();
+	write_marker(&ancient_python);
 	let (tools, _calls) = FakeTools::new(NEW_VERSION);
 	let switch = FakeSwitch::new(Ok(()));
 
@@ -262,11 +272,12 @@ async fn check_failure_keeps_old_env() {
 	assert!(!store.python_of(NEW_NAME).parent().unwrap().exists());
 	assert_eq!(store.read_current().unwrap().unwrap(), old_record(&store));
 	assert!(switch.seen().is_empty());
-	// 片付けをしないため、現役でも直前でもない古い環境 a が残る
-	let stale = "a";
+	// 片付けをしないため、現役でも直前でもない古い環境が残る
+	let stale = "20261101-040000";
 	let (_dir2, store2) = setup_with_old();
 	fs::create_dir_all(store2.python_of(stale).parent().unwrap()).unwrap();
 	fs::write(store2.python_of(stale), b"x").unwrap();
+	write_marker(&store2.python_of(stale));
 	let (mut tools2, _calls2) = FakeTools::new(NEW_VERSION);
 	tools2.check = Err("x".to_owned());
 	Updater::new(store2.clone(), Arc::new(tools2), true)
