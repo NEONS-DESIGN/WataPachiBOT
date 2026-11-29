@@ -116,8 +116,11 @@ pub struct Dispatcher {
 	ready: Mutex<ReadyGate>,
 	/// 聴者の数の送り直しをしているギルドと、送り直しに Bot 自身の更新が含まれるか。
 	/// 送り直しはギルドごとに 1 本にまとめる (混雑の間にボイスの更新が続いても、タスクとメールボックスの枠を増やさない)
-	voice_resends: Mutex<HashMap<GuildId, bool>>,
+	voice_resends: Arc<VoiceResends>,
 }
+
+/// 聴者の数の送り直しの表。ギルドと、送り直しに Bot 自身の更新が含まれるか。
+type VoiceResends = Mutex<HashMap<GuildId, bool>>;
 
 impl Dispatcher {
 	/// 振り分け役を作る。受付は起動の準備が済むまで閉じている。
@@ -148,7 +151,7 @@ impl Dispatcher {
 			accepting: AtomicBool::new(false),
 			stopped: AtomicBool::new(false),
 			ready: Mutex::new(ReadyGate::new(wait)),
-			voice_resends: Mutex::new(HashMap::new()),
+			voice_resends: Arc::new(Mutex::new(HashMap::new())),
 		})
 	}
 
@@ -905,10 +908,7 @@ impl Dispatcher {
 		let this = Arc::clone(self);
 		tokio::spawn(async move {
 			// タスクが終わる・止められる・panic するどの場合も印を外す (残ると以後の更新が送られなくなる)
-			let _resend = ResendMark {
-				dispatcher: Arc::clone(&this),
-				guild,
-			};
+			let mut mark = ResendMark::new(Arc::clone(&this.voice_resends), guild);
 			let limit = Duration::from_secs(this.config.gateway.event_send_timeout_secs);
 			let deadline = Instant::now() + limit;
 			loop {
@@ -926,6 +926,8 @@ impl Dispatcher {
 				let own = resends.get(&guild).copied().unwrap_or(own);
 				if this.try_send_listeners(guild, own) != Err(SendError::Busy) {
 					resends.remove(&guild);
+					// 外したことを印に残す。破棄でもう一度外すと、ロックを手放した後に入った新しい印まで消すため
+					mark.mark_removed();
 					return;
 				}
 			}
@@ -940,9 +942,7 @@ impl Dispatcher {
 	/// # 呼び出し例
 	/// `self.lock_voice_resends().remove(&guild);`
 	fn lock_voice_resends(&self) -> std::sync::MutexGuard<'_, HashMap<GuildId, bool>> {
-		self.voice_resends
-			.lock()
-			.unwrap_or_else(PoisonError::into_inner)
+		lock_resends(&self.voice_resends)
 	}
 
 	/// 聴者の数を数えてアクターへ 1 回送る。
@@ -995,18 +995,73 @@ impl Dispatcher {
 	}
 }
 
+/// 送り直しの表をロックする。毒されていても中身を使う (値は単純な印のため)。
+///
+/// # 引数
+/// - `resends`: 送り直しの表
+///
+/// # 戻り値
+/// 表のロックのガード
+///
+/// # 呼び出し例
+/// `lock_resends(&self.voice_resends).remove(&guild);`
+fn lock_resends(resends: &VoiceResends) -> std::sync::MutexGuard<'_, HashMap<GuildId, bool>> {
+	resends.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// 聴者の数の送り直しの印。破棄で表から外す。
 ///
 /// - 送り直しのタスクが持ち、終わり方 (送れた、期限切れ、取り消し、panic) にかかわらず印を残さない
+/// - 送れた経路では、ロックの中で表から外した後に `mark_removed` を呼ぶ。破棄では外さない
+///   (ロックを手放した後に別の送り直しが入れた新しい印を消さないため)
+///
+/// 呼び出し方:
+/// ```ignore
+/// let mut mark = ResendMark::new(Arc::clone(&this.voice_resends), guild);
+/// // 送れたらロックの中で: resends.remove(&guild); mark.mark_removed();
+/// ```
 struct ResendMark {
-	dispatcher: Arc<Dispatcher>,
+	resends: Arc<VoiceResends>,
 	guild: GuildId,
+	/// 表から外し済みか
+	removed: bool,
+}
+
+impl ResendMark {
+	/// 表に入れた印を持つ。
+	///
+	/// # 引数
+	/// - `resends`: 送り直しの表
+	/// - `guild`: 印を入れたギルド
+	///
+	/// # 戻り値
+	/// まだ外していない印
+	///
+	/// # 呼び出し例
+	/// `let mut mark = ResendMark::new(Arc::clone(&this.voice_resends), guild);`
+	fn new(resends: Arc<VoiceResends>, guild: GuildId) -> Self {
+		Self {
+			resends,
+			guild,
+			removed: false,
+		}
+	}
+
+	/// 印を表から外し済みにする。表のロックの中で外した直後に呼ぶ。
+	///
+	/// # 呼び出し例
+	/// `mark.mark_removed();`
+	fn mark_removed(&mut self) {
+		self.removed = true;
+	}
 }
 
 impl Drop for ResendMark {
-	/// 送り直しの印を外す。すでに外していれば何もしない。
+	/// 送り直しの印を外す。外し済みなら何もしない。
 	fn drop(&mut self) {
-		self.dispatcher.lock_voice_resends().remove(&self.guild);
+		if !self.removed {
+			lock_resends(&self.resends).remove(&self.guild);
+		}
 	}
 }
 
@@ -1065,6 +1120,29 @@ mod tests {
 	use super::*;
 	use crate::ui::pagination::page_buttons;
 	use twilight_util::builder::embed::EmbedBuilder;
+
+	/// 送り直しの印が、外し済みでなければ破棄で外れ、外し済みなら後から入った新しい印を残すこと。
+	#[test]
+	fn resend_mark_keeps_newer_mark_after_removal() {
+		let guild = GuildId::new(1);
+		let resends: Arc<VoiceResends> = Arc::default();
+		// 期限切れや取り消しの経路: 破棄で外す
+		lock_resends(&resends).insert(guild, false);
+		drop(ResendMark::new(Arc::clone(&resends), guild));
+		assert!(lock_resends(&resends).is_empty());
+
+		// 送れた経路: ロックの中で外した後に、別の送り直しが新しい印を入れる
+		lock_resends(&resends).insert(guild, false);
+		let mut mark = ResendMark::new(Arc::clone(&resends), guild);
+		{
+			let mut locked = lock_resends(&resends);
+			locked.remove(&guild);
+			mark.mark_removed();
+		}
+		lock_resends(&resends).insert(guild, true);
+		drop(mark);
+		assert_eq!(lock_resends(&resends).get(&guild), Some(&true));
+	}
 
 	/// ボタンだけを書き換える応答が、UpdateMessage の種類で、渡したボタンをそのまま持つこと。
 	#[test]
