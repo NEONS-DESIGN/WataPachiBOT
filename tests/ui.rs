@@ -832,3 +832,19 @@ fn inline_title_escapes_markdown_and_code_span_keeps_the_span() {
 	assert_eq!(escape_markdown("a\nb"), "a b");
 	assert_eq!(code_span_text("a`b_c\r\nd"), "a'b_c  d");
 }
+
+/// メッセージへのリンクは、雛形の 3 つの部分をサーバー・チャンネル・メッセージの ID に置き換えること。
+#[test]
+fn message_url_fills_ids() {
+	use watapachi_bot::ui::embed::message_url;
+	assert_eq!(
+		message_url(&ui(), Id::new(1), Id::new(10), Id::new(99)),
+		"https://discord.com/channels/1/10/99"
+	);
+	let mut custom = ui();
+	custom.message_url = "https://example.com/{message}/{channel}/{guild}/{message}".to_owned();
+	assert_eq!(
+		message_url(&custom, Id::new(1), Id::new(2), Id::new(3)),
+		"https://example.com/3/2/1/3"
+	);
+}

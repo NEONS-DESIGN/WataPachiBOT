@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use twilight_http::response::StatusCode;
 use twilight_model::channel::message::component::{Button, ButtonStyle, Component};
+use twilight_model::channel::Attachment;
+use twilight_model::id::Id;
 use twilight_model::util::Timestamp;
 
 use watapachi_bot::commands::{ParseError, ParsedCommand};
@@ -19,10 +21,12 @@ use watapachi_bot::gateway::page_timers::{Due, PageTimers, Settled};
 use watapachi_bot::gateway::ready::ReadyGate;
 use watapachi_bot::gateway::route::{
 	is_timed_out, page_build_budget, route, setting_access, snowflake_unix_ms, unix_secs,
-	IncomingMessage, Route, SettingAccess, MAX_TRUSTED_EVENT_DELAY, PAGE_BUILD_LIMIT,
+	AttachmentSummary, IncomingMessage, Route, SettingAccess, MAX_TRUSTED_EVENT_DELAY,
+	PAGE_BUILD_LIMIT,
 };
 use watapachi_bot::guild::message::GuildCommand;
 use watapachi_bot::guild::notifier::MessageRef;
+use watapachi_bot::guild::query::{self, Query};
 
 const BOT: UserId = UserId::new(100);
 const USER: UserId = UserId::new(200);
@@ -50,6 +54,7 @@ fn msg(guild_id: Option<GuildId>, author_is_bot: bool, content: &str) -> Incomin
 		author_is_bot,
 		content: content.to_owned(),
 		mentions: Vec::new(),
+		attachments: AttachmentSummary::default(),
 	}
 }
 
@@ -154,6 +159,98 @@ fn route_mention() {
 	let mut from_bot = mentioning("<@100>");
 	from_bot.author_is_bot = true;
 	assert_eq!(route("?", &limits(), true, BOT, &from_bot), Route::Ignore);
+}
+
+/// twilight の添付を作る。`content_type` が None なら拡張子で判定される。
+fn twilight_attachment(id: u64, filename: &str, content_type: Option<&str>) -> Attachment {
+	Attachment {
+		content_type: content_type.map(str::to_owned),
+		ephemeral: false,
+		duration_secs: None,
+		filename: filename.to_owned(),
+		flags: None,
+		description: None,
+		height: None,
+		id: Id::new(id),
+		placeholder: None,
+		placeholder_version: None,
+		proxy_url: "https://media.discordapp.net/x".to_owned(),
+		size: 4096,
+		title: None,
+		url: format!(
+			"https://cdn.discordapp.com/attachments/10/20/{filename}?ex=6750a1b2&is=0&hm=x"
+		),
+		waveform: None,
+		width: None,
+	}
+}
+
+/// 添付の要約は、音声の添付を元の順に持ち、ほかの添付は数だけ持つ。
+#[test]
+fn attachment_summary_splits_audio_and_others() {
+	let attachments = [
+		twilight_attachment(1, "cover.png", Some("image/png")),
+		twilight_attachment(2, "b.mp3", Some("audio/mpeg")),
+		twilight_attachment(3, "notes.txt", None),
+		twilight_attachment(4, "a.FLAC", None),
+	];
+	let summary =
+		AttachmentSummary::from_message(ChannelId::new(10), MessageId::new(20), &attachments);
+	let ids: Vec<u64> = summary.audio.iter().map(|a| a.id.get()).collect();
+	assert_eq!(ids, [2, 4]);
+	assert_eq!(summary.others, 2);
+	// 識別子は受けたメッセージのチャンネルとメッセージから作る
+	assert!(summary
+		.audio
+		.iter()
+		.all(|a| a.channel == ChannelId::new(10) && a.message == MessageId::new(20)));
+	assert_eq!(summary.audio[0].key().0, "discord:10/20/2");
+	assert_eq!(
+		AttachmentSummary::from_message(ChannelId::new(10), MessageId::new(20), &[]),
+		AttachmentSummary::default()
+	);
+}
+
+#[test]
+fn route_play_with_attachments() {
+	let audio = [twilight_attachment(2, "b.mp3", Some("audio/mpeg"))];
+	let mut message = msg(Some(G), false, "?p");
+	message.attachments =
+		AttachmentSummary::from_message(ChannelId::new(10), MessageId::new(20), &audio);
+	let expected = message.attachments.audio.clone();
+	assert_eq!(
+		route("?", &limits(), true, BOT, &message),
+		Route::Command(ParsedCommand::Guild(GuildCommand::PlayAttachments {
+			attachments: expected
+		}))
+	);
+	// 音声でない添付だけなら、音声が無い旨の誤り
+	let others = [twilight_attachment(1, "cover.png", Some("image/png"))];
+	message.attachments =
+		AttachmentSummary::from_message(ChannelId::new(10), MessageId::new(20), &others);
+	assert_eq!(
+		route("?", &limits(), true, BOT, &message),
+		Route::ParseError(ParseError::AttachmentNotAudio)
+	);
+}
+
+/// 添付の識別子の形の引数は、添付の無いメッセージでは添付にならず、検索語になる。
+#[test]
+fn route_attachment_key_text_is_a_search() {
+	let text = "discord:1/2/3";
+	assert_eq!(
+		route(
+			"?",
+			&limits(),
+			true,
+			BOT,
+			&msg(Some(G), false, &format!("?p {text}"))
+		),
+		Route::Command(ParsedCommand::Guild(GuildCommand::Play {
+			query: text.to_owned()
+		}))
+	);
+	assert_eq!(query::classify(text), Query::Search(text.to_owned()));
 }
 
 #[test]

@@ -45,10 +45,12 @@ use crate::config::DefaultsConfig;
 use crate::db::playback::PlaybackState;
 use crate::db::queue::{self, NewQueueItem};
 use crate::db::settings::{self, GuildSettings};
-use crate::db::{now_secs, Connection, DbError};
+use crate::db::{cache, now_secs, Connection, DbError};
 use crate::domain::{
-	ChannelId, GuildId, Priority, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey,
+	AttachmentRef, ChannelId, GuildId, Priority, ResolveError, ResolveErrorCode, ResolvedStream,
+	TrackKey,
 };
+use crate::ui::embed::message_url;
 use supervise::Supervision;
 use tasks::TaskKind;
 
@@ -382,6 +384,143 @@ impl GuildActor {
 		self.spawn_lookup(query, context).await;
 	}
 
+	/// 引数なしの `?p` の音声の添付を受ける。
+	///
+	/// - 実行者がボイスチャンネルに居なければ、エラーを通知して終える
+	/// - `direct.enabled` が false なら `error.direct_disabled` を通知し、接続もキューも DB も変えない
+	/// - Idle なら準備中を通知して接続を始める
+	/// - 各添付の解決結果を解決のキャッシュ (`resolve_cache`、`track_meta`) に書き、書き込みを待つ。
+	///   書けなければ `error.lookup_failed` を通知し、何もキューへ入れない
+	/// - 書けたら `?p` の問い合わせの結果と同じ道筋でキューへ入れ、次の曲か先読みを始める。ワーカーは使わない
+	/// - 1 曲以上入れたら、添付のチャンネルを Bot が読み直せるかを別タスクで確かめる (`spawn_history_check`)
+	///
+	/// # 引数
+	/// - `attachments`: そのメッセージの音声の添付 (添付の順)
+	/// - `context`: コマンドの発行元
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// self.on_play_attachments(attachments, context).await;
+	/// ```
+	async fn on_play_attachments(
+		&mut self,
+		attachments: Vec<AttachmentRef>,
+		context: CommandContext,
+	) {
+		let Some(voice) = context.voice_channel else {
+			self.notify(context.text_channel, plain(keys::NOT_IN_VOICE));
+			return;
+		};
+		if !self.deps.config.direct.enabled {
+			self.notify(context.text_channel, plain(keys::DIRECT_DISABLED));
+			return;
+		}
+		// 解析器は空の一覧を作らないが、念のため接続を始める前に断る
+		let Some(source_channel) = attachments.first().map(|attachment| attachment.channel) else {
+			self.notify(context.text_channel, plain(keys::LOOKUP_FAILED));
+			return;
+		};
+		if self.state == PlayerState::Idle {
+			self.begin_session(SessionChannels {
+				voice,
+				text: context.text_channel,
+			});
+		}
+		let streams: Vec<ResolvedStream> =
+			attachments.iter().map(AttachmentRef::to_stream).collect();
+		let rows = streams.clone();
+		let written = self
+			.write(move |c| {
+				for stream in &rows {
+					cache::put_stream(c, stream)?;
+				}
+				Ok(())
+			})
+			.await;
+		let added = match written {
+			Ok(()) => {
+				self.enqueue_found(QueryResult::Attachments(streams), &context)
+					.await
+			}
+			Err(error) => {
+				tracing::error!(guild = self.guild.get(), %error, "添付の解決結果を書けません");
+				self.notify_lookup(context.text_channel, plain(keys::LOOKUP_FAILED));
+				0
+			}
+		};
+		self.continue_after_lookup().await;
+		if added > 0 {
+			self.spawn_history_check(source_channel, context.text_channel);
+		}
+	}
+
+	/// 添付のチャンネルを Bot が読み直せるかを別タスクで確かめ、読み直せなければ `play.attachment_no_history` を送る。
+	///
+	/// - 読み直せないと、URL の期限 (約 24 時間) の後に添付の曲を取り直せない旨を知らせる
+	/// - 確かめるのは `direct.discord_fetch_timeout_secs` まで。過ぎたら読み直せない扱いにする
+	/// - 通知は通知のタスクへ直接渡す。この関数より前に渡した追加の知らせの後に届く
+	///
+	/// # 引数
+	/// - `channel`: 添付のあるチャンネル
+	/// - `reply`: 通知先のテキストチャンネル
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// self.spawn_history_check(attachment.channel, context.text_channel);
+	/// ```
+	fn spawn_history_check(&self, channel: ChannelId, reply: ChannelId) {
+		let source = Arc::clone(&self.deps.attachments);
+		let notices = self.notices.clone();
+		let guild = self.guild;
+		let limit = Duration::from_secs(self.deps.config.direct.discord_fetch_timeout_secs);
+		tokio::spawn(async move {
+			let readable = tokio::time::timeout(limit, source.can_refetch(channel))
+				.await
+				.unwrap_or(false);
+			if readable {
+				return;
+			}
+			let queued = QueuedNotice {
+				channel: reply,
+				notice: plain(keys::ATTACHMENT_NO_HISTORY),
+				replaces_preparing: false,
+			};
+			if notices.send(queued).is_err() {
+				tracing::debug!(
+					guild = guild.get(),
+					"通知のタスクが終了しているため、権限の知らせを捨てます"
+				);
+			}
+		});
+	}
+
+	/// 添付の曲の元のメッセージへのリンク (`ui.message_url`)。
+	///
+	/// - 添付の識別子でなければ (起きない) 空の文字列を返す
+	///
+	/// # 引数
+	/// - `key`: 添付の曲の識別子
+	///
+	/// # 戻り値
+	/// メッセージへのリンク
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// let url = self.attachment_link(&stream.key);
+	/// ```
+	fn attachment_link(&self, key: &TrackKey) -> String {
+		key.attachment_parts()
+			.map(|parts| {
+				message_url(
+					&self.deps.config.ui,
+					self.guild,
+					parts.channel,
+					parts.message,
+				)
+			})
+			.unwrap_or_default()
+	}
+
 	/// 再生のセッションを始める。準備中を通知し、接続を別タスクで始める。
 	///
 	/// - セッションの番号を 1 つ進める。以後、前のセッションで起動した処理の結果は捨てる
@@ -598,7 +737,9 @@ impl GuildActor {
 		}
 		self.pending_lookups = self.pending_lookups.saturating_sub(1);
 		match result {
-			Ok(found) => self.enqueue_found(found, &context).await,
+			Ok(found) => {
+				self.enqueue_found(found, &context).await;
+			}
 			Err(error) => {
 				tracing::warn!(guild = self.guild.get(), %error, "?p の問い合わせに失敗しました");
 				self.notify_lookup(
@@ -607,6 +748,18 @@ impl GuildActor {
 				);
 			}
 		}
+		self.continue_after_lookup().await;
+	}
+
+	/// `?p` の結果をキューへ入れた後 (または失敗を知らせた後) に、次の曲か先読みを始める。
+	///
+	/// - 音声セッションがあり今の曲が無ければ次の曲を始め、それ以外は先読みを進める
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// self.continue_after_lookup().await;
+	/// ```
+	async fn continue_after_lookup(&mut self) {
 		if self.voice.is_some() && self.current.is_none() {
 			self.start_next().await;
 		} else {
@@ -623,22 +776,27 @@ impl GuildActor {
 	/// - 接続を待つ間 (音声セッションが無い間) にすぐ再生する曲 (検索、プレイリストの 1 曲目) は、
 	///   接続の完了を待たずに解決を始める (`spawn_early_resolve`)
 	/// - 動画 URL がライブ配信なら、キューに入れずに `error.live_unsupported` を通知する
+	/// - 添付は添付の順に入れる。1 つなら動画 URL と同じく知らせ、2 つ以上ならプレイリストと同じく知らせる
+	///   (名前は最初の添付の題名、URL は元のメッセージへのリンク)。最初の添付の解決結果は先読みの状態へ預ける
 	///
 	/// # 引数
 	/// - `found`: 問い合わせの結果
 	/// - `context`: コマンドの発行元 (依頼者と通知先)
 	///
+	/// # 戻り値
+	/// キューへ入れた曲数。入れなかったら 0
+	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// self.enqueue_found(found, &context).await;
+	/// let added = self.enqueue_found(found, &context).await;
 	/// ```
-	async fn enqueue_found(&mut self, found: QueryResult, context: &CommandContext) {
+	async fn enqueue_found(&mut self, found: QueryResult, context: &CommandContext) -> u32 {
 		let user = context.user;
 		// ライブ配信には対応しない (PipeInput の出力を Songbird が読めないため)。キューに入れずに断る
 		if let QueryResult::Video(stream) = &found {
 			if stream.is_live {
 				self.notify_lookup(context.text_channel, plain(keys::LIVE_UNSUPPORTED));
-				return;
+				return 0;
 			}
 		}
 		// プレイリストのカードに出す URL と名前
@@ -657,11 +815,27 @@ impl GuildActor {
 					.collect();
 				(items, None, true)
 			}
+			QueryResult::Attachments(streams) => {
+				let items = streams
+					.iter()
+					.map(|stream| item_from_stream(stream, user))
+					.collect();
+				let is_playlist = streams.len() > 1;
+				if is_playlist {
+					playlist = streams.first().map(|stream| {
+						(
+							self.attachment_link(&stream.key),
+							Some(stream.title.clone()),
+						)
+					});
+				}
+				(items, streams.into_iter().next(), is_playlist)
+			}
 		};
 		let first_item = items.first().cloned();
 		let Some(title) = items.first().map(|item| item.title.clone()) else {
 			self.notify_lookup(context.text_channel, plain(keys::PLAYLIST_EMPTY));
-			return;
+			return 0;
 		};
 		let limit = self.settings().await.queue_limit;
 		let guild = self.guild;
@@ -673,7 +847,7 @@ impl GuildActor {
 			Err(error) => {
 				tracing::error!(guild = guild.get(), %error, "キューに追加できません");
 				self.notify_lookup(context.text_channel, plain(keys::LOOKUP_FAILED));
-				return;
+				return 0;
 			}
 		};
 		let before = appended.before;
@@ -696,7 +870,7 @@ impl GuildActor {
 		let notice = if appended.added == 0 {
 			let notice = with_args(keys::QUEUE_FULL, [(keys::ARG_LIMIT, limit.to_string())]);
 			self.notify_lookup(context.text_channel, notice);
-			return;
+			return 0;
 		} else if is_playlist {
 			let (url, name) = playlist.unwrap_or_default();
 			counted(PlaylistCard {
@@ -709,7 +883,7 @@ impl GuildActor {
 				requester: user,
 			})
 		} else if starts_now {
-			return;
+			return appended.added;
 		} else {
 			let mut notice = titled(keys::QUEUED, &title);
 			notice.card = first_item.map(|item| {
@@ -725,6 +899,7 @@ impl GuildActor {
 			notice
 		};
 		self.notify(context.text_channel, notice);
+		appended.added
 	}
 
 	/// 接続の完了を受ける。

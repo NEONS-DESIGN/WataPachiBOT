@@ -35,8 +35,8 @@ use super::page_timers::{Due, PageTimers, Settled};
 use super::permissions::is_server_admin;
 use super::ready::ReadyGate;
 use super::route::{
-	is_timed_out, page_build_budget, route, snowflake_unix_ms, unix_ms_now, IncomingMessage, Route,
-	PAGE_BUILD_LIMIT,
+	is_timed_out, page_build_budget, route, snowflake_unix_ms, unix_ms_now, AttachmentSummary,
+	IncomingMessage, Route, PAGE_BUILD_LIMIT,
 };
 use crate::commands::admin::{SettingAuthor, SettingContext};
 use crate::commands::info::{help_page, history_page, queue_page, usage_text, Reply};
@@ -66,6 +66,7 @@ mod keys {
 	pub const INVALID_ARGUMENT: &str = "error.invalid_argument";
 	pub const OUT_OF_RANGE: &str = "error.out_of_range";
 	pub const READ_FAILED: &str = "error.read_failed";
+	pub const ATTACHMENT_NOT_AUDIO: &str = "error.attachment_not_audio";
 }
 
 /// Dispatcher が使う部品。アプリの起動時に組み立てて渡す。
@@ -330,6 +331,7 @@ impl Dispatcher {
 	/// - アクターへ渡すコマンドはその場で送る (受信の順序を保つため)
 	/// - 返信とアクターを通さないコマンドは別タスクで行う
 	/// - 終了の処理に入っていたら何もしない
+	/// - 添付の曲の識別子は、このメッセージの添付から作る (`AttachmentSummary::from_message`)
 	///
 	/// # 引数
 	/// - `message`: 受けたメッセージ (本文は取り出して使う)
@@ -347,6 +349,11 @@ impl Dispatcher {
 			author_is_bot: message.author.bot,
 			content: std::mem::take(&mut message.content),
 			mentions: message.mentions.iter().map(|mention| mention.id).collect(),
+			attachments: AttachmentSummary::from_message(
+				message.channel_id,
+				message.id,
+				&message.attachments,
+			),
 		};
 		let accepting = self.accepting.load(Ordering::SeqCst);
 		let routed = route(
@@ -393,6 +400,7 @@ impl Dispatcher {
 	///
 	/// - 使い方の誤りは `error.invalid_argument` に、そのコマンドの使い方 (`help.usage_*`) を添える
 	/// - 範囲外は `error.out_of_range`
+	/// - 引数なしの `?p` の添付に音声が無ければ `error.attachment_not_audio`
 	/// - 使い方はサーバーの言語で描く (サーバーが無ければ既定の言語)
 	///
 	/// # 引数
@@ -425,6 +433,10 @@ impl Dispatcher {
 			ParseError::OutOfRange { min, max } => {
 				let args = vec![("min", min.to_string()), ("max", max.to_string())];
 				self.reply(guild, channel, keys::OUT_OF_RANGE, args).await;
+			}
+			ParseError::AttachmentNotAudio => {
+				self.reply(guild, channel, keys::ATTACHMENT_NOT_AUDIO, Vec::new())
+					.await;
 			}
 		}
 	}

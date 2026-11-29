@@ -24,8 +24,10 @@ use watapachi_bot::db::playback::{self, PlaybackState};
 use watapachi_bot::db::queue;
 use watapachi_bot::db::{Database, DbError};
 use watapachi_bot::domain::{
-	ChannelId, GuildId, PlaylistMeta, ResolvedStream, TrackKey, TrackMeta, UserId,
+	AttachmentParts, AttachmentRef, ChannelId, GuildId, PlaylistMeta, ResolveError,
+	ResolveErrorCode, ResolvedStream, TrackKey, TrackMeta, UserId,
 };
+use watapachi_bot::gateway::attachments::AttachmentSource;
 use watapachi_bot::guild::message::{CommandContext, GuildCommand, GuildMessage};
 use watapachi_bot::guild::notifier::Notice;
 use watapachi_bot::guild::registry::{ActorDeps, GuildHandle, GuildRegistry};
@@ -154,11 +156,53 @@ impl VoiceAccess for FakeAccess {
 	}
 }
 
+#[derive(Default)]
+struct AttachmentsState {
+	/// `can_refetch` が返す値の反対 (既定の false で、取り直せる扱い)
+	unreadable: bool,
+	refetch_checks: Vec<ChannelId>,
+}
+
+/// 試験用の添付の取り直し役。既定は取り直せる扱い。`fetch` は常に失敗する。
+#[derive(Clone, Default)]
+pub struct FakeAttachments {
+	state: Arc<Mutex<AttachmentsState>>,
+}
+
+impl FakeAttachments {
+	/// 以後の `can_refetch` が返す値を指定する。
+	pub fn set_readable(&self, readable: bool) {
+		self.state.lock().unwrap().unreadable = !readable;
+	}
+
+	/// `can_refetch` で確かめたチャンネルを、呼ばれた順に返す。
+	pub fn refetch_checks(&self) -> Vec<ChannelId> {
+		self.state.lock().unwrap().refetch_checks.clone()
+	}
+}
+
+#[async_trait]
+impl AttachmentSource for FakeAttachments {
+	async fn can_refetch(&self, channel: ChannelId) -> bool {
+		let mut state = self.state.lock().unwrap();
+		state.refetch_checks.push(channel);
+		!state.unreadable
+	}
+
+	async fn fetch(&self, _parts: &AttachmentParts) -> Result<AttachmentRef, ResolveError> {
+		Err(ResolveError::Worker {
+			code: ResolveErrorCode::Internal,
+			message: "FakeAttachments は取り直さない".to_string(),
+		})
+	}
+}
+
 /// 試験の環境。偽実装と一時 DB を持つ。
 pub struct Env {
 	pub registry: GuildRegistry,
 	pub audio: FakeAudio,
 	pub access: FakeAccess,
+	pub attachments: FakeAttachments,
 	pub resolver: FakeResolver,
 	pub notifier: FakeNotifier,
 	pub config: Arc<Config>,
@@ -170,11 +214,17 @@ pub struct Env {
 impl Env {
 	/// config.example.toml の既定値と、一時ディレクトリの DB で環境を作る。
 	pub fn new() -> Self {
+		Self::with_config(|_| {})
+	}
+
+	/// config.example.toml の既定値を `edit` で書き換えた設定と、一時ディレクトリの DB で環境を作る。
+	pub fn with_config(edit: impl FnOnce(&mut Config)) -> Self {
 		let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-		let config = Arc::new(Config::load(&root.join("config.example.toml")).unwrap());
+		let mut config = Config::load(&root.join("config.example.toml")).unwrap();
+		edit(&mut config);
 		let dir = tempfile::tempdir().unwrap();
 		let db_path = dir.path().join("test.db");
-		Self::build(config, db_path, dir)
+		Self::build(Arc::new(config), db_path, dir)
 	}
 
 	/// 全アクターを終了させる。期限は今から `shutdown.timeout_secs` 後。
@@ -207,12 +257,14 @@ impl Env {
 		let db = Database::open(&db_path, &config.db).unwrap();
 		let audio = FakeAudio::default();
 		let access = FakeAccess::default();
+		let attachments = FakeAttachments::default();
 		let resolver = FakeResolver::default();
 		let notifier = FakeNotifier::default();
 		let registry = GuildRegistry::new(ActorDeps {
 			audio: Arc::new(audio.clone()),
 			access: Arc::new(access.clone()),
 			resolver: Arc::new(resolver.clone()),
+			attachments: Arc::new(attachments.clone()),
 			notifier: Arc::new(notifier.clone()),
 			db: db.handles.clone(),
 			config: config.clone(),
@@ -221,6 +273,7 @@ impl Env {
 			registry,
 			audio,
 			access,
+			attachments,
 			resolver,
 			notifier,
 			config,
@@ -239,6 +292,11 @@ impl Env {
 		self.handle()
 			.try_send(play_message(query, Some(voice())))
 			.unwrap();
+	}
+
+	/// ボイスチャンネルに居る利用者として、添付の付いた引数なしの `?p` を送る。
+	pub fn play_attachments(&self, attachments: Vec<AttachmentRef>) {
+		self.send(GuildCommand::PlayAttachments { attachments });
 	}
 
 	/// ボイスチャンネル `voice_channel` に居る利用者としてコマンドを送る。

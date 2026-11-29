@@ -3,6 +3,7 @@
 use crate::config::LimitsConfig;
 use crate::db::settings;
 use crate::domain::UserId;
+use crate::gateway::route::AttachmentSummary;
 use crate::guild::message::{ClearRange, GuildCommand};
 use crate::guild::query::{self, Query};
 use crate::lang::Lang;
@@ -26,7 +27,7 @@ const MENTION_NICK_MARK: &str = "!";
 const MENTION_CLOSE: &str = ">";
 
 /// 解析済みのコマンド。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ParsedCommand {
 	Help,
 	/// ギルドのアクターへ渡すコマンド。
@@ -55,6 +56,8 @@ pub enum ParseError {
 	Usage { usage: &'static str },
 	/// 数値が範囲外。
 	OutOfRange { min: u32, max: u32 },
+	/// 引数なしの `?p` の添付に、音声が 1 つも無い。
+	AttachmentNotAudio,
 }
 
 /// メッセージ本文を解析する。
@@ -64,26 +67,30 @@ pub enum ParseError {
 /// - コマンド名は大文字小文字を区別しない。引数は空白で区切る
 /// - 一部のコマンドは別名 (`play` と `p`、`ps` と `pause` など) でも同じコマンドになる
 /// - 引数を取らないコマンドは、後ろの余分な文字列を無視する
+/// - 添付を見るのは引数なしの `?p` だけ。ほかのコマンドの解析は添付で変わらない
 ///
 /// # 引数
 /// - `prefix`: コマンドの接頭辞
 /// - `content`: メッセージ本文
 /// - `limits`: 数値引数の上限
+/// - `attachments`: メッセージの添付の要約
 ///
 /// # 戻り値
 /// コマンドでなければ None。コマンドなら解析の結果
 ///
 /// # エラー
 /// - 既知のコマンドで引数の形式が違えば `Some(Err(ParseError::Usage))`、数値が範囲外なら `Some(Err(ParseError::OutOfRange))`
+/// - 引数なしの `?p` の添付に音声が無ければ `Some(Err(ParseError::AttachmentNotAudio))`
 ///
 /// # 呼び出し例
 /// ```ignore
-/// if let Some(result) = parse("?", "?skip", &limits) { /* ... */ }
+/// if let Some(result) = parse("?", "?skip", &limits, &AttachmentSummary::default()) { /* ... */ }
 /// ```
 pub fn parse(
 	prefix: &str,
 	content: &str,
 	limits: &LimitsConfig,
+	attachments: &AttachmentSummary,
 ) -> Option<Result<ParsedCommand, ParseError>> {
 	if prefix.is_empty() {
 		return None;
@@ -100,7 +107,7 @@ pub fn parse(
 	let name = name.to_ascii_lowercase();
 	let parsed = match name.as_str() {
 		"help" => Ok(ParsedCommand::Help),
-		"p" | "play" => parse_play(args),
+		"p" | "play" => parse_play(args, attachments),
 		"pause" | "ps" => Ok(ParsedCommand::Guild(GuildCommand::Pause)),
 		"resume" | "rs" => Ok(ParsedCommand::Guild(GuildCommand::Resume)),
 		"replay" | "rp" => Ok(ParsedCommand::Guild(GuildCommand::Replay)),
@@ -156,28 +163,40 @@ fn parse_u32(token: &str) -> Option<u32> {
 	token.parse::<u32>().ok()
 }
 
-/// `?p <検索語または URL>`。残り全体を元の文字列のまま query にする。
+/// `?p <検索語または URL>`、または引数なしの `?p` と音声の添付。
 ///
-/// - 囲みと空白を除いて何も残らない引数 (`<>`、`< >`) も、引数なしと同じく使い方の誤りにする
+/// - 引数があれば、残り全体を元の文字列のまま query にする。添付は見ない
+/// - 囲みと空白を除いて何も残らない引数 (`<>`、`< >`) は、引数なしと同じに扱う
+/// - 引数なしなら、音声の添付をすべて添付の順に `PlayAttachments` にする
 ///
 /// # 引数
 /// - `args`: コマンド名の後ろの文字列 (前後の空白は除いてある)
+/// - `attachments`: メッセージの添付の要約
 ///
 /// # 戻り値
-/// `GuildCommand::Play`
+/// `GuildCommand::Play`、または `GuildCommand::PlayAttachments`
 ///
 /// # エラー
-/// - 引数が無い、または中身が空なら `help.usage_p` の使い方の誤り
+/// - 引数なしで、音声でない添付だけがあれば `ParseError::AttachmentNotAudio`
+/// - 引数なしで、添付も無ければ `help.usage_p` の使い方の誤り
 ///
 /// # 呼び出し例
-/// `"p" => parse_play(args),`
-fn parse_play(args: &str) -> Result<ParsedCommand, ParseError> {
-	if args.is_empty() || query::classify(args) == Query::Empty {
-		return usage(USAGE_PLAY);
+/// `"p" => parse_play(args, attachments),`
+fn parse_play(args: &str, attachments: &AttachmentSummary) -> Result<ParsedCommand, ParseError> {
+	if !args.is_empty() && query::classify(args) != Query::Empty {
+		return Ok(ParsedCommand::Guild(GuildCommand::Play {
+			query: args.to_string(),
+		}));
 	}
-	Ok(ParsedCommand::Guild(GuildCommand::Play {
-		query: args.to_string(),
-	}))
+	if !attachments.audio.is_empty() {
+		return Ok(ParsedCommand::Guild(GuildCommand::PlayAttachments {
+			attachments: attachments.audio.clone(),
+		}));
+	}
+	if attachments.others > 0 {
+		return Err(ParseError::AttachmentNotAudio);
+	}
+	usage(USAGE_PLAY)
 }
 
 /// `?pnow <番号>`。1 以上の整数。2 つ目以降の引数は無視する。

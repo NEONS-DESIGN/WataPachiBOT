@@ -16,11 +16,16 @@ use std::time::Duration;
 
 use actor_env::*;
 use fake_audio::{AudioCall, AudioOp, FakeAudio};
+use rusqlite::OptionalExtension;
+use twilight_model::id::Id;
 use watapachi_bot::audio::access::{AccessVerdict, Denial, VoicePermission};
 use watapachi_bot::audio::backend::{AudioError, AudioEvent, DisconnectKind, TrackId};
 use watapachi_bot::db::settings::{self, GuildSettings};
-use watapachi_bot::domain::{ChannelId, Priority, ResolveError, ResolveErrorCode, TrackKey};
+use watapachi_bot::domain::{
+	AttachmentRef, ChannelId, MessageId, Priority, ResolveError, ResolveErrorCode, TrackKey,
+};
 use watapachi_bot::guild::message::{ClearRange, GuildCommand, GuildMessage};
+use watapachi_bot::guild::notifier::Card;
 use watapachi_bot::guild::registry::{GuildRegistry, SendError};
 
 /// `?move` の移動先のボイスチャンネル。
@@ -1418,4 +1423,273 @@ async fn move_check_hang_falls_back_to_moving() {
 		.audio
 		.calls()
 		.contains(&AudioCall::MoveTo(other_voice())));
+}
+
+/// 添付のあるメッセージの ID。
+const ATTACHMENT_MESSAGE: u64 = 99;
+/// 添付の URL の期限 (`ex`、UNIX 秒)。
+const ATTACHMENT_EX: i64 = 0x7000_0000;
+
+/// 試験のテキストチャンネルのメッセージ `ATTACHMENT_MESSAGE` の、音声の添付。
+fn attachment(id: u64, filename: &str) -> AttachmentRef {
+	AttachmentRef {
+		channel: text(),
+		message: MessageId::new(ATTACHMENT_MESSAGE),
+		id: Id::new(id),
+		filename: filename.to_owned(),
+		title: None,
+		content_type: Some("audio/mpeg".to_owned()),
+		size: 1000 + id,
+		url: format!(
+			"https://cdn.discordapp.com/attachments/{TEXT}/{ATTACHMENT_MESSAGE}/{filename}?ex={ATTACHMENT_EX:x}&is=0&hm=h{id}"
+		),
+		duration_secs: Some(12.4),
+	}
+}
+
+/// 解決のキャッシュの行 (URL、期限、形式、大きさ)。
+fn cache_row(env: &Env, key: &TrackKey) -> Option<(String, i64, String, i64)> {
+	env.conn()
+		.query_row(
+			"SELECT url, expires_at, format_id, filesize FROM resolve_cache WHERE video_id = ?1",
+			[&key.0],
+			|r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+		)
+		.optional()
+		.unwrap()
+}
+
+/// 曲の情報の行 (題名、長さ)。
+fn meta_row(env: &Env, key: &TrackKey) -> Option<(String, Option<u32>)> {
+	env.conn()
+		.query_row(
+			"SELECT title, duration_s FROM track_meta WHERE video_id = ?1",
+			[&key.0],
+			|r| Ok((r.get(0)?, r.get(1)?)),
+		)
+		.optional()
+		.unwrap()
+}
+
+/// 指定のキーの最後の通知のカード。
+fn card_of(env: &Env, key: &str) -> Option<Card> {
+	env.notices()
+		.into_iter()
+		.rev()
+		.find(|(_, n)| n.key == key)
+		.and_then(|(_, n)| n.card)
+}
+
+/// 複数の添付は添付の順にキューへ入り、URL を解決のキャッシュへ書き、プレイリストと同じ形で知らせること。
+#[tokio::test]
+async fn attachments_are_queued_in_order_with_cached_urls() {
+	let env = Env::new();
+	let (a, b) = (attachment(1, "a.mp3"), attachment(2, "b.flac"));
+	// 2 曲目は先読みで解決器を通る (本番は解決のキャッシュの行から返る)
+	env.resolver.set_result(&b.key(), Ok(b.to_stream()));
+
+	env.play_attachments(vec![a.clone(), b.clone()]);
+	wait_until("1 曲目の再生", || started(&env.audio, &a.key())).await;
+	wait_until("追加の通知", || env.has_notice("play.playlist_queued")).await;
+	env.barrier().await;
+
+	assert_eq!(env.playback()[0].item.key, a.key());
+	assert_eq!(env.queue_ids(), vec![b.key()]);
+	// 1 曲目は預けた解決結果で始め、解決器を呼ばない
+	assert_eq!(env.resolver.resolve_count(&a.key()), 0);
+	assert_eq!(plays(&env.audio)[0].stream, Some(a.to_stream()));
+	for att in [&a, &b] {
+		assert_eq!(
+			cache_row(&env, &att.key()),
+			Some((
+				att.url.clone(),
+				ATTACHMENT_EX,
+				"discord".to_owned(),
+				att.size as i64
+			)),
+			"{}",
+			att.filename
+		);
+		assert_eq!(
+			meta_row(&env, &att.key()),
+			Some((att.filename.clone(), Some(12)))
+		);
+	}
+	let Some(Card::Playlist(card)) = card_of(&env, "play.playlist_queued") else {
+		panic!("プレイリストのカードが無い");
+	};
+	assert_eq!(card.title, Some("a.mp3".to_owned()));
+	assert_eq!(
+		card.url,
+		format!("https://discord.com/channels/{GUILD}/{TEXT}/{ATTACHMENT_MESSAGE}")
+	);
+	assert_eq!(card.first_video, Some(a.key()));
+	assert_eq!((card.added, card.rejected), (2, 0));
+	assert_eq!(card.requester.get(), USER);
+	// 取り直せるチャンネルなら、権限の知らせは出さない
+	assert_eq!(env.attachments.refetch_checks(), vec![text()]);
+	assert!(!env.has_notice("play.attachment_no_history"));
+}
+
+/// 1 つの添付は、ふつうの曲の追加と同じく知らせること。
+#[tokio::test]
+async fn single_attachment_is_announced_like_a_track() {
+	let env = Env::new();
+	let v = vid('v');
+	play_one(&env, &v).await;
+	let a = attachment(1, "a.mp3");
+
+	env.play_attachments(vec![a.clone()]);
+	wait_until("追加の通知", || env.has_notice("play.queued")).await;
+	env.barrier().await;
+
+	assert_eq!(env.queue_ids(), vec![a.key()]);
+	assert_eq!(
+		env.notice_args("play.queued"),
+		Some(vec![("title", "a.mp3".to_owned())])
+	);
+	let Some(Card::Queued(card)) = card_of(&env, "play.queued") else {
+		panic!("曲のカードが無い");
+	};
+	assert_eq!(card.key, a.key());
+	assert_eq!(card.title, "a.mp3");
+	assert_eq!(card.duration_s, Some(12));
+	assert_eq!(card.waiting, 1);
+	assert!(!env.has_notice("play.playlist_queued"));
+
+	// 次の曲として、預けた解決結果で始める
+	end_track(&env, &v).await;
+	wait_until("添付の再生", || started(&env.audio, &a.key())).await;
+	assert_eq!(env.resolver.resolve_count(&a.key()), 0);
+}
+
+/// 添付のチャンネルを Bot が読み直せなければ、権限の知らせを 1 回だけ、追加の知らせの後に添えること。
+#[tokio::test]
+async fn missing_history_permission_adds_a_notice() {
+	let env = Env::new();
+	env.attachments.set_readable(false);
+	let (a, b) = (attachment(1, "a.mp3"), attachment(2, "b.mp3"));
+	env.resolver.set_result(&b.key(), Ok(b.to_stream()));
+
+	env.play_attachments(vec![a.clone(), b]);
+	wait_until("権限の知らせ", || {
+		env.has_notice("play.attachment_no_history")
+	})
+	.await;
+	wait_until("1 曲目の再生", || started(&env.audio, &a.key())).await;
+	env.barrier().await;
+
+	assert_eq!(env.count_notice("play.attachment_no_history"), 1);
+	assert_eq!(env.attachments.refetch_checks(), vec![text()]);
+	let keys = env.notice_keys();
+	let queued = keys.iter().position(|k| *k == "play.playlist_queued");
+	let notice = keys.iter().position(|k| *k == "play.attachment_no_history");
+	assert!(
+		queued.is_some() && queued < notice,
+		"追加の知らせの後に添える: {keys:?}"
+	);
+	assert!(env
+		.notices()
+		.iter()
+		.filter(|(_, n)| n.key == "play.attachment_no_history")
+		.all(|(channel, _)| *channel == text()));
+}
+
+/// `direct.enabled` が false なら、添付を断り、接続もキューも DB も変えないこと。
+#[tokio::test]
+async fn disabled_direct_refuses_attachments() {
+	let env = Env::with_config(|config| config.direct.enabled = false);
+	let a = attachment(1, "a.mp3");
+
+	env.play_attachments(vec![a.clone()]);
+	wait_until("無効の通知", || {
+		env.has_notice("error.direct_disabled")
+	})
+	.await;
+	env.barrier().await;
+
+	assert!(env.queue_ids().is_empty());
+	assert!(env.playback().is_empty());
+	assert_eq!(connects(&env.audio), 0);
+	assert!(!env.has_notice("play.preparing"));
+	assert_eq!(cache_row(&env, &a.key()), None);
+	assert!(env.attachments.refetch_checks().is_empty());
+}
+
+/// ボイスチャンネルに居ない利用者の添付は、`?p` と同じく断ること。
+#[tokio::test]
+async fn attachments_need_a_voice_channel() {
+	let env = Env::new();
+	let a = attachment(1, "a.mp3");
+
+	env.send_from(
+		GuildCommand::PlayAttachments {
+			attachments: vec![a.clone()],
+		},
+		None,
+	);
+	wait_until("ボイスチャンネルの通知", || {
+		env.has_notice("error.not_in_voice")
+	})
+	.await;
+	env.barrier().await;
+
+	assert!(env.queue_ids().is_empty());
+	assert_eq!(connects(&env.audio), 0);
+	assert_eq!(cache_row(&env, &a.key()), None);
+}
+
+/// キューの上限を超える添付は入れず、プレイリストと同じく断った数を知らせること。
+#[tokio::test]
+async fn attachments_respect_the_queue_limit() {
+	let env = Env::new();
+	env.write(|c| settings::set_queue_limit(c, guild(), 1))
+		.await;
+	let atts: Vec<AttachmentRef> = (1..=3)
+		.map(|i| attachment(i, &format!("{i}.mp3")))
+		.collect();
+
+	env.play_attachments(atts.clone());
+	wait_until("追加の通知", || {
+		env.has_notice("play.playlist_truncated")
+	})
+	.await;
+	wait_until("1 曲目の再生", || started(&env.audio, &atts[0].key())).await;
+	env.barrier().await;
+
+	assert_eq!(
+		env.notice_args("play.playlist_truncated"),
+		Some(vec![
+			("added", "1".to_string()),
+			("rejected", "2".to_string())
+		])
+	);
+	assert!(!env.has_notice("play.playlist_queued"));
+	assert_eq!(env.playback()[0].item.key, atts[0].key());
+	assert!(env.queue_ids().is_empty());
+}
+
+/// 解決のキャッシュへ書けなければ、問い合わせの失敗を知らせ、何もキューへ入れないこと。
+#[tokio::test]
+async fn attachment_cache_write_failure_queues_nothing() {
+	let env = Env::new();
+	env.write(|c| {
+		c.execute_batch(
+			"CREATE TRIGGER fail_cache BEFORE INSERT ON resolve_cache
+			 BEGIN SELECT RAISE(ABORT, 'test'); END;",
+		)?;
+		Ok(())
+	})
+	.await;
+	let a = attachment(1, "a.mp3");
+
+	env.play_attachments(vec![a.clone()]);
+	wait_until("失敗の通知", || env.has_notice("error.lookup_failed")).await;
+	env.barrier().await;
+
+	assert!(env.queue_ids().is_empty());
+	assert!(env.playback().is_empty());
+	assert!(plays(&env.audio).is_empty());
+	assert_eq!(meta_row(&env, &a.key()), None);
+	assert!(!env.has_notice("play.attachment_no_history"));
 }

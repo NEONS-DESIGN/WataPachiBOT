@@ -118,8 +118,15 @@ fn default_lang() -> Lang {
 
 /// `ui.message_url` の既定値 (Discord のメッセージへのリンク)。
 pub const DEFAULT_MESSAGE_URL: &str = "https://discord.com/channels/{guild}/{channel}/{message}";
+/// `ui.message_url` のサーバー ID に置き換える部分。
+pub const MESSAGE_URL_GUILD: &str = "{guild}";
+/// `ui.message_url` のチャンネル ID に置き換える部分。
+pub const MESSAGE_URL_CHANNEL: &str = "{channel}";
+/// `ui.message_url` のメッセージ ID に置き換える部分。
+pub const MESSAGE_URL_MESSAGE: &str = "{message}";
 /// `ui.message_url` に必ず含める置き換えの部分。
-const MESSAGE_URL_PLACEHOLDERS: [&str; 3] = ["{guild}", "{channel}", "{message}"];
+const MESSAGE_URL_PLACEHOLDERS: [&str; 3] =
+	[MESSAGE_URL_GUILD, MESSAGE_URL_CHANNEL, MESSAGE_URL_MESSAGE];
 
 /// serde の既定値。`DEFAULT_MESSAGE_URL` を返す。
 fn default_message_url() -> String {

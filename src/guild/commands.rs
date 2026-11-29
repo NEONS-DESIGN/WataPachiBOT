@@ -59,7 +59,7 @@ fn needs_same_channel(command: &GuildCommand) -> bool {
 	)
 }
 
-/// 回復中に断るコマンドか。`?p` (キューへの追加のみ)、`?leave`、`?rejoin` (回復の処理が応答する) 以外を断る。
+/// 回復中に断るコマンドか。`?p` (キューへの追加のみ。添付も同じ)、`?leave`、`?rejoin` (回復の処理が応答する) 以外を断る。
 ///
 /// # 引数
 /// - `command`: コマンド
@@ -74,7 +74,10 @@ fn needs_same_channel(command: &GuildCommand) -> bool {
 fn blocked_while_recovering(command: &GuildCommand) -> bool {
 	!matches!(
 		command,
-		GuildCommand::Play { .. } | GuildCommand::Leave | GuildCommand::Rejoin
+		GuildCommand::Play { .. }
+			| GuildCommand::PlayAttachments { .. }
+			| GuildCommand::Leave
+			| GuildCommand::Rejoin
 	)
 }
 
@@ -121,6 +124,9 @@ impl GuildActor {
 		}
 		match command {
 			GuildCommand::Play { query } => self.on_play(&query, context).await,
+			GuildCommand::PlayAttachments { attachments } => {
+				self.on_play_attachments(attachments, context).await;
+			}
 			GuildCommand::Pause => self.on_pause(reply).await,
 			GuildCommand::Resume => self.on_resume(reply).await,
 			GuildCommand::Replay => self.on_replay(reply).await,

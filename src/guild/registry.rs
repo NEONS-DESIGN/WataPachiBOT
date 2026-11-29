@@ -23,6 +23,7 @@ use crate::audio::limits::VoiceLimits;
 use crate::config::Config;
 use crate::db::DbHandles;
 use crate::domain::GuildId;
+use crate::gateway::attachments::AttachmentSource;
 use crate::resolver::Resolver;
 
 /// アクターが使う外部の部品。Clone して各アクターへ配る。
@@ -32,6 +33,8 @@ pub struct ActorDeps {
 	/// 参加の前の確認役 (権限と満員)
 	pub access: Arc<dyn VoiceAccess>,
 	pub resolver: Arc<dyn Resolver>,
+	/// 添付のチャンネルを Bot が読み直せるかの確認役 (解決器と同じものを共有する)
+	pub attachments: Arc<dyn AttachmentSource>,
 	pub notifier: Arc<dyn Notifier>,
 	pub db: DbHandles,
 	pub config: Arc<Config>,

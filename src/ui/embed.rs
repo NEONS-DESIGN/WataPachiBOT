@@ -7,8 +7,8 @@ use twilight_util::builder::embed::{
 	EmbedBuilder, EmbedFieldBuilder, EmbedFooterBuilder, ImageSource,
 };
 
-use crate::config::UiConfig;
-use crate::domain::TrackKey;
+use crate::config::{UiConfig, MESSAGE_URL_CHANNEL, MESSAGE_URL_GUILD, MESSAGE_URL_MESSAGE};
+use crate::domain::{ChannelId, GuildId, MessageId, TrackKey};
 use crate::guild::notifier::{Card, Notice, PlaylistCard, TrackCard};
 use crate::messages::{Messages, NoticeColor, RenderedNotice};
 
@@ -296,6 +296,35 @@ pub fn title_link(title: &str, url: &str, limit: usize) -> String {
 /// ```
 pub fn watch_url(ui: &UiConfig, id: &TrackKey) -> String {
 	ui.watch_url.replace("{id}", &id.0)
+}
+
+/// Discord のメッセージへのリンク。`ui.message_url` の `{guild}`・`{channel}`・`{message}` を ID に置き換える。
+///
+/// - 添付の曲の元のメッセージを指すのに使う
+///
+/// # 引数
+/// - `ui`: URL の雛形
+/// - `guild`: メッセージのサーバー
+/// - `channel`: メッセージのチャンネル
+/// - `message`: メッセージ
+///
+/// # 戻り値
+/// メッセージへのリンク
+///
+/// # 例
+/// ```ignore
+/// let url = message_url(&config.ui, guild, attachment.channel, attachment.message);
+/// ```
+pub fn message_url(
+	ui: &UiConfig,
+	guild: GuildId,
+	channel: ChannelId,
+	message: MessageId,
+) -> String {
+	ui.message_url
+		.replace(MESSAGE_URL_GUILD, &guild.to_string())
+		.replace(MESSAGE_URL_CHANNEL, &channel.to_string())
+		.replace(MESSAGE_URL_MESSAGE, &message.to_string())
 }
 
 /// 動画のサムネイルの URL。`ui.thumbnail_url` の `{id}` を動画 ID に置き換える。

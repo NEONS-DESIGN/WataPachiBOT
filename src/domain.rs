@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use twilight_model::channel::Attachment;
@@ -359,8 +360,8 @@ pub fn discord_expiry(url: &str) -> Option<i64> {
 /// - `title` は表示に使う題名で、添付の題名 (無ければファイル名) から不可視の文字を除いたもの。
 ///   どちらも空になれば None
 /// - `filename` は拡張子の判定のため、Discord の値のまま持つ
-/// - `url` は署名付きの CDN の URL。ログやエラーの文言に入れない
-#[derive(Debug, Clone, PartialEq)]
+/// - `url` は署名付きの CDN の URL。ログやエラーの文言に入れない (`Debug` も URL を伏せる)
+#[derive(Clone, PartialEq)]
 pub struct AttachmentRef {
 	pub channel: ChannelId,
 	pub message: MessageId,
@@ -371,6 +372,32 @@ pub struct AttachmentRef {
 	pub size: u64,
 	pub url: String,
 	pub duration_secs: Option<f64>,
+}
+
+impl fmt::Debug for AttachmentRef {
+	/// 署名付きの URL を伏せて書く (コマンドの `Debug` がログに出ても URL を漏らさない)。
+	///
+	/// # 引数
+	/// - `f`: 書き込み先
+	///
+	/// # 戻り値
+	/// 書き込みの結果
+	///
+	/// # 例
+	/// `tracing::debug!(?attachment);`
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("AttachmentRef")
+			.field("channel", &self.channel)
+			.field("message", &self.message)
+			.field("id", &self.id)
+			.field("filename", &self.filename)
+			.field("title", &self.title)
+			.field("content_type", &self.content_type)
+			.field("size", &self.size)
+			.field("url", &"<redacted>")
+			.field("duration_secs", &self.duration_secs)
+			.finish()
+	}
 }
 
 impl AttachmentRef {

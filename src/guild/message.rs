@@ -7,7 +7,8 @@ use tokio::sync::oneshot;
 use crate::audio::backend::{AudioError, AudioEvent, VoiceSession};
 use crate::db::playback::PlaybackState;
 use crate::domain::{
-	ChannelId, PlaylistMeta, ResolveError, ResolvedStream, TrackKey, TrackMeta, UserId,
+	AttachmentRef, ChannelId, PlaylistMeta, ResolveError, ResolvedStream, TrackKey, TrackMeta,
+	UserId,
 };
 
 /// アクターのメールボックスに届くメッセージ。
@@ -79,6 +80,8 @@ pub enum QueryResult {
 	Search(TrackMeta),
 	/// プレイリストの一覧と、問い合わせた URL (カードのリンクに使う)。
 	Playlist { url: String, meta: PlaylistMeta },
+	/// 引数なしの `?p` の音声の添付。添付の順の解決結果 (1 つ以上)。
+	Attachments(Vec<ResolvedStream>),
 }
 
 /// 接続済みの音声セッション。`GuildMessage` で運ぶための包み。
@@ -105,10 +108,14 @@ impl fmt::Debug for VoiceLink {
 }
 
 /// 利用者のコマンド。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum GuildCommand {
 	Play {
 		query: String,
+	},
+	/// 引数なしの `?p` で、そのメッセージの音声の添付 (1 つ以上、添付の順) を再生する。
+	PlayAttachments {
+		attachments: Vec<AttachmentRef>,
 	},
 	Pause,
 	Resume,

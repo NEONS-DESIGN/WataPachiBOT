@@ -124,3 +124,12 @@ fn bot_needs_view_history_and_connect_in_voice_text() {
 	// スレッドは親の権限で判定するため、接続の権限は要らない
 	assert!(can_read_history(view_history, ChannelType::PublicThread));
 }
+
+/// `Debug` の表示に署名付きの URL を出さないこと。
+#[test]
+fn debug_hides_signed_url() {
+	let shown = format!("{:?}", att(Some("audio/mpeg"), "a.mp3"));
+	assert!(!shown.contains("cdn.discordapp.com"), "{shown}");
+	assert!(!shown.contains("hm=abc"), "{shown}");
+	assert!(shown.contains("a.mp3"), "{shown}");
+}

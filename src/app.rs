@@ -497,12 +497,13 @@ async fn connect(
 		bot_id,
 		Duration::from_secs(config.direct.discord_fetch_timeout_secs),
 	));
+	let attachments: Arc<dyn AttachmentSource> = attachments;
 	let direct = Arc::new(DirectResolver::new(
 		guarded.clone(),
 		config.direct.clone(),
 		config.playback.clone(),
 		database.handles.clone(),
-		attachments as Arc<dyn AttachmentSource>,
+		Arc::clone(&attachments),
 	));
 	let resolver = Arc::new(RoutingResolver::new(cached, direct));
 
@@ -539,6 +540,7 @@ async fn connect(
 		audio: audio as Arc<dyn AudioBackend>,
 		access: access as Arc<dyn VoiceAccess>,
 		resolver: resolver as Arc<dyn Resolver>,
+		attachments,
 		notifier: Arc::clone(&notifier) as Arc<dyn Notifier>,
 		db: database.handles.clone(),
 		config: Arc::clone(config),

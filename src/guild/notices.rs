@@ -21,6 +21,7 @@ pub(super) mod keys {
 	pub const NOW_PLAYING: &str = "play.now_playing";
 	pub const PLAYLIST_QUEUED: &str = "play.playlist_queued";
 	pub const PLAYLIST_TRUNCATED: &str = "play.playlist_truncated";
+	pub const ATTACHMENT_NO_HISTORY: &str = "play.attachment_no_history";
 	pub const QUEUE_FULL: &str = "play.queue_full";
 	pub const NOT_IN_VOICE: &str = "error.not_in_voice";
 	pub const UNSUPPORTED_URL: &str = "error.unsupported_url";

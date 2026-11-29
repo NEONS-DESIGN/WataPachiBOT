@@ -5,11 +5,12 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use twilight_model::channel::Attachment;
 use twilight_model::util::Timestamp;
 
 use crate::commands::{parse, ParseError, ParsedCommand};
 use crate::config::LimitsConfig;
-use crate::domain::{GuildId, UserId};
+use crate::domain::{AttachmentRef, ChannelId, GuildId, MessageId, UserId};
 
 /// ボタンのページを作るのを待つ上限 (ボタンが押された時刻から数える)。
 /// Discord はボタンへの応答を 3 秒まで待つため、送信の分を残して打ち切る。
@@ -22,8 +23,53 @@ const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 /// snowflake の中で時刻より下にあるビットの数。
 const SNOWFLAKE_TIMESTAMP_SHIFT: u32 = 22;
 
+/// メッセージの添付の要約。音声の添付は再生に要る情報を元の順に持ち、ほかの添付は数だけ持つ。
+///
+/// - 添付の曲の識別子 (`discord:...`) は、ここで受けたメッセージの添付からだけ作る。
+///   利用者の文 (`?p` の引数) からは作らない
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AttachmentSummary {
+	/// 音声の添付 (`AttachmentRef::is_audio`)。メッセージの添付の順
+	pub audio: Vec<AttachmentRef>,
+	/// 音声でない添付の数
+	pub others: usize,
+}
+
+impl AttachmentSummary {
+	/// 受けたメッセージの添付から要約を作る (純粋)。
+	///
+	/// # 引数
+	/// - `channel`: メッセージのチャンネル
+	/// - `message`: メッセージの ID
+	/// - `attachments`: メッセージの添付
+	///
+	/// # 戻り値
+	/// 音声の添付と、ほかの添付の数。添付が無ければ空の要約
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// let summary = AttachmentSummary::from_message(message.channel_id, message.id, &message.attachments);
+	/// ```
+	pub fn from_message(
+		channel: ChannelId,
+		message: MessageId,
+		attachments: &[Attachment],
+	) -> Self {
+		let mut summary = Self::default();
+		for attachment in attachments {
+			let found = AttachmentRef::from_twilight(channel, message, attachment);
+			if found.is_audio() {
+				summary.audio.push(found);
+			} else {
+				summary.others += 1;
+			}
+		}
+		summary
+	}
+}
+
 /// 振り分けに使うメッセージの中身。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct IncomingMessage {
 	/// DM なら None
 	pub guild_id: Option<GuildId>,
@@ -31,10 +77,12 @@ pub struct IncomingMessage {
 	pub content: String,
 	/// メンションされた利用者 (返信の通知を含む)
 	pub mentions: Vec<UserId>,
+	/// メッセージの添付の要約 (引数なしの `?p` だけが使う)
+	pub attachments: AttachmentSummary,
 }
 
 /// メッセージの振り分けの結果。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Route {
 	/// 応答しない
 	Ignore,
@@ -51,7 +99,7 @@ pub enum Route {
 /// メッセージを振り分ける (純粋)。
 ///
 /// - DM と Bot のメッセージは無視する
-/// - コマンドなら、受付の前は `Starting`、受付中は解析の結果
+/// - コマンドなら、受付の前は `Starting`、受付中は解析の結果 (引数なしの `?p` は添付の要約も見る)
 /// - コマンドでなく、本文に Bot へのメンション (`<@id>` か `<@!id>`) があり、`mentions` にも Bot がいれば `Mention`
 ///   (受付の前でも返す。状態に触れない案内のため)。返信の通知だけで本文にメンションが無いものは無視する
 ///
@@ -79,7 +127,7 @@ pub fn route(
 	if message.guild_id.is_none() || message.author_is_bot {
 		return Route::Ignore;
 	}
-	if let Some(parsed) = parse(prefix, &message.content, limits) {
+	if let Some(parsed) = parse(prefix, &message.content, limits, &message.attachments) {
 		if !accepting {
 			return Route::Starting;
 		}
