@@ -71,6 +71,7 @@ tokio = { version = "1", features = ["test-util"] }
 lto = "fat"
 codegen-units = 1
 
-# Songbird はフォーク (DAVE 送信統計、シークの修正、serenity の削除などを加えたもの) をコミットで固定して使う
+# Songbird はフォーク (DAVE 送信統計、シークの修正、serenity の削除などを加えたもの) のブランチを使う
+# - 使うコミットは Cargo.lock が決める。取り込むときは `cargo update -p songbird` を走らせる
 [patch.crates-io]
-songbird = { git = "https://github.com/NEONS-DESIGN/songbird", rev = "b18cbe4901921471c94e15b87ae32931a987c677" }
+songbird = { git = "https://github.com/NEONS-DESIGN/songbird", branch = "watapachi" }
