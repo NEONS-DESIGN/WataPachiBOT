@@ -36,8 +36,8 @@ use watapachi_bot::audio::limits::{VoiceLimits, OUTER_MARGIN};
 use watapachi_bot::audio::pipe::PipeSpec;
 use watapachi_bot::audio::songbird_backend::{
 	disconnect_is_left, disconnect_kind, effective_position, ended_event, is_left_channel,
-	moved_channel, session_from_call, track_start_ready, CallChannel, CallOwners, EventSink,
-	InputCancel, InputFactory, TrackGate,
+	moved_channel, must_deliver, session_from_call, track_start_ready, CallChannel, CallOwners,
+	EventSink, InputCancel, InputFactory, TrackGate,
 };
 use watapachi_bot::config::VoiceConfig;
 use watapachi_bot::domain::{GuildId, ResolveError, ResolvedStream, VideoId};
@@ -446,6 +446,49 @@ async fn event_sink_waits_when_mailbox_full() {
 		],
 		"満杯でも捨てずに待って送る"
 	);
+}
+
+/// メールボックスが上限の時間を過ぎても空かないとき、曲の終わりは捨てずに待って送り、開始は捨てること。
+///
+/// - アクターは 1 つの音声の呼び出しを、送り口の上限より長く待つことがある
+/// - 曲の終わりを捨てると、アクターが再生中のまま止まる
+#[tokio::test(start_paused = true)]
+async fn event_sink_keeps_critical_events_past_timeout() {
+	let (tx, mut rx) = mpsc::channel(1);
+	tx.try_send(GuildMessage::Audio(AudioEvent::Reconnected))
+		.unwrap();
+	let sink = EventSink::new(guild(1), tx, SEND_TIMEOUT);
+	sink.emit(AudioEvent::TrackStarted { track: TrackId(1) });
+	sink.emit(AudioEvent::TrackEnded { track: TrackId(1) });
+	// 上限を何度も過ぎるまで受け取らない (止めた時計はこの間に進む)
+	tokio::time::sleep(SEND_TIMEOUT * 4).await;
+
+	assert_eq!(next_event(&mut rx).await, Some(AudioEvent::Reconnected));
+	assert_eq!(
+		next_event(&mut rx).await,
+		Some(AudioEvent::TrackEnded { track: TrackId(1) }),
+		"曲の終わりは上限を過ぎても捨てない"
+	);
+	assert!(
+		tokio::time::timeout(QUIET, rx.recv()).await.is_err(),
+		"開始は上限を過ぎたら捨てる"
+	);
+}
+
+#[test]
+fn critical_events_are_kept() {
+	assert!(must_deliver(&AudioEvent::TrackEnded { track: TrackId(1) }));
+	assert!(must_deliver(&AudioEvent::TrackFailed {
+		track: TrackId(1),
+		error: AudioError::Failed("x".to_string()),
+	}));
+	assert!(must_deliver(&AudioEvent::Disconnected {
+		reason: DisconnectKind::Lost,
+	}));
+	assert!(!must_deliver(&AudioEvent::TrackStarted {
+		track: TrackId(1)
+	}));
+	assert!(!must_deliver(&AudioEvent::Reconnected));
 }
 
 /// メールボックスが満杯になった後も、イベントが `emit` の順に届くこと。

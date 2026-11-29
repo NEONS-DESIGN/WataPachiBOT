@@ -144,6 +144,41 @@ pub fn disconnect_kind(reason: Option<DisconnectReason>) -> DisconnectKind {
 	}
 }
 
+/// メールボックスが空かなくても捨てずに待ち続けるイベントか。
+///
+/// - 曲の終わり (`TrackEnded`・`TrackFailed`)、切断 (`Disconnected`)、外からの移動 (`Moved`) は、
+///   捨てるとアクターが再生中・準備中のまま止まる、切断に気づかない、宛先が古いままになる
+/// - 開始 (`TrackStarted`) と自動の再接続 (`Reconnected`) は、捨ててもアクターの状態は進む
+///   (健全性の猶予が始まらないか、ログが欠けるだけ)
+///
+/// # 引数
+/// - `event`: 送るイベント
+///
+/// # 戻り値
+/// 捨てないなら true
+///
+/// # 例
+/// `if must_deliver(&event) { /* 上限を過ぎても待つ */ }`
+pub fn must_deliver(event: &AudioEvent) -> bool {
+	match event {
+		AudioEvent::TrackEnded { .. }
+		| AudioEvent::TrackFailed { .. }
+		| AudioEvent::Disconnected { .. }
+		| AudioEvent::Moved { .. } => true,
+		AudioEvent::TrackStarted { .. } | AudioEvent::Reconnected => false,
+	}
+}
+
+/// メールボックスの空きを待った結果。
+enum Reserved<'a> {
+	/// 空きを得た
+	Permit(mpsc::Permit<'a, GuildMessage>),
+	/// アクターが終わっていた
+	Closed,
+	/// 上限の時間を過ぎた
+	TimedOut,
+}
+
 /// メールボックスが満杯の間に積んだイベント。`EventSink` の複製で共有する。
 #[derive(Default)]
 struct Backlog {
@@ -158,7 +193,8 @@ struct Backlog {
 /// - 閉じた後は何も送らない。閉じるのは `disconnect` とセッションの破棄
 /// - その場で送れなければ (メールボックスが満杯)、待ち行列に積み、別タスクが `send_timeout` を上限に
 ///   1 件ずつ待って送る (捨てない)。待ち行列がある間の後続も積むため、届く順序は `emit` の順のまま
-/// - 上限を超えた、またはアクターが終わっていたら、種類と曲をログに残す
+/// - 上限を超えたら、捨てられないイベント (`must_deliver`) はログに残して待ち続け、それ以外は捨てる
+/// - 捨てた、またはアクターが終わっていたら、種類と曲をログに残す
 ///
 /// 呼び出し方:
 /// ```ignore
@@ -347,15 +383,17 @@ impl EventSink {
 	///
 	/// - 1 件ごとに `send_timeout` を上限にメールボックスの空きを待つ (`reserve`)。空きを得てから
 	///   先頭を取り出して送るため、待ちの間に積まれたイベントも順序を保つ
-	/// - 上限を超えたイベントは捨ててログに残し、次へ進む
+	/// - 上限を超えたイベントは捨ててログに残し、次へ進む。ただし捨てられないイベント (`must_deliver`) は、
+	///   アクターが終わるまで空きを待ち続ける (アクターは 1 つの音声の呼び出しを上限より長く待つことがあるため)
 	/// - 閉じた、またはアクターが終わっていたら、残りを捨てて終わる
 	///
 	/// # 例
 	/// `runtime.spawn(self.clone().drain());`
 	async fn drain(self) {
 		loop {
+			let critical = self.lock_backlog().queue.front().is_some_and(must_deliver);
 			let permit = if self.is_open() {
-				Some(timeout(self.send_timeout, self.tx.reserve()).await)
+				Some(self.reserve(critical).await)
 			} else {
 				None
 			};
@@ -365,8 +403,10 @@ impl EventSink {
 				return;
 			};
 			match permit {
-				Some(Ok(Ok(permit))) if self.is_open() => permit.send(GuildMessage::Audio(event)),
-				Some(Ok(Err(_))) => {
+				Some(Reserved::Permit(permit)) if self.is_open() => {
+					permit.send(GuildMessage::Audio(event))
+				}
+				Some(Reserved::Closed) => {
 					tracing::warn!(
 						guild = self.guild.get(),
 						?event,
@@ -375,7 +415,7 @@ impl EventSink {
 					);
 					backlog.queue.clear();
 				}
-				Some(Err(_)) => tracing::warn!(
+				Some(Reserved::TimedOut) => tracing::warn!(
 					guild = self.guild.get(),
 					?event,
 					"アクターのメールボックスが空かないためイベントを捨てます"
@@ -394,6 +434,36 @@ impl EventSink {
 				backlog.draining = false;
 				return;
 			}
+		}
+	}
+
+	/// メールボックスの空きを待つ。上限は `send_timeout`。
+	///
+	/// - `critical` なら、上限を過ぎてもログに残して待ち続ける (アクターが終われば `Closed`)
+	///
+	/// # 引数
+	/// - `critical`: 捨てられないイベントの空きを待つか (`must_deliver`)
+	///
+	/// # 戻り値
+	/// 空き、アクターの終わり、または時間切れ
+	///
+	/// # 例
+	/// `let reserved = self.reserve(must_deliver(&event)).await;`
+	async fn reserve(&self, critical: bool) -> Reserved<'_> {
+		let reserved = match timeout(self.send_timeout, self.tx.reserve()).await {
+			Ok(reserved) => reserved,
+			Err(_) if critical => {
+				tracing::warn!(
+					guild = self.guild.get(),
+					"アクターのメールボックスが空きません。捨てられないイベントのため待ち続けます"
+				);
+				self.tx.reserve().await
+			}
+			Err(_) => return Reserved::TimedOut,
+		};
+		match reserved {
+			Ok(permit) => Reserved::Permit(permit),
+			Err(_) => Reserved::Closed,
 		}
 	}
 }

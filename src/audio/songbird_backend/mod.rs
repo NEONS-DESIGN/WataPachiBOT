@@ -14,7 +14,7 @@
 //!   見つけて終わりを送る (アクターが再生中のまま止まらないように)
 //! - 送信はその場の `try_send` で行い、メールボックスが満杯のときはセッションごとの待ち行列に積んで
 //!   `tokio::spawn` した先で上限時間付きで送る。待ち行列がある間の後続も積むため、届く順序は送った順のまま。
-//!   届かなければ種類と曲をログに残す
+//!   曲の終わり・切断・外からの移動は上限を過ぎても捨てずに待つ。捨てたイベントは種類と曲をログに残す
 //! - 曲を止める・捨てるときは、入力の取得を取り消す (`ChunkedRequest` は `ChunkCancel`、PipeInput は
 //!   `PipeCancel` で子のツリーを終わらせる)。ミキサーは入力を同期で読むため、取得の待ち (再試行、
 //!   `available_at`、取り直し、yt-dlp の詰まり) に入ったままだと止める命令も処理できない
@@ -68,8 +68,8 @@ mod events;
 mod gate;
 
 pub use events::{
-	disconnect_is_left, disconnect_kind, ended_event, is_left_channel, moved_channel, CallChannel,
-	EventSink,
+	disconnect_is_left, disconnect_kind, ended_event, is_left_channel, moved_channel, must_deliver,
+	CallChannel, EventSink,
 };
 pub use gate::{effective_position, track_start_ready, TrackGate};
 
