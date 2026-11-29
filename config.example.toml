@@ -6,7 +6,8 @@
 prefix = "?"
 log_level = "info"
 log_retention_days = 30
-activity_name = "{prefix}help"  # Bot のステータス (プレイ中) に出す名前。{prefix} は接頭辞に置き換える
+activity_name = "{prefix}help"  # Bot のステータスに出す名前。{prefix} は接頭辞に置き換える
+activity_type = "listening"     # ステータスの種類。playing / listening / watching / competing
 
 [paths]
 database = "data/bot.db"

@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 
 use watapachi_bot::audio::limits::VoiceLimits;
 use watapachi_bot::config::{
-	Config, ConfigError, DEFAULT_ACCESS_CHECK_TIMEOUT_SECS, DEFAULT_PING_TIMEOUT_SECS,
-	MAX_DURATION_SECS, MAX_RESTORE_STAGGER_MS, MAX_SHUTDOWN_TIMEOUT_SECS, MAX_WORKER_COUNT,
+	ActivityKind, Config, ConfigError, DEFAULT_ACCESS_CHECK_TIMEOUT_SECS, DEFAULT_ACTIVITY_KIND,
+	DEFAULT_PING_TIMEOUT_SECS, MAX_DURATION_SECS, MAX_RESTORE_STAGGER_MS,
+	MAX_SHUTDOWN_TIMEOUT_SECS, MAX_WORKER_COUNT,
 };
 use watapachi_bot::lang::Lang;
 use watapachi_bot::messages::{Messages, NoticeColor, NOTICE_KEYS};
@@ -642,12 +643,40 @@ fn ui_avatar_urls_have_defaults() {
 fn lang_and_activity_have_defaults_when_omitted() {
 	let text = example_text()
 		.lines()
-		.filter(|line| !line.starts_with("lang = ") && !line.starts_with("activity_name = "))
+		.filter(|line| {
+			!line.starts_with("lang = ")
+				&& !line.starts_with("activity_name = ")
+				&& !line.starts_with("activity_type = ")
+		})
 		.collect::<Vec<_>>()
 		.join("\n");
 	let config = load_text(&text).unwrap();
 	assert_eq!(config.defaults.lang, Lang::Ja);
 	assert_eq!(config.bot.activity_name, "{prefix}help");
+	assert_eq!(config.bot.activity_type, DEFAULT_ACTIVITY_KIND);
+	assert_eq!(DEFAULT_ACTIVITY_KIND, ActivityKind::Listening);
+}
+
+#[test]
+fn activity_type_accepts_known_kinds_and_rejects_others() {
+	for (text, expected) in [
+		("\"playing\"", ActivityKind::Playing),
+		("\"listening\"", ActivityKind::Listening),
+		("\"watching\"", ActivityKind::Watching),
+		("\"competing\"", ActivityKind::Competing),
+	] {
+		let config = load_text(&replace_line("activity_type", text)).unwrap();
+		assert_eq!(config.bot.activity_type, expected, "{text}");
+	}
+	for text in ["\"streaming\"", "\"custom\"", "\"Listening\"", "2"] {
+		assert!(
+			matches!(
+				load_text(&replace_line("activity_type", text)),
+				Err(ConfigError::Parse { .. })
+			),
+			"{text}"
+		);
+	}
 }
 
 #[test]

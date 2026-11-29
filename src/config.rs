@@ -87,6 +87,30 @@ fn default_activity_name() -> String {
 	DEFAULT_ACTIVITY_NAME.to_owned()
 }
 
+/// Bot のステータスの活動の種類 (`bot.activity_type`)。
+/// - 設定ファイルでは小文字で書く (`playing` / `listening` / `watching` / `competing`)
+/// - 配信中 (streaming) は配信の URL が要り、カスタム (custom) は名前の代わりに状態の文を使うため、選べない
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ActivityKind {
+	/// Playing
+	Playing,
+	/// Listening to
+	Listening,
+	/// Watching
+	Watching,
+	/// Competing in
+	Competing,
+}
+
+/// `bot.activity_type` の既定値。
+pub const DEFAULT_ACTIVITY_KIND: ActivityKind = ActivityKind::Listening;
+
+/// serde の既定値。`DEFAULT_ACTIVITY_KIND` を返す。
+fn default_activity_kind() -> ActivityKind {
+	DEFAULT_ACTIVITY_KIND
+}
+
 /// serde の既定値。`defaults.lang` を省略したときは日本語。
 fn default_lang() -> Lang {
 	Lang::Ja
@@ -120,9 +144,12 @@ pub struct BotConfig {
 	pub prefix: String,
 	pub log_level: String,
 	pub log_retention_days: u32,
-	/// Bot のステータス（プレイ中）に出す名前。`{prefix}` は接頭辞に置き換える。省略時は `DEFAULT_ACTIVITY_NAME`
+	/// Bot のステータスに出す名前。`{prefix}` は接頭辞に置き換える。省略時は `DEFAULT_ACTIVITY_NAME`
 	#[serde(default = "default_activity_name")]
 	pub activity_name: String,
+	/// Bot のステータスの活動の種類。省略時は `DEFAULT_ACTIVITY_KIND`
+	#[serde(default = "default_activity_kind")]
+	pub activity_type: ActivityKind,
 }
 
 /// `[paths]` 実行時に使うパス。相対パスは実行ディレクトリ基準。

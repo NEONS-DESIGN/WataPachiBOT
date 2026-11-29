@@ -7,7 +7,7 @@ use std::path::Path;
 use tracing::Level;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::{EnvFilter, Registry};
-use watapachi_bot::config::BotConfig;
+use watapachi_bot::config::{ActivityKind, BotConfig};
 use watapachi_bot::logging::{
 	build, build_with_console, choose_filter, ensure_logs_dir, LoggingError,
 };
@@ -19,6 +19,7 @@ fn bot_config(level: &str) -> BotConfig {
 		log_level: level.to_string(),
 		log_retention_days: 30,
 		activity_name: "{prefix}help".to_string(),
+		activity_type: ActivityKind::Listening,
 	}
 }
 

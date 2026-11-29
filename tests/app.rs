@@ -13,7 +13,7 @@ use watapachi_bot::app::{
 	actors_deadline, build_runtime, describe_outcome, join_or_abort, parse_env_value, read_token,
 	shutdown_runtime, worker_spec, Finished, DB_STAGE_RESERVE,
 };
-use watapachi_bot::config::Config;
+use watapachi_bot::config::{ActivityKind, Config};
 use watapachi_bot::gateway::shard::presence;
 use watapachi_bot::platform::single_instance::{SingleInstance, SingleInstanceError};
 use watapachi_bot::update::procedure::{UpdateOutcome, UpdateStage};
@@ -180,15 +180,30 @@ async fn join_or_abort_aborts_after_deadline() {
 }
 
 #[test]
-fn presence_shows_help_as_playing() {
+fn presence_shows_help_as_listening() {
 	let config = example_config();
 	let payload = presence(&config.bot).unwrap();
 	assert_eq!(payload.status, Status::Online);
 	assert!(!payload.afk);
 	assert_eq!(payload.since, None);
 	assert_eq!(payload.activities.len(), 1);
-	assert_eq!(payload.activities[0].kind, ActivityType::Playing);
+	assert_eq!(payload.activities[0].kind, ActivityType::Listening);
 	assert_eq!(payload.activities[0].name, "?help");
+}
+
+#[test]
+fn presence_uses_configured_activity_type() {
+	let mut config = example_config();
+	for (kind, expected) in [
+		(ActivityKind::Playing, ActivityType::Playing),
+		(ActivityKind::Listening, ActivityType::Listening),
+		(ActivityKind::Watching, ActivityType::Watching),
+		(ActivityKind::Competing, ActivityType::Competing),
+	] {
+		config.bot.activity_type = kind;
+		let payload = presence(&config.bot).unwrap();
+		assert_eq!(payload.activities[0].kind, expected, "{kind:?}");
+	}
 }
 
 #[test]

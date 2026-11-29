@@ -20,7 +20,7 @@ use twilight_model::gateway::presence::{ActivityType, MinimalActivity, Status};
 use twilight_model::gateway::CloseCode;
 
 use super::dispatcher::Dispatcher;
-use crate::config::BotConfig;
+use crate::config::{ActivityKind, BotConfig};
 
 /// Gateway の Intent。`MESSAGE_CONTENT` は特権 Intent のため、開発者ポータルで有効にしておく。
 pub const INTENTS: Intents = Intents::GUILDS
@@ -55,7 +55,7 @@ pub enum ShardExit {
 
 /// Bot のステータスを組み立てる。接続時に Shard の設定で渡す (再接続でも同じものが送られる)。
 ///
-/// - 種類は「プレイ中」(旧 Bot と同じ)。状態はオンライン
+/// - 種類は `bot.activity_type` (既定は再生中)。状態はオンライン
 /// - 名前は `bot.activity_name` の `{prefix}` を `bot.prefix` に置き換えたもの
 ///
 /// # 引数
@@ -73,12 +73,33 @@ pub enum ShardExit {
 /// ```
 pub fn presence(bot: &BotConfig) -> anyhow::Result<UpdatePresencePayload> {
 	let activity = MinimalActivity {
-		kind: ActivityType::Playing,
+		kind: activity_type(bot.activity_type),
 		name: bot.activity_name.replace("{prefix}", &bot.prefix),
 		url: None,
 	};
 	UpdatePresencePayload::new(vec![activity.into()], false, None, Status::Online)
 		.context("Bot のステータスを組み立てられません")
+}
+
+/// 設定の活動の種類を Twilight の `ActivityType` に変える。
+///
+/// # 引数
+/// - `kind`: `bot.activity_type` の値
+///
+/// # 戻り値
+/// Gateway へ送る活動の種類
+///
+/// # 呼び出し例
+/// ```ignore
+/// let kind = activity_type(ActivityKind::Listening); // ActivityType::Listening
+/// ```
+fn activity_type(kind: ActivityKind) -> ActivityType {
+	match kind {
+		ActivityKind::Playing => ActivityType::Playing,
+		ActivityKind::Listening => ActivityType::Listening,
+		ActivityKind::Watching => ActivityType::Watching,
+		ActivityKind::Competing => ActivityType::Competing,
+	}
 }
 
 /// `CACHE_RESOURCES` だけをキャッシュする `InMemoryCache` を作る。
