@@ -287,6 +287,28 @@ fn now_playing_card_fields() {
 }
 
 #[test]
+fn track_card_omits_waiting_when_queue_is_empty() {
+	let r = requester();
+	let mut track = track_card();
+	track.waiting = 0;
+	let embed = card_notice_embed("play.now_playing", Card::NowPlaying(track), Some(&r));
+	let names: Vec<String> = fields(&embed).into_iter().map(|f| f.0).collect();
+	assert_eq!(names, vec!["タイトル", "再生時間"]);
+}
+
+#[test]
+fn track_card_shows_waiting_of_one() {
+	let r = requester();
+	let mut track = track_card();
+	track.waiting = 1;
+	let embed = card_notice_embed("play.now_playing", Card::NowPlaying(track), Some(&r));
+	assert_eq!(
+		fields(&embed).last(),
+		Some(&("待機数".to_owned(), "1 曲".to_owned(), true))
+	);
+}
+
+#[test]
 fn queued_card_fields() {
 	let r = requester();
 	let embed = card_notice_embed("play.queued", Card::Queued(track_card()), Some(&r));

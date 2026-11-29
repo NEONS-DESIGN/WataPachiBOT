@@ -408,7 +408,7 @@ fn titled_builder(rendered: &RenderedNotice) -> EmbedBuilder {
 
 /// 曲のカードの Embed。題名と色は `key` の通知から取る。
 ///
-/// - 曲 (再生中・キューに追加)：タイトル (100 文字で切ったリンク)、再生時間と待機数 (横並び)、サムネイル
+/// - 曲 (再生中・キューに追加)：タイトル (100 文字で切ったリンク)、再生時間と待機数 (横並び。待機数は 1 以上のときだけ)、サムネイル
 /// - プレイリスト：プレイリスト名のリンク、追加曲数 (と断った曲数。横並び)、1 曲目のサムネイル
 /// - `requester` があれば「Requested by: 名前」とアイコンのフッター、無ければメンションの項目 (横並び) を足す
 ///
@@ -494,6 +494,7 @@ pub fn card_fallback_embed(messages: &Messages, key: &str, card: &Card) -> Embed
 /// 曲のカードの項目 (タイトル、再生時間、待機数) を足す。
 ///
 /// - タイトルは 100 文字で切ってリンクにする。再生時間と待機数は横に並べる
+/// - 待機数が 0 (キューに次の曲が無い) のときは、待機数の項目を足さない
 ///
 /// # 引数
 /// - `builder`: 組み立て途中の Embed
@@ -519,8 +520,7 @@ fn track_fields(
 		&watch_url(ui, &track.video_id),
 		FIELD_VALUE_LIMIT,
 	);
-	let waiting = messages.render("ui.field_waiting", &[("count", &track.waiting.to_string())]);
-	builder
+	let builder = builder
 		.field(EmbedFieldBuilder::new(
 			messages.render("ui.field_title", &[]),
 			link,
@@ -531,10 +531,14 @@ fn track_fields(
 				format_duration(track.duration_s),
 			)
 			.inline(),
-		)
-		.field(
-			EmbedFieldBuilder::new(messages.render("ui.field_waiting_name", &[]), waiting).inline(),
-		)
+		);
+	if track.waiting == 0 {
+		return builder;
+	}
+	let waiting = messages.render("ui.field_waiting", &[("count", &track.waiting.to_string())]);
+	builder.field(
+		EmbedFieldBuilder::new(messages.render("ui.field_waiting_name", &[]), waiting).inline(),
+	)
 }
 
 /// プレイリストのカードの項目 (プレイリスト名、追加曲数、断った曲数) を足す。
