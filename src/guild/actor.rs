@@ -2330,7 +2330,11 @@ async fn with_timeout<T>(
 /// ```ignore
 /// tokio::spawn(disconnect_within(guild, limit, session));
 /// ```
-async fn disconnect_within(guild: GuildId, limit: Duration, session: Box<dyn VoiceSession>) {
+pub(crate) async fn disconnect_within(
+	guild: GuildId,
+	limit: Duration,
+	session: Box<dyn VoiceSession>,
+) {
 	if let Err(error) = with_timeout(limit, session.disconnect()).await {
 		tracing::warn!(guild = guild.get(), %error, "切断に失敗しました");
 	}
