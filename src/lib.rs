@@ -12,6 +12,7 @@ pub mod guild;
 pub mod lang;
 pub mod logging;
 pub mod messages;
+pub mod net;
 pub mod platform;
 pub mod resolver;
 pub mod scheduler;
