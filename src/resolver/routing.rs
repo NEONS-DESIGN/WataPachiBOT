@@ -75,7 +75,9 @@ impl Resolver for RoutingResolver {
 		priority: Priority,
 	) -> Result<ResolvedStream, ResolveError> {
 		match key.kind() {
-			TrackKind::YouTube | TrackKind::Bandcamp => self.cached.resolve(key, priority).await,
+			TrackKind::YouTube | TrackKind::SoundCloud | TrackKind::Bandcamp => {
+				self.cached.resolve(key, priority).await
+			}
 			TrackKind::Attachment => self.direct.resolve_attachment(key, false).await,
 			TrackKind::Direct => self.direct.resolve_direct(key).await,
 		}
@@ -101,7 +103,7 @@ impl Resolver for RoutingResolver {
 		format_id: Option<&str>,
 	) -> Result<ResolvedStream, ResolveError> {
 		match key.kind() {
-			TrackKind::YouTube | TrackKind::Bandcamp => {
+			TrackKind::YouTube | TrackKind::SoundCloud | TrackKind::Bandcamp => {
 				Resolver::refresh(self.cached.as_ref(), key, format_id).await
 			}
 			TrackKind::Attachment => self.direct.resolve_attachment(key, true).await,

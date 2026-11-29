@@ -25,6 +25,7 @@ pub(super) mod keys {
 	pub const QUEUE_FULL: &str = "play.queue_full";
 	pub const NOT_IN_VOICE: &str = "error.not_in_voice";
 	pub const UNSUPPORTED_URL: &str = "error.unsupported_url";
+	pub const SOUNDCLOUD_UNSUPPORTED_URL: &str = "error.soundcloud_unsupported_url";
 	pub const LOOKUP_FAILED: &str = "error.lookup_failed";
 	pub const LOOKUP_SEARCH_EMPTY: &str = "error.lookup_search_empty";
 	pub const LOOKUP_NOT_FOUND: &str = "error.lookup_not_found";

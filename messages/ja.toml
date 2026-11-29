@@ -24,6 +24,7 @@ completed = { title = "✅ 全てのトラックの再生が終了しました�
 [error]
 not_in_voice = { title = "⚠️ ボイスチャンネルに接続してから実行してください。", color = "red" }
 unsupported_url = { title = "⚠️ 読み込みエラー", text = "対応していないサイト、または動画・曲のページではない URL です。YouTube の動画や曲のページの URL を指定してください。", color = "yellow" }
+soundcloud_unsupported_url = { title = "⚠️ 読み込みエラー", text = "この SoundCloud の URL には対応していません。曲かプレイリストの URL を指定してください。", color = "yellow" }
 # ?p の失敗。利用者側の原因は黄、Bot 側の原因は赤で添え書きを付ける
 lookup_failed = { title = "⚠️ 読み込みエラー", text = "読み込みに失敗しました。\nBot 側の問題のため、時間をおいても直らない場合は Bot の管理者にお知らせください。", color = "red" }
 lookup_search_empty = { title = "⚠️ 読み込みエラー", text = "再生可能な動画が見つかりませんでした。検索語や URL を変えてお試しください。", color = "yellow" }

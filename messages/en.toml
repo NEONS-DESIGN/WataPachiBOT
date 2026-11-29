@@ -20,6 +20,7 @@ completed = { title = "✅ Finished playing all tracks.", color = "green" }
 [error]
 not_in_voice = { title = "⚠️ Please join a voice channel first.", color = "red" }
 unsupported_url = { title = "⚠️ Load Error", text = "This URL is from an unsupported site, or is not a video or song page. Please specify a YouTube video or song URL.", color = "yellow" }
+soundcloud_unsupported_url = { title = "⚠️ Load Error", text = "This SoundCloud URL is not supported. Please use a track or playlist URL.", color = "yellow" }
 # ?p failures. Causes on the user's side are yellow; causes on the Bot's side are red with a note
 lookup_failed = { title = "⚠️ Load Error", text = "Failed to load.\nThis is a problem on the Bot's side. If it persists, please let the Bot's administrator know.", color = "red" }
 lookup_search_empty = { title = "⚠️ Load Error", text = "No playable videos were found. Please try a different search term or URL.", color = "yellow" }

@@ -33,6 +33,35 @@ const ATTACHMENT_KEY_SEPARATOR: char = '/';
 const BANDCAMP_HOST_SUFFIX: &str = ".bandcamp.com";
 /// Bandcamp の曲のページのパスの先頭。
 const BANDCAMP_TRACK_PATH_PREFIX: &str = "/track/";
+/// SoundCloud の曲とプレイリストのページのホスト (識別子の正規形)。
+pub const SOUNDCLOUD_HOST: &str = "soundcloud.com";
+/// SoundCloud の曲の番号つきの URL (プレイリストの要素) のホスト。
+pub const SOUNDCLOUD_API_HOST: &str = "api-v2.soundcloud.com";
+/// SoundCloud の短縮リンクのホスト。
+pub const SOUNDCLOUD_SHORT_HOST: &str = "on.soundcloud.com";
+/// SoundCloud の限定公開の曲を示すクエリの名前。
+pub const SOUNDCLOUD_SECRET_QUERY: &str = "secret_token";
+/// SoundCloud のページのパスの先頭の区間として、利用者の名前にならない予約語。
+pub const SOUNDCLOUD_RESERVED: [&str; 12] = [
+	"sets",
+	"tracks",
+	"albums",
+	"reposts",
+	"likes",
+	"spotlight",
+	"comments",
+	"stations",
+	"discover",
+	"you",
+	"upload",
+	"search",
+];
+/// SoundCloud の番号つきの曲の URL のパスの先頭の区間。
+pub const SOUNDCLOUD_API_TRACKS_SEGMENT: &str = "tracks";
+/// SoundCloud の限定公開の URL で、パスの最後の区間の接頭辞。
+pub const SOUNDCLOUD_PRIVATE_SEGMENT_PREFIX: &str = "s-";
+/// SoundCloud のページの曲のパスの区間の数 (`/<利用者>/<曲>`)。
+const SOUNDCLOUD_TRACK_SEGMENTS: usize = 2;
 /// 音声と見なす `Content-Type` の接頭辞。
 const AUDIO_TYPE_PREFIXES: [&str; 2] = ["audio/", "video/"];
 /// 音声と見なす `Content-Type` (完全一致)。
@@ -55,6 +84,7 @@ const DISCORD_EXPIRY_RADIX: u32 = 16;
 /// 曲の識別子。形で音源の種類が決まる。
 ///
 /// - YouTube: 動画 ID (`[A-Za-z0-9_-]` の 11 文字)
+/// - SoundCloud: 曲のページの URL、または `api-v2.soundcloud.com/tracks/<番号>` の URL
 /// - Bandcamp: 曲のページの URL
 /// - 添付: `discord:<チャンネル>/<メッセージ>/<添付>`
 /// - 直リンク: 音声ファイルの URL
@@ -65,6 +95,7 @@ pub struct TrackKey(pub String);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TrackKind {
 	YouTube,
+	SoundCloud,
 	Bandcamp,
 	Attachment,
 	Direct,
@@ -99,6 +130,8 @@ impl TrackKey {
 	///
 	/// - 動画 ID の形なら YouTube
 	/// - `discord:` で始まれば添付
+	/// - ホストが `soundcloud.com` で曲のページの形 (2 区間、または 3 区間で 3 つ目が `s-` で始まる)、
+	///   または `api-v2.soundcloud.com` で `/tracks/<数字>` の形なら SoundCloud
 	/// - ホストが `.bandcamp.com` で終わり、パスが `/track/` で始まる URL なら Bandcamp
 	/// - それ以外は直リンク
 	///
@@ -115,6 +148,9 @@ impl TrackKey {
 			return TrackKind::Attachment;
 		}
 		if let Ok(url) = Url::parse(&self.0) {
+			if is_soundcloud_track_url(&url) {
+				return TrackKind::SoundCloud;
+			}
 			let host_matches = url
 				.host_str()
 				.is_some_and(|host| host.to_ascii_lowercase().ends_with(BANDCAMP_HOST_SUFFIX));
@@ -191,16 +227,94 @@ impl TrackKey {
 	/// `tracing::info!(key = %key.log_label(), "解決します");`
 	pub fn log_label(&self) -> Cow<'_, str> {
 		match self.kind() {
-			TrackKind::Direct | TrackKind::Bandcamp => match Url::parse(&self.0) {
-				Ok(mut url) => {
-					url.set_query(None);
-					url.set_fragment(None);
-					Cow::Owned(url.to_string())
+			TrackKind::Direct | TrackKind::Bandcamp | TrackKind::SoundCloud => {
+				match Url::parse(&self.0) {
+					Ok(mut url) => {
+						url.set_query(None);
+						url.set_fragment(None);
+						Cow::Owned(url.to_string())
+					}
+					Err(_) => Cow::Borrowed(&self.0),
 				}
-				Err(_) => Cow::Borrowed(&self.0),
-			},
+			}
 			TrackKind::YouTube | TrackKind::Attachment => Cow::Borrowed(&self.0),
 		}
+	}
+}
+
+/// URL のパスを区間に分ける。末尾の `/` による空の区間は除く。
+///
+/// # 引数
+/// - `url`: 解釈済みの URL
+///
+/// # 戻り値
+/// パスの区間。パスを持てない URL なら空
+///
+/// # 例
+/// `assert_eq!(soundcloud_path_segments(&url), vec!["forss", "flickermood"]);`
+pub fn soundcloud_path_segments(url: &Url) -> Vec<&str> {
+	let mut segments: Vec<&str> = url.path_segments().map_or_else(Vec::new, Iterator::collect);
+	if segments.last().is_some_and(|last| last.is_empty()) {
+		segments.pop();
+	}
+	segments
+}
+
+/// SoundCloud のページのパスの区間が、曲の形か。
+///
+/// - 2 区間 (`<利用者>/<曲>`)、または 3 区間で 3 つ目が `s-` で始まる (限定公開の曲)
+/// - 先頭の区間と 2 つ目の区間が予約語でない
+///
+/// # 引数
+/// - `segments`: パスの区間 (空の区間を含まない)
+///
+/// # 戻り値
+/// 曲のページの形なら true
+///
+/// # 例
+/// `assert!(is_soundcloud_track_segments(&["forss", "flickermood"]));`
+pub fn is_soundcloud_track_segments(segments: &[&str]) -> bool {
+	let shape_ok = match segments.len() {
+		SOUNDCLOUD_TRACK_SEGMENTS => true,
+		3 => segments[2].starts_with(SOUNDCLOUD_PRIVATE_SEGMENT_PREFIX),
+		_ => false,
+	};
+	shape_ok
+		&& segments.iter().take(2).all(|segment| !segment.is_empty())
+		&& !SOUNDCLOUD_RESERVED.contains(&segments[0])
+		&& !SOUNDCLOUD_RESERVED.contains(&segments[1])
+}
+
+/// SoundCloud の番号つきの曲の URL のパスの区間が、`tracks/<数字>` の形か。
+///
+/// # 引数
+/// - `segments`: パスの区間 (空の区間を含まない)
+///
+/// # 戻り値
+/// 形が合えば true
+///
+/// # 例
+/// `assert!(is_soundcloud_api_segments(&["tracks", "1378971022"]));`
+pub fn is_soundcloud_api_segments(segments: &[&str]) -> bool {
+	matches!(segments, [first, id]
+		if *first == SOUNDCLOUD_API_TRACKS_SEGMENT
+			&& !id.is_empty()
+			&& id.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// 曲の識別子の URL が SoundCloud の曲の形か (ホストは小文字の正規形だけを見る)。
+///
+/// # 引数
+/// - `url`: 識別子を解釈した URL
+///
+/// # 戻り値
+/// SoundCloud の曲なら true
+fn is_soundcloud_track_url(url: &Url) -> bool {
+	let segments = soundcloud_path_segments(url);
+	match url.host_str() {
+		Some(SOUNDCLOUD_HOST) => is_soundcloud_track_segments(&segments),
+		Some(SOUNDCLOUD_API_HOST) => is_soundcloud_api_segments(&segments),
+		_ => false,
 	}
 }
 

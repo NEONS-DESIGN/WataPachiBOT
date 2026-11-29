@@ -28,6 +28,28 @@ fn kind_is_decided_by_the_shape() {
 }
 
 #[test]
+fn soundcloud_kind_is_decided_by_the_shape() {
+	for key in [
+		"https://soundcloud.com/forss/flickermood",
+		"https://soundcloud.com/forss/flickermood/s-AbC123",
+		"https://api-v2.soundcloud.com/tracks/1378971022",
+		"https://api-v2.soundcloud.com/tracks/1378971022?secret_token=s-XyZ",
+	] {
+		assert_eq!(TrackKey(key.into()).kind(), TrackKind::SoundCloud, "{key}");
+	}
+	// 曲の形でないものは今までどおり直リンク
+	for key in [
+		"https://soundcloud.com/forss",
+		"https://soundcloud.com/forss/likes",
+		"https://soundcloud.com/leviryan/sets/out-of-spite",
+		"https://api-v2.soundcloud.com/tracks/abc",
+		"https://api-v2.soundcloud.com/users/1",
+	] {
+		assert_eq!(TrackKey(key.into()).kind(), TrackKind::Direct, "{key}");
+	}
+}
+
+#[test]
 fn only_attachments_and_direct_links_are_user_files() {
 	assert!(TrackKind::Attachment.is_user_file());
 	assert!(TrackKind::Direct.is_user_file());

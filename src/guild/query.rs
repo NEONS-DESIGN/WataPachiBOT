@@ -1,14 +1,20 @@
 //! `?p` の引数の分類。
-//! - URL なら YouTube の動画かプレイリストか、Bandcamp の曲かアルバムか、それ以外の直リンクかを見分ける
-//! - YouTube と Bandcamp の知らない形の URL、認証情報つきの URL、長すぎる URL は受け付けない
-//! - 上の 2 つのサイト以外の http(s) の URL は、音声ファイルの直リンクの曲として扱う
+//! - URL なら YouTube の動画かプレイリストか、SoundCloud の曲かプレイリストか、Bandcamp の曲かアルバムか、
+//!   それ以外の直リンクかを見分ける
+//! - YouTube と SoundCloud と Bandcamp の知らない形の URL、認証情報つきの URL、長すぎる URL は受け付けない
+//! - 上の 3 つのサイト以外の http(s) の URL は、音声ファイルの直リンクの曲として扱う
 //! - `watch?v=X&list=Y` は動画 X だけを再生する (プレイリストとして扱わない)
 //! - URL でない文字列は検索語として扱う。囲みと空白を除いて何も残らなければ `Empty` (検索しない)
 //! - 呼び出し: `match query::classify(text) { Query::Track(key) => ..., ... }`
 
 use url::Url;
 
-use crate::domain::{is_video_id, TrackKey};
+use crate::domain::{
+	is_soundcloud_api_segments, is_soundcloud_track_segments, is_video_id,
+	soundcloud_path_segments, TrackKey, SOUNDCLOUD_API_HOST, SOUNDCLOUD_HOST,
+	SOUNDCLOUD_PRIVATE_SEGMENT_PREFIX, SOUNDCLOUD_RESERVED, SOUNDCLOUD_SECRET_QUERY,
+	SOUNDCLOUD_SHORT_HOST,
+};
 
 /// 動画とプレイリストの URL を受け付ける YouTube のホスト (小文字)。
 const YOUTUBE_HOSTS: &[&str] = &[
@@ -38,6 +44,14 @@ const BANDCAMP_TRACK_PREFIX: &str = "/track/";
 const BANDCAMP_ALBUM_PREFIX: &str = "/album/";
 /// Bandcamp の URL を組み立て直すときのスキーム。
 const BANDCAMP_SCHEME: &str = "https";
+/// SoundCloud の URL を組み立て直すときのスキーム。
+const SOUNDCLOUD_SCHEME: &str = "https";
+/// SoundCloud のプレイリストのパスで、利用者の名前の次に来る区間。
+const SOUNDCLOUD_SETS_SEGMENT: &str = "sets";
+/// SoundCloud のプレイリストのパスの区間の数 (`<利用者>/sets/<名前>`)。
+const SOUNDCLOUD_SET_SEGMENTS: usize = 3;
+/// SoundCloud のページのホストに付きうる接頭辞 (小文字)。正規形の `soundcloud.com` に寄せる。
+const SOUNDCLOUD_PAGE_HOST_PREFIXES: [&str; 2] = ["www.", "m."];
 /// 直リンクの URL の長さの上限 (バイト)。`#` 以降を除いた文字列に適用する。Embed の URL の上限に合わせる。
 pub const MAX_DIRECT_URL_LEN: usize = 2048;
 /// 動画のパス。
@@ -50,15 +64,20 @@ const SHORTS_PREFIX: &str = "/shorts/";
 /// `?p` の引数の種類。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Query {
-	/// 曲 1 件 (YouTube の動画、Bandcamp の曲、音声ファイルの直リンク)。
+	/// 曲 1 件 (YouTube の動画、SoundCloud の曲、Bandcamp の曲、音声ファイルの直リンク)。
 	Track(TrackKey),
 	/// プレイリスト。YouTube は `https://www.youtube.com/playlist?list=...` に組み立て直した URL、
-	/// Bandcamp のアルバムは正規化した URL (`https://<アーティスト>.bandcamp.com/album/<識別名>`) を持つ。
+	/// Bandcamp のアルバムは正規化した URL (`https://<アーティスト>.bandcamp.com/album/<識別名>`)、
+	/// SoundCloud のプレイリストは正規化した URL (`https://soundcloud.com/<利用者>/sets/<名前>`) を持つ。
 	Playlist(String),
 	/// 検索語 (前後の空白を除いたもの)。
 	Search(String),
 	/// 受け付けない URL。
 	Unsupported,
+	/// SoundCloud のホストだが、曲でもプレイリストでもない URL。
+	SoundCloudUnsupported,
+	/// SoundCloud の短縮リンク (`https://on.soundcloud.com/<コード>`)。行き先は問い合わせて決める。
+	SoundCloudShortLink(Url),
 	/// 囲みと空白を除くと何も残らない引数 (`<>`、`< >` など)。検索しない。
 	Empty,
 }
@@ -124,12 +143,15 @@ fn starts_with_known_host(lower: &str) -> bool {
 /// - `url`: http または https の URL
 ///
 /// # 戻り値
-/// 曲、プレイリスト、または `Unsupported`。判定は YouTube、Bandcamp、直リンクの順
+/// 曲、プレイリスト、または `Unsupported`。判定は YouTube、SoundCloud、Bandcamp、直リンクの順
 fn classify_url(url: &Url) -> Query {
 	let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
 		return Query::Unsupported;
 	};
 	if !is_youtube_host(&host) {
+		if is_soundcloud_host(&host) {
+			return classify_soundcloud(url, &host);
+		}
 		if is_bandcamp_domain(&host) {
 			return classify_bandcamp(url);
 		}
@@ -166,6 +188,155 @@ fn classify_url(url: &Url) -> Query {
 /// YouTube のホストなら true
 fn is_youtube_host(host: &str) -> bool {
 	host == SHORT_HOST || YOUTUBE_HOSTS.contains(&host)
+}
+
+/// SoundCloud のページのホスト (`soundcloud.com`、`www.`、`m.`) か。
+///
+/// # 引数
+/// - `host`: 小文字にしたホスト名
+///
+/// # 戻り値
+/// 曲とプレイリストのページを持つホストなら true
+fn is_soundcloud_page_host(host: &str) -> bool {
+	host == SOUNDCLOUD_HOST
+		|| SOUNDCLOUD_PAGE_HOST_PREFIXES.iter().any(|prefix| {
+			host.strip_prefix(prefix)
+				.is_some_and(|rest| rest == SOUNDCLOUD_HOST)
+		})
+}
+
+/// SoundCloud のホスト (ページ、番号つきの曲、短縮リンク) か。直リンクと見分けるのに使う。
+///
+/// # 引数
+/// - `host`: 小文字にしたホスト名
+///
+/// # 戻り値
+/// SoundCloud のホストなら true
+fn is_soundcloud_host(host: &str) -> bool {
+	is_soundcloud_page_host(host) || host == SOUNDCLOUD_API_HOST || host == SOUNDCLOUD_SHORT_HOST
+}
+
+/// SoundCloud の曲の URL を、キャッシュの鍵にできる形にそろえる。
+///
+/// - 曲のページの形 (`/<利用者>/<曲>`、限定公開は `/<利用者>/<曲>/s-<トークン>`) は、
+///   `https://soundcloud.com/...` にし、`www.` と `m.` を除き、クエリと `#` 以降を除く (パスの大小は保つ)
+/// - 番号の形 (`api-v2.soundcloud.com/tracks/<数字>`) は、クエリのうち `secret_token` だけを残す
+/// - 利用者や曲の名前が予約語のもの、それ以外の形は None
+///
+/// # 引数
+/// - `url`: 解釈済みの URL
+///
+/// # 戻り値
+/// 曲の鍵。SoundCloud の曲の URL でなければ None
+///
+/// # 呼び出し例
+/// ```
+/// use url::Url;
+/// use watapachi_bot::guild::query::normalize_soundcloud_track;
+/// let url = Url::parse("https://www.soundcloud.com/Forss/flickermood?si=x").unwrap();
+/// let key = normalize_soundcloud_track(&url).map(|k| k.0);
+/// assert_eq!(key.as_deref(), Some("https://soundcloud.com/Forss/flickermood"));
+/// ```
+pub fn normalize_soundcloud_track(url: &Url) -> Option<TrackKey> {
+	let host = url.host_str()?.to_ascii_lowercase();
+	let segments = soundcloud_path_segments(url);
+	if host == SOUNDCLOUD_API_HOST {
+		if !is_soundcloud_api_segments(&segments) {
+			return None;
+		}
+		let mut key = Url::parse(&format!(
+			"{SOUNDCLOUD_SCHEME}://{SOUNDCLOUD_API_HOST}/{}",
+			segments.join("/")
+		))
+		.ok()?;
+		let secret = url
+			.query_pairs()
+			.find(|(name, value)| name == SOUNDCLOUD_SECRET_QUERY && !value.is_empty());
+		if let Some((name, value)) = secret {
+			key.query_pairs_mut().append_pair(&name, &value);
+		}
+		return Some(TrackKey(key.into()));
+	}
+	if !is_soundcloud_page_host(&host) || !is_soundcloud_track_segments(&segments) {
+		return None;
+	}
+	Some(TrackKey(format!(
+		"{SOUNDCLOUD_SCHEME}://{SOUNDCLOUD_HOST}/{}",
+		segments.join("/")
+	)))
+}
+
+/// SoundCloud のプレイリストの URL を、正規の形の文字列にする。
+///
+/// - `/<利用者>/sets/<名前>`、限定公開は `/<利用者>/sets/<名前>/s-<トークン>` の形だけを受ける
+/// - `https://soundcloud.com/...` にし、`www.` と `m.` を除き、クエリと `#` 以降を除く
+/// - 利用者が予約語のもの (`discover/sets/...` など)、それ以外の形は None
+///
+/// # 引数
+/// - `url`: 解釈済みの URL
+///
+/// # 戻り値
+/// 正規の URL。SoundCloud のプレイリストでなければ None
+///
+/// # 呼び出し例
+/// ```
+/// use url::Url;
+/// use watapachi_bot::guild::query::normalize_soundcloud_set;
+/// let url = Url::parse("https://m.soundcloud.com/leviryan/sets/out-of-spite?x=1").unwrap();
+/// let set = normalize_soundcloud_set(&url);
+/// assert_eq!(set.as_deref(), Some("https://soundcloud.com/leviryan/sets/out-of-spite"));
+/// ```
+pub fn normalize_soundcloud_set(url: &Url) -> Option<String> {
+	let host = url.host_str()?.to_ascii_lowercase();
+	if !is_soundcloud_page_host(&host) {
+		return None;
+	}
+	let segments = soundcloud_path_segments(url);
+	let shape_ok = match segments.len() {
+		SOUNDCLOUD_SET_SEGMENTS => true,
+		4 => segments[3].starts_with(SOUNDCLOUD_PRIVATE_SEGMENT_PREFIX),
+		_ => false,
+	};
+	if !shape_ok
+		|| segments[1] != SOUNDCLOUD_SETS_SEGMENT
+		|| segments[0].is_empty()
+		|| segments[2].is_empty()
+		|| SOUNDCLOUD_RESERVED.contains(&segments[0])
+	{
+		return None;
+	}
+	Some(format!(
+		"{SOUNDCLOUD_SCHEME}://{SOUNDCLOUD_HOST}/{}",
+		segments.join("/")
+	))
+}
+
+/// SoundCloud の URL を分類する。
+///
+/// # 引数
+/// - `url`: SoundCloud のホストの URL
+/// - `host`: 小文字にしたホスト名
+///
+/// # 戻り値
+/// 曲なら `Track`、プレイリストなら `Playlist`、`on.soundcloud.com/<コード>` なら `SoundCloudShortLink`、
+/// それ以外 (番号つきの曲の URL を利用者が書いたものを含む) は `SoundCloudUnsupported`
+fn classify_soundcloud(url: &Url, host: &str) -> Query {
+	if host == SOUNDCLOUD_API_HOST {
+		return Query::SoundCloudUnsupported;
+	}
+	if host == SOUNDCLOUD_SHORT_HOST {
+		return match soundcloud_path_segments(url).as_slice() {
+			[code] if !code.is_empty() => Url::parse(&format!(
+				"{SOUNDCLOUD_SCHEME}://{SOUNDCLOUD_SHORT_HOST}/{code}"
+			))
+			.map_or(Query::SoundCloudUnsupported, Query::SoundCloudShortLink),
+			_ => Query::SoundCloudUnsupported,
+		};
+	}
+	if let Some(key) = normalize_soundcloud_track(url) {
+		return Query::Track(key);
+	}
+	normalize_soundcloud_set(url).map_or(Query::SoundCloudUnsupported, Query::Playlist)
 }
 
 /// Bandcamp のドメインのホストか (サブドメインの有無を問わない)。直リンクと見分けるのに使う。
@@ -436,6 +607,97 @@ mod tests {
 		);
 		let bare = Url::parse("https://bandcamp.com/track/x").unwrap();
 		assert_eq!(normalize_bandcamp_track(&bare), None);
+	}
+
+	#[test]
+	fn soundcloud_urls_are_classified() {
+		assert_eq!(
+			classify("https://www.SoundCloud.com/Forss/flickermood?si=x#t=1"),
+			Query::Track(TrackKey("https://soundcloud.com/Forss/flickermood".into()))
+		);
+		assert_eq!(
+			classify("https://soundcloud.com/leviryan/sets/out-of-spite"),
+			Query::Playlist("https://soundcloud.com/leviryan/sets/out-of-spite".into())
+		);
+		assert_eq!(
+			classify("https://m.soundcloud.com/leviryan/sets/out-of-spite/s-Tok?x=1"),
+			Query::Playlist("https://soundcloud.com/leviryan/sets/out-of-spite/s-Tok".into())
+		);
+		for url in [
+			"https://soundcloud.com/forss",
+			"https://soundcloud.com/forss/likes",
+			"https://soundcloud.com/forss/sets",
+			"https://soundcloud.com/discover/sets/charts-top:all-music:de",
+			"https://soundcloud.com/forss/flickermood/extra",
+			"https://api-v2.soundcloud.com/tracks/1",
+			"https://on.soundcloud.com/",
+		] {
+			assert_eq!(classify(url), Query::SoundCloudUnsupported, "{url}");
+		}
+		assert!(matches!(
+			classify("https://on.soundcloud.com/AbCd1?x=1"),
+			Query::SoundCloudShortLink(url) if url.as_str() == "https://on.soundcloud.com/AbCd1"
+		));
+		// 接頭辞の無い文字列は今までどおり検索
+		assert_eq!(
+			classify("soundcloud.com/forss/flickermood"),
+			Query::Search("soundcloud.com/forss/flickermood".into())
+		);
+		// YouTube の判定は変わらない
+		assert!(
+			matches!(classify("https://youtu.be/jNQXAC9IVRw"), Query::Track(k) if k.0 == "jNQXAC9IVRw")
+		);
+	}
+
+	#[test]
+	fn soundcloud_track_keys_are_normalized() {
+		let cases = [
+			(
+				"https://soundcloud.com/forss/flickermood",
+				"https://soundcloud.com/forss/flickermood",
+			),
+			(
+				"https://www.SoundCloud.com/Forss/flickermood?si=x#t=1",
+				"https://soundcloud.com/Forss/flickermood",
+			),
+			(
+				"https://m.soundcloud.com/forss/flickermood",
+				"https://soundcloud.com/forss/flickermood",
+			),
+			(
+				"https://soundcloud.com/forss/flickermood/s-AbC123",
+				"https://soundcloud.com/forss/flickermood/s-AbC123",
+			),
+			(
+				"https://api-v2.soundcloud.com/tracks/1378971022",
+				"https://api-v2.soundcloud.com/tracks/1378971022",
+			),
+			(
+				"https://api-v2.soundcloud.com/tracks/1378971022?secret_token=s-XyZ&x=1",
+				"https://api-v2.soundcloud.com/tracks/1378971022?secret_token=s-XyZ",
+			),
+		];
+		for (input, expected) in cases {
+			let key = normalize_soundcloud_track(&Url::parse(input).unwrap());
+			assert_eq!(
+				key.as_ref().map(|k| k.0.as_str()),
+				Some(expected),
+				"{input}"
+			);
+			assert_eq!(key.unwrap().kind(), crate::domain::TrackKind::SoundCloud);
+		}
+		for input in [
+			"https://soundcloud.com/forss",
+			"https://soundcloud.com/forss/likes",
+			"https://api-v2.soundcloud.com/tracks/abc",
+			"https://example.com/forss/flickermood",
+		] {
+			assert_eq!(
+				normalize_soundcloud_track(&Url::parse(input).unwrap()),
+				None,
+				"{input}"
+			);
+		}
 	}
 
 	#[test]

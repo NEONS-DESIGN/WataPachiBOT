@@ -369,8 +369,12 @@ impl GuildActor {
 		let query = query::classify(text);
 		let rejected = match query {
 			Query::Unsupported => Some(keys::UNSUPPORTED_URL),
+			Query::SoundCloudUnsupported => Some(keys::SOUNDCLOUD_UNSUPPORTED_URL),
 			Query::Empty => Some(keys::LOOKUP_SEARCH_EMPTY),
-			Query::Track(_) | Query::Playlist(_) | Query::Search(_) => None,
+			Query::Track(_)
+			| Query::Playlist(_)
+			| Query::Search(_)
+			| Query::SoundCloudShortLink(_) => None,
 		};
 		if let Some(key) = rejected {
 			self.notify(context.text_channel, plain(key));
@@ -652,7 +656,11 @@ impl GuildActor {
 		let kind = match query {
 			Query::Search(_) => LookupKind::Search,
 			Query::Playlist(_) => LookupKind::Playlist,
-			Query::Track(_) | Query::Unsupported | Query::Empty => LookupKind::Video,
+			Query::Track(_)
+			| Query::Unsupported
+			| Query::SoundCloudUnsupported
+			| Query::SoundCloudShortLink(_)
+			| Query::Empty => LookupKind::Video,
 		};
 		self.pending_lookups += 1;
 		let task_kind = TaskKind::Lookup {
@@ -674,7 +682,10 @@ impl GuildActor {
 					.flat_playlist(&url, playlist_limit)
 					.await
 					.map(|meta| QueryResult::Playlist { url, meta }),
-				Query::Unsupported | Query::Empty => Err(ResolveError::Worker {
+				Query::Unsupported
+				| Query::SoundCloudUnsupported
+				| Query::SoundCloudShortLink(_)
+				| Query::Empty => Err(ResolveError::Worker {
 					code: ResolveErrorCode::UnsupportedUrl,
 					message: String::new(),
 				}),
