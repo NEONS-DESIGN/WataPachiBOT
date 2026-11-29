@@ -127,7 +127,7 @@ mention = { text = "Need help?\nIf so, run the `{prefix}help` command.", color =
 usage_p = "Usage: `{prefix}p <URL or song name>`\nExample: `{prefix}p https://www.youtube.com/watch?v=dQw4w9WgXcQ`, `{prefix}p song name`"
 usage_pnow = "Usage: `{prefix}pnow <number>`\nExample: `{prefix}pnow 3` (plays the 3rd track in the queue right now)"
 usage_clear = "Usage: `{prefix}clear [start] [end]`\nExample: `{prefix}clear` (all), `{prefix}clear 5` (first 5), `{prefix}clear 3 8` (3rd to 8th)"
-usage_vol = "Usage: `{prefix}vol <1-200>`\nExample: `{prefix}vol 50`"
+usage_vol = "Usage: `{prefix}vol <{vol_min}-{vol_max}>`\nExample: `{prefix}vol 50`"
 usage_setting = "Usage:\n`{prefix}setting admin add <member>` / `{prefix}setting admin remove <member>`\n`{prefix}setting limit queue <value>` / `{prefix}setting limit playlist <value>`\n`{prefix}setting autoleave <seconds>`\n`{prefix}setting lang <ja/en>`"
 
 [[help.page_1]]
@@ -179,7 +179,7 @@ name = "{prefix}sh / {prefix}shuffle"
 value = "Shuffles the queue."
 
 [[help.page_2]]
-name = "{prefix}vol / {prefix}volume [1-200]"
+name = "{prefix}vol / {prefix}volume [{vol_min}-{vol_max}]"
 value = "Changes the playback volume and saves the setting."
 
 [[help.page_3]]

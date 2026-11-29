@@ -8,6 +8,7 @@ use twilight_model::channel::message::component::Component;
 use twilight_model::channel::message::Embed;
 use twilight_util::builder::embed::{EmbedBuilder, EmbedFieldBuilder};
 
+use crate::commands::{VOLUME_PERCENT_MAX, VOLUME_PERCENT_MIN};
 use crate::config::{LimitsConfig, UiConfig};
 use crate::db::queue::NewQueueItem;
 use crate::db::{history, queue, DbError, DbHandles};
@@ -55,11 +56,39 @@ const HISTORY_LIST: ListKind = ListKind {
 	empty_key: "error.history_empty",
 };
 
+/// コマンドの使い方 (`help.usage_*`) の文を作る。
+///
+/// - `{prefix}` は `prefix`、`{vol_min}`・`{vol_max}` は `VOLUME_PERCENT_MIN`・`VOLUME_PERCENT_MAX` に置き換える
+///
+/// # 引数
+/// - `messages`: メッセージ表 (返信するサーバーの言語)
+/// - `key`: 使い方のキー (`ParseError::Usage` の `usage`)
+/// - `prefix`: コマンドの接頭辞
+///
+/// # 戻り値
+/// 使い方の文
+///
+/// # 呼び出し例
+/// `let text = usage_text(messages, USAGE_VOL, "?");`
+pub fn usage_text(messages: &Messages, key: &str, prefix: &str) -> String {
+	let vol_min = VOLUME_PERCENT_MIN.to_string();
+	let vol_max = VOLUME_PERCENT_MAX.to_string();
+	messages.render(
+		key,
+		&[
+			("prefix", prefix),
+			("vol_min", vol_min.as_str()),
+			("vol_max", vol_max.as_str()),
+		],
+	)
+}
+
 /// ヘルプの 1 ページを作る。
 ///
 /// - 全 3 ページ。ボタンで前後に移る
 /// - 各コマンドを項目 (名前と説明。横に並べない) にする (旧 Bot と同じ)。25 個を超えた分は付けない
-/// - 項目の `{prefix}` は `prefix`、`{queue_max}`・`{playlist_max}`・`{autoleave_max}` は上限の設定に置き換える
+/// - 項目の `{prefix}` は `prefix`、`{queue_max}`・`{playlist_max}`・`{autoleave_max}` は上限の設定に、
+///   `{vol_min}`・`{vol_max}` は `VOLUME_PERCENT_MIN`・`VOLUME_PERCENT_MAX` に置き換える
 ///
 /// # 引数
 /// - `messages`: メッセージ表
@@ -90,11 +119,15 @@ pub async fn help_page(
 	let queue_max = limits.queue_limit_max.to_string();
 	let playlist_max = limits.playlist_limit_max.to_string();
 	let autoleave_max = limits.alone_timeout_max_secs.to_string();
+	let vol_min = VOLUME_PERCENT_MIN.to_string();
+	let vol_max = VOLUME_PERCENT_MAX.to_string();
 	let args = [
 		("prefix", prefix),
 		("queue_max", queue_max.as_str()),
 		("playlist_max", playlist_max.as_str()),
 		("autoleave_max", autoleave_max.as_str()),
+		("vol_min", vol_min.as_str()),
+		("vol_max", vol_max.as_str()),
 	];
 	let fields = messages.fields(HELP_PAGE_KEYS[index], &args);
 	let mut builder = EmbedBuilder::new()

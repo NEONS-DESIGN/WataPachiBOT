@@ -14,8 +14,9 @@ use actor_env::*;
 use twilight_model::channel::message::component::Component;
 use twilight_model::channel::message::Embed;
 use watapachi_bot::commands::admin::apply_setting;
-use watapachi_bot::commands::info::{help_page, history_page, queue_page, Reply};
-use watapachi_bot::commands::SettingCommand;
+use watapachi_bot::commands::info::{help_page, history_page, queue_page, usage_text, Reply};
+use watapachi_bot::commands::parser::USAGE_VOL;
+use watapachi_bot::commands::{SettingCommand, VOLUME_PERCENT_MAX, VOLUME_PERCENT_MIN};
 use watapachi_bot::db::history;
 use watapachi_bot::db::queue::{self, NewQueueItem};
 use watapachi_bot::db::settings;
@@ -274,6 +275,29 @@ async fn all_help_fields(env: &Env) -> Vec<(String, String, bool)> {
 		);
 	}
 	out
+}
+
+/// 音量の範囲は文面に直書きせず、定数から差し込むこと (日本語と英語の両方)。
+#[tokio::test]
+async fn volume_range_comes_from_constants() {
+	let env = Env::new();
+	let range = format!("{VOLUME_PERCENT_MIN}-{VOLUME_PERCENT_MAX}");
+	let fields = all_help_fields(&env).await;
+	assert!(
+		fields
+			.iter()
+			.any(|(name, _, _)| name == &format!("?vol / ?volume [{range}]")),
+		"ヘルプに音量の範囲が無い"
+	);
+	for file in ["messages/ja.toml", "messages/en.toml"] {
+		let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+		let text = usage_text(&Messages::load(&path).unwrap(), USAGE_VOL, "?");
+		assert!(
+			text.contains(&format!("`?vol <{range}>`")),
+			"{file}: {text}"
+		);
+		assert!(!text.contains('{'), "{file}: 置き換え残し: {text}");
+	}
 }
 
 #[tokio::test]

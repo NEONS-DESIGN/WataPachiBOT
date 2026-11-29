@@ -131,7 +131,7 @@ mention = { text = "助けが必要ですか？\n必要な場合は、`{prefix}h
 usage_p = "使い方: `{prefix}p <URL・曲名>`\n例: `{prefix}p https://www.youtube.com/watch?v=dQw4w9WgXcQ`、`{prefix}p 曲名`"
 usage_pnow = "使い方: `{prefix}pnow <番号>`\n例: `{prefix}pnow 3` (キューの 3 番目の曲を今すぐ再生します)"
 usage_clear = "使い方: `{prefix}clear [開始] [終了]`\n例: `{prefix}clear` (全件)、`{prefix}clear 5` (先頭の 5 件)、`{prefix}clear 3 8` (3 番目から 8 番目)"
-usage_vol = "使い方: `{prefix}vol <1-200>`\n例: `{prefix}vol 50`"
+usage_vol = "使い方: `{prefix}vol <{vol_min}-{vol_max}>`\n例: `{prefix}vol 50`"
 usage_setting = "使い方:\n`{prefix}setting admin add <メンバー>` / `{prefix}setting admin remove <メンバー>`\n`{prefix}setting limit queue <値>` / `{prefix}setting limit playlist <値>`\n`{prefix}setting autoleave <秒>`\n`{prefix}setting lang <ja/en>`"
 
 [[help.page_1]]
@@ -183,7 +183,7 @@ name = "{prefix}sh / {prefix}shuffle"
 value = "キューの中身をシャッフルします。"
 
 [[help.page_2]]
-name = "{prefix}vol / {prefix}volume [1-200]"
+name = "{prefix}vol / {prefix}volume [{vol_min}-{vol_max}]"
 value = "再生音量を変更し、設定を保存します。"
 
 [[help.page_3]]

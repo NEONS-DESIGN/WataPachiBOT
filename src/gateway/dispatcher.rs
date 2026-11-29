@@ -39,7 +39,7 @@ use super::route::{
 	IncomingMessage, Route, SettingAccess, PAGE_BUILD_LIMIT,
 };
 use crate::commands::admin::apply_setting;
-use crate::commands::info::{help_page, history_page, queue_page, Reply};
+use crate::commands::info::{help_page, history_page, queue_page, usage_text, Reply};
 use crate::commands::{ParseError, ParsedCommand, SettingCommand};
 use crate::config::Config;
 use crate::db::{now_secs, settings, DbError, DbHandles};
@@ -416,9 +416,7 @@ impl Dispatcher {
 		match error {
 			ParseError::Usage { usage } => {
 				let prefix = self.config.bot.prefix.as_str();
-				let text = self
-					.messages_for(guild)
-					.render(usage, &[("prefix", prefix)]);
+				let text = usage_text(self.messages_for(guild), usage, prefix);
 				self.reply(
 					guild,
 					channel,
