@@ -322,7 +322,7 @@ impl GuildActor {
 			return;
 		};
 		let notice = self.resume_notice(key, &saved);
-		self.notify(channels.text, notice);
+		self.notify_outcome(channels.text, notice);
 	}
 
 	/// `rate_limited` の待ちが明けた。今の曲が同じで、まだ再生を始めていなければ解決をやり直す。
@@ -492,7 +492,7 @@ impl GuildActor {
 					Ok(()) => keys::KICKED,
 					Err(_) => keys::SAVE_FAILED,
 				};
-				self.notify(channels.text, plain(key));
+				self.notify_outcome(channels.text, plain(key));
 			}
 		}
 	}

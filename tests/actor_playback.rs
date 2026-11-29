@@ -20,8 +20,10 @@ use fake_notifier::Logged::{Edited, Sent};
 use watapachi_bot::audio::backend::{AudioError, AudioEvent};
 use watapachi_bot::db::queue::NewQueueItem;
 use watapachi_bot::db::settings;
-use watapachi_bot::domain::{GuildId, Priority, ResolveError, UserId, VideoId};
-use watapachi_bot::guild::message::{GuildMessage, LookupKind, QueryResult, TickKind};
+use watapachi_bot::domain::{ChannelId, GuildId, Priority, ResolveError, UserId, VideoId};
+use watapachi_bot::guild::message::{
+	GuildCommand, GuildMessage, LookupKind, QueryResult, TickKind,
+};
 use watapachi_bot::guild::notifier::{Card, Notice};
 use watapachi_bot::guild::registry::GuildBusy;
 
@@ -831,6 +833,50 @@ async fn preparing_message_is_replaced_by_now_playing() {
 	assert_eq!(card.video_id, a);
 	assert_eq!(card.title, title(&a));
 	assert_eq!(card.requester, UserId::new(USER));
+}
+
+/// 準備中の間の、別の人のコマンドへの応答 (`?vol`、別のチャンネルからの操作) は準備中のメッセージを置き換えず、
+/// 再生の開始だけが置き換えること。
+#[tokio::test(start_paused = true)]
+async fn replies_during_preparing_do_not_replace_preparing_message() {
+	let env = Env::new();
+	let a = vid('a');
+	env.set_videos(&[&a]);
+	env.resolver.hold(&a);
+
+	env.play(&watch_url(&a));
+	wait_until("解決の開始", || env.resolver.resolve_count(&a) > 0).await;
+	env.send(GuildCommand::SetVolume { percent: 50 });
+	wait_until("音量の応答", || env.has_notice("control.volume")).await;
+	env.send_from(GuildCommand::Pause, Some(ChannelId::new(VOICE + 1)));
+	wait_until("別のチャンネルの応答", || {
+		env.has_notice("error.not_same_channel")
+	})
+	.await;
+	env.resolver.release(&a);
+	wait_until("再生中の通知", || env.has_notice("play.now_playing")).await;
+
+	assert_eq!(
+		env.notifier.log(),
+		vec![
+			Sent {
+				id: 1,
+				key: "play.preparing"
+			},
+			Sent {
+				id: 2,
+				key: "control.volume"
+			},
+			Sent {
+				id: 3,
+				key: "error.not_same_channel"
+			},
+			Edited {
+				target: 1,
+				key: "play.now_playing"
+			}
+		]
+	);
 }
 
 #[tokio::test(start_paused = true)]

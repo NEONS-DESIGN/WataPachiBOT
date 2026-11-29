@@ -360,7 +360,7 @@ impl GuildActor {
 			),
 			(true, _) => titled_text(keys::RESTORED, title),
 		};
-		self.notify(channels.text, notice);
+		self.notify_outcome(channels.text, notice);
 	}
 
 	/// 復元しない曲をキューの先頭へ戻す (セッション中に、今のセッションの曲でない復元が届いたとき)。

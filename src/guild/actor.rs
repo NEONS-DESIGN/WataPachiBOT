@@ -122,11 +122,23 @@ pub(crate) fn spawn(
 	tx
 }
 
+/// 通知のタスクへ渡す 1 件。
+struct QueuedNotice {
+	/// 送り先のテキストチャンネル
+	channel: ChannelId,
+	notice: Notice,
+	/// 同じチャンネルの準備中のメッセージを、この通知で置き換えるか。
+	/// セッションの準備の結果 (再生の開始、準備の失敗) だけが置き換える (`GuildActor::notify_outcome`)
+	replaces_preparing: bool,
+}
+
 /// 通知を順に送る専用のタスクを起動する。アクターが送信口を捨てると、残りを送り切って終わる。
 ///
 /// - `play.preparing` は送り、その場所を準備中のメッセージとして覚える
 /// - `play.slow` は準備中のメッセージを編集する。無いか編集に失敗したら新しく送り、それを準備中のメッセージにする
-/// - それ以外は、同じチャンネルの準備中のメッセージがあれば編集して置き換え、覚えを消す。編集に失敗したら新しく送る
+/// - 準備の結果の通知 (`replaces_preparing`) は、同じチャンネルの準備中のメッセージがあれば編集して置き換え、
+///   覚えを消す。編集に失敗したら新しく送る
+/// - それ以外 (別の人のコマンドへの応答など) は新しく送り、準備中のメッセージは残す
 ///
 /// # 引数
 /// - `notifier`: 通知の送り先
@@ -137,13 +149,18 @@ pub(crate) fn spawn(
 /// # 呼び出し例
 /// ```ignore
 /// let notices = spawn_notice_task(deps.notifier.clone());
-/// notices.send((channel, notice))?;
+/// notices.send(QueuedNotice { channel, notice, replaces_preparing: false })?;
 /// ```
-fn spawn_notice_task(notifier: Arc<dyn Notifier>) -> mpsc::UnboundedSender<(ChannelId, Notice)> {
-	let (tx, mut rx) = mpsc::unbounded_channel::<(ChannelId, Notice)>();
+fn spawn_notice_task(notifier: Arc<dyn Notifier>) -> mpsc::UnboundedSender<QueuedNotice> {
+	let (tx, mut rx) = mpsc::unbounded_channel::<QueuedNotice>();
 	tokio::spawn(async move {
 		let mut preparing: Option<MessageRef> = None;
-		while let Some((channel, notice)) = rx.recv().await {
+		while let Some(QueuedNotice {
+			channel,
+			notice,
+			replaces_preparing,
+		}) = rx.recv().await
+		{
 			match notice.key {
 				keys::PREPARING => {
 					preparing = notifier.send(channel, notice).await;
@@ -157,7 +174,9 @@ fn spawn_notice_task(notifier: Arc<dyn Notifier>) -> mpsc::UnboundedSender<(Chan
 					preparing = notifier.send(channel, notice).await;
 				}
 				_ => {
-					if let Some(target) = preparing.filter(|t| t.channel == channel) {
+					if let Some(target) =
+						preparing.filter(|t| replaces_preparing && t.channel == channel)
+					{
 						preparing = None;
 						if notifier.edit(target, notice.clone()).await {
 							continue;
@@ -273,7 +292,7 @@ struct GuildActor {
 	/// 自分のメールボックスへの送信口。起動した処理と音声バックエンドへ渡す。
 	tx: mpsc::Sender<GuildMessage>,
 	rx: mpsc::Receiver<GuildMessage>,
-	notices: mpsc::UnboundedSender<(ChannelId, Notice)>,
+	notices: mpsc::UnboundedSender<QueuedNotice>,
 	state: PlayerState,
 	voice: Option<Box<dyn VoiceSession>>,
 	/// 再生のセッションの宛先。Idle 以外のときに持つ。
@@ -699,7 +718,7 @@ impl GuildActor {
 			Ok(found) => self.enqueue_found(found, &context).await,
 			Err(error) => {
 				tracing::warn!(guild = self.guild.get(), %error, "?p の問い合わせに失敗しました");
-				self.notify(
+				self.notify_lookup(
 					context.text_channel,
 					plain(lookup_failure_key(&error, kind)),
 				);
@@ -735,7 +754,7 @@ impl GuildActor {
 		// ライブ配信には対応しない (PipeInput の出力を Songbird が読めないため)。キューに入れずに断る
 		if let QueryResult::Video(stream) = &found {
 			if stream.is_live {
-				self.notify(context.text_channel, plain(keys::LIVE_UNSUPPORTED));
+				self.notify_lookup(context.text_channel, plain(keys::LIVE_UNSUPPORTED));
 				return;
 			}
 		}
@@ -758,7 +777,7 @@ impl GuildActor {
 		};
 		let first_item = items.first().cloned();
 		let Some(title) = items.first().map(|item| item.title.clone()) else {
-			self.notify(context.text_channel, plain(keys::PLAYLIST_EMPTY));
+			self.notify_lookup(context.text_channel, plain(keys::PLAYLIST_EMPTY));
 			return;
 		};
 		let limit = self.settings().await.queue_limit;
@@ -770,7 +789,7 @@ impl GuildActor {
 			Ok(result) => result,
 			Err(error) => {
 				tracing::error!(guild = guild.get(), %error, "キューに追加できません");
-				self.notify(context.text_channel, plain(keys::LOOKUP_FAILED));
+				self.notify_lookup(context.text_channel, plain(keys::LOOKUP_FAILED));
 				return;
 			}
 		};
@@ -792,7 +811,9 @@ impl GuildActor {
 			self.spawn_early_resolve(item.video_id.clone());
 		}
 		let notice = if appended.added == 0 {
-			with_args(keys::QUEUE_FULL, [(keys::ARG_LIMIT, limit.to_string())])
+			let notice = with_args(keys::QUEUE_FULL, [(keys::ARG_LIMIT, limit.to_string())]);
+			self.notify_lookup(context.text_channel, notice);
+			return;
 		} else if is_playlist {
 			let (url, name) = playlist.unwrap_or_default();
 			counted(PlaylistCard {
@@ -882,7 +903,7 @@ impl GuildActor {
 						AudioError::Denied(denial) => denial_notice(denial, channels.voice),
 						_ => plain(keys::CONNECT_FAILED),
 					};
-					self.notify(channels.text, notice);
+					self.notify_outcome(channels.text, notice);
 				}
 				// 削除の失敗は leave_and_clear がログに残す。接続の失敗はすでに通知した
 				let _ = self.leave_and_clear().await;
@@ -1277,7 +1298,7 @@ impl GuildActor {
 	/// ```
 	pub(super) fn skip_current(&mut self, key: &'static str, skipped: Option<&CurrentTrack>) {
 		if let (Some(current), Some(channels)) = (skipped, self.channels) {
-			self.notify(channels.text, titled_code(key, &current.item.title));
+			self.notify_outcome(channels.text, titled_code(key, &current.item.title));
 		}
 		self.set_current(None);
 	}
@@ -2129,7 +2150,41 @@ impl GuildActor {
 	/// self.notify(channel, plain(keys::SLOW));
 	/// ```
 	fn notify(&self, channel: ChannelId, notice: Notice) {
-		self.send_notice(channel, notice);
+		self.send_notice(channel, notice, false);
+	}
+
+	/// セッションの準備の結果 (再生の開始、準備の失敗、セッションの終わり) を通知のタスクへ渡す。待たない。
+	///
+	/// - 同じチャンネルに準備中のメッセージがあれば、それを編集してこの通知に置き換える
+	///   (`notify` の通知は置き換えない。別の人のコマンドへの応答で準備中のメッセージを書き換えないため)
+	///
+	/// # 引数
+	/// - `channel`: 送り先のテキストチャンネル
+	/// - `notice`: 通知
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// self.notify_outcome(channels.text, notice);
+	/// ```
+	pub(super) fn notify_outcome(&self, channel: ChannelId, notice: Notice) {
+		self.send_notice(channel, notice, true);
+	}
+
+	/// `?p` の問い合わせの失敗 (キューへ入らなかった) を通知する。
+	///
+	/// - 今の曲が無ければ (セッションの最初の曲の準備の失敗)、準備の結果として準備中のメッセージを置き換える
+	/// - 今の曲があれば (再生中や準備中に別の `?p` が失敗した)、置き換えずに新しく送る
+	///
+	/// # 引数
+	/// - `channel`: 送り先のテキストチャンネル
+	/// - `notice`: 通知
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// self.notify_lookup(context.text_channel, plain(keys::LOOKUP_FAILED));
+	/// ```
+	fn notify_lookup(&self, channel: ChannelId, notice: Notice) {
+		self.send_notice(channel, notice, self.current.is_none());
 	}
 
 	/// 接頭辞を差し込んだ案内を作る。保存 (`saved`) に失敗していれば代わりに `error.save_failed`。
@@ -2157,18 +2212,24 @@ impl GuildActor {
 		}
 	}
 
-	/// 通知を通知のタスクへ渡す。`notify` の本体。
+	/// 通知を通知のタスクへ渡す。`notify` と `notify_outcome` の本体。
 	///
 	/// # 引数
 	/// - `channel`: 送り先のテキストチャンネル
 	/// - `notice`: 通知
+	/// - `replaces_preparing`: 同じチャンネルの準備中のメッセージを置き換えるか
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// self.send_notice(channel, notice);
+	/// self.send_notice(channel, notice, false);
 	/// ```
-	fn send_notice(&self, channel: ChannelId, notice: Notice) {
-		if self.notices.send((channel, notice)).is_err() {
+	fn send_notice(&self, channel: ChannelId, notice: Notice, replaces_preparing: bool) {
+		let queued = QueuedNotice {
+			channel,
+			notice,
+			replaces_preparing,
+		};
+		if self.notices.send(queued).is_err() {
 			tracing::warn!(
 				guild = self.guild.get(),
 				"通知のタスクが終了しているため通知を捨てます"
