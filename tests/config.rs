@@ -696,3 +696,109 @@ fn empty_activity_name_is_rejected() {
 		other => panic!("unexpected: {other:?}"),
 	}
 }
+
+/// 例の設定から、`[節]` の節ごと (次の節の手前まで) と、`key = ` で始まる行を取り除いた文字列を返す。
+///
+/// # 例
+/// `let text = without_section_and_keys("[direct]", &["message_url"]);`
+fn without_section_and_keys(section: &str, keys: &[&str]) -> String {
+	let mut in_section = false;
+	let mut out = String::new();
+	for line in example_text().lines() {
+		if line.starts_with('[') {
+			in_section = line.trim() == section;
+		}
+		let is_key = keys.iter().any(|k| line.starts_with(&format!("{k} = ")));
+		if !in_section && !is_key {
+			out.push_str(line);
+			out.push('\n');
+		}
+	}
+	out
+}
+
+/// 例の設定の `[節]` の中に、`key = value` の行を足した文字列を返す (その節が無ければ末尾に作る)。
+fn with_key_in_section(section: &str, key: &str, value: &str) -> String {
+	let example = example_text();
+	let prefix = format!("{key} = ");
+	let mut out = String::new();
+	let mut found = false;
+	for line in example.lines() {
+		if line.starts_with(&prefix) {
+			continue;
+		}
+		out.push_str(line);
+		out.push('\n');
+		if line.trim() == section {
+			out.push_str(&format!("{key} = {value}\n"));
+			found = true;
+		}
+	}
+	if !found {
+		out.push_str(&format!("\n{section}\n{key} = {value}\n"));
+	}
+	out
+}
+
+#[test]
+fn direct_section_and_message_url_have_defaults_when_omitted() {
+	// 前の版の config.toml ([direct] と ui.message_url が無い) も読める
+	let config = load_text(&without_section_and_keys("[direct]", &["message_url"])).unwrap();
+	assert!(config.direct.enabled);
+	assert_eq!(config.direct.max_redirects, 5);
+	assert_eq!(config.direct.probe_timeout_secs, 10);
+	assert_eq!(config.direct.discord_fetch_timeout_secs, 5);
+	assert_eq!(
+		config.ui.message_url,
+		"https://discord.com/channels/{guild}/{channel}/{message}"
+	);
+}
+
+#[test]
+fn direct_section_can_be_partial() {
+	// 節の中の一部の項目だけを書いても、残りは既定値になる
+	let text = without_section_and_keys("[direct]", &[])
+		+ "
+[direct]
+enabled = false
+";
+	let config = load_text(&text).unwrap();
+	assert!(!config.direct.enabled);
+	assert_eq!(config.direct.max_redirects, 5);
+}
+
+#[test]
+fn message_url_needs_all_placeholders() {
+	for bad in [
+		"https://discord.com/channels/{guild}/{channel}",
+		"https://discord.com/channels/{guild}/{message}",
+		"https://discord.com/channels/{channel}/{message}",
+	] {
+		let text = replace_line("message_url", format!("\"{bad}\""));
+		assert_eq!(
+			invalid_key(&text).as_deref(),
+			Some("ui.message_url"),
+			"{bad}"
+		);
+	}
+}
+
+#[test]
+fn direct_timeouts_and_redirects_are_bounded() {
+	let zero = with_key_in_section("[direct]", "probe_timeout_secs", "0");
+	assert_eq!(
+		invalid_key(&zero).as_deref(),
+		Some("direct.probe_timeout_secs")
+	);
+	let zero = with_key_in_section("[direct]", "discord_fetch_timeout_secs", "0");
+	assert_eq!(
+		invalid_key(&zero).as_deref(),
+		Some("direct.discord_fetch_timeout_secs")
+	);
+	let many = with_key_in_section("[direct]", "max_redirects", "21");
+	assert_eq!(invalid_key(&many).as_deref(), Some("direct.max_redirects"));
+	let max = with_key_in_section("[direct]", "max_redirects", "20");
+	assert_eq!(invalid_key(&max), None);
+	let none = with_key_in_section("[direct]", "max_redirects", "0");
+	assert_eq!(invalid_key(&none), None);
+}

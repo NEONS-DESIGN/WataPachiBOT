@@ -18,6 +18,7 @@ rate_limited = { title = "⏳ 待機中", text = "YouTube の利用制限のた�
 pipe_fallback = { title = "🔄 再生方式の切り替え", text = "再生に問題が発生したため、別の方式で最初から再生し直します: {title}", color = "yellow" }
 restored = { title = "▶️ 再生の復元", text = "再起動の前の続きから再生します: {title}", color = "green" }
 restored_paused = { title = "⏸️ 再生の復元", text = "再起動の前の曲を一時停止の状態で復元しました。{prefix}resume で再開できます: {title}", color = "yellow" }
+attachment_no_history = { title = "⚠️ 通知", text = "BOT にこのチャンネルの「メッセージ履歴を読む」権限が無いため、添付ファイルの曲は約 24 時間後から再生できなくなります。長く使う場合は権限を付けてください。", color = "yellow" }
 completed = { title = "✅ 全てのトラックの再生が終了しました。", color = "green" }
 
 [error]
@@ -38,6 +39,16 @@ live_unsupported = { title = "⚠️ 読み込みエラー", text = "ライブ�
 # 再生の直前に取得できず飛ばした曲
 track_skipped = { title = "⚠️ スキップ", text = "`{title}` の読み込みに失敗したためスキップします。", color = "red" }
 video_private = { title = "⚠️ スキップ", text = "`{title}` の読み込みに失敗したためスキップします。\n非公開の動画のため再生できません。", color = "yellow" }
+# 添付と音声ファイルの URL。?p の受け付けで断る
+attachment_not_audio = { title = "⚠️ 読み込みエラー", text = "添付ファイルに音声が見つかりませんでした。音声ファイル (mp3・m4a・ogg・wav・flac など) を添付してください。", color = "yellow" }
+direct_not_audio = { title = "⚠️ 読み込みエラー", text = "その URL は音声ファイルではありません。音声ファイルへの直接の URL を指定してください。", color = "yellow" }
+direct_no_range = { title = "⚠️ 読み込みエラー", text = "そのサーバーは部分的な取得 (Range) に対応していないため再生できません。", color = "yellow" }
+direct_blocked = { title = "⚠️ 読み込みエラー", text = "その URL は安全のため読み込めません。", color = "yellow" }
+direct_disabled = { title = "⚠️ 読み込みエラー", text = "音声ファイルの URL の再生は無効になっています。", color = "yellow" }
+# 添付と音声ファイルの URL。再生の直前に取得できず飛ばした曲
+attachment_gone = { title = "⚠️ スキップ", text = "`{title}` の読み込みに失敗したためスキップします。\n添付ファイルが削除されたか、元のメッセージが見つかりません。", color = "yellow" }
+attachment_expired_no_permission = { title = "⚠️ スキップ", text = "`{title}` の読み込みに失敗したためスキップします。\n添付ファイルの期限が切れ、BOT に「メッセージ履歴を読む」権限が無いため取り直せませんでした。", color = "yellow" }
+direct_skipped = { title = "⚠️ スキップ", text = "`{title}` の読み込みに失敗したためスキップします。\n音声ファイルを取得できませんでした。URL が有効か確認してください。", color = "yellow" }
 video_not_found = { title = "⚠️ スキップ", text = "`{title}` の読み込みに失敗したためスキップします。\n動画が見つかりませんでした。削除・非公開になっていないか、URL が正しいか確認してください。", color = "yellow" }
 video_geo_blocked = { title = "⚠️ スキップ", text = "`{title}` の読み込みに失敗したためスキップします。\n地域制限により、この動画は再生できません。", color = "yellow" }
 video_age_restricted = { title = "⚠️ スキップ", text = "`{title}` の読み込みに失敗したためスキップします。\n年齢制限のある動画のため再生できません。", color = "yellow" }
@@ -128,7 +139,7 @@ title_1 = "📖 コマンドヘルプ #1 (再生・基本操作)"
 title_2 = "📖 コマンドヘルプ #2 (キュー・音量・履歴)"
 title_3 = "📖 コマンドヘルプ #3 (BOT管理・設定)"
 mention = { text = "助けが必要ですか？\n必要な場合は、`{prefix}help` コマンドを実行してください。", color = "green" }
-usage_p = "使い方: `{prefix}p <URL・曲名>`\n例: `{prefix}p https://www.youtube.com/watch?v=dQw4w9WgXcQ`、`{prefix}p 曲名`"
+usage_p = "使い方: `{prefix}p <URL・曲名>`\n例: `{prefix}p https://www.youtube.com/watch?v=dQw4w9WgXcQ`、`{prefix}p 曲名`\nBandcamp の曲・アルバムの URL や音声ファイルの URL も指定できます。音声ファイルを添付して `{prefix}p` だけを送ると、添付の曲を再生します。"
 usage_pnow = "使い方: `{prefix}pnow <番号>`\n例: `{prefix}pnow 3` (キューの 3 番目の曲を今すぐ再生します)"
 usage_clear = "使い方: `{prefix}clear [開始] [終了]`\n例: `{prefix}clear` (全件)、`{prefix}clear 5` (先頭の 5 件)、`{prefix}clear 3 8` (3 番目から 8 番目)"
 usage_vol = "使い方: `{prefix}vol <{vol_min}-{vol_max}>`\n例: `{prefix}vol 50`"
@@ -140,7 +151,7 @@ value = "このヘルプ画面を表示します。"
 
 [[help.page_1]]
 name = "{prefix}p / {prefix}play [URL・タイトル]"
-value = "音楽を再生します（YouTube の動画・プレイリストの URL と、曲名の検索に対応）。"
+value = "音楽を再生します（YouTube の動画・プレイリストの URL と、曲名の検索、Bandcamp の曲・アルバムの URL、音声ファイルの URL に対応）。音声ファイルを添付して引数なしで実行すると、添付の曲を再生します。"
 
 [[help.page_1]]
 name = "{prefix}pause / {prefix}ps"

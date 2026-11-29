@@ -14,6 +14,7 @@ rate_limited = { title = "⏳ Waiting", text = "YouTube is rate limiting request
 pipe_fallback = { title = "🔄 Switching Playback Method", text = "A playback problem occurred, so the track will restart from the beginning using another method: {title}", color = "yellow" }
 restored = { title = "▶️ Playback Restored", text = "Resuming from where playback stopped before the restart: {title}", color = "green" }
 restored_paused = { title = "⏸️ Playback Restored", text = "Restored the track from before the restart in a paused state. Use {prefix}resume to continue: {title}", color = "yellow" }
+attachment_no_history = { title = "⚠️ Notice", text = "The bot lacks the \"Read Message History\" permission in this channel, so attached tracks will stop being playable after about 24 hours. Grant the permission if you plan to keep them queued.", color = "yellow" }
 completed = { title = "✅ Finished playing all tracks.", color = "green" }
 
 [error]
@@ -34,6 +35,16 @@ live_unsupported = { title = "⚠️ Load Error", text = "Live streams are not s
 # Tracks skipped because they could not be fetched just before playback
 track_skipped = { title = "⚠️ Skipped", text = "Failed to load `{title}`, so it was skipped.", color = "red" }
 video_private = { title = "⚠️ Skipped", text = "Failed to load `{title}`, so it was skipped.\nThis video is private and cannot be played.", color = "yellow" }
+# Attachments and audio file URLs. Refused when ?p is received
+attachment_not_audio = { title = "⚠️ Load Error", text = "No audio was found in the attachment. Please attach an audio file (mp3, m4a, ogg, wav, flac, etc.).", color = "yellow" }
+direct_not_audio = { title = "⚠️ Load Error", text = "That URL is not an audio file. Please specify a direct URL to an audio file.", color = "yellow" }
+direct_no_range = { title = "⚠️ Load Error", text = "That server does not support partial requests (Range), so it cannot be played.", color = "yellow" }
+direct_blocked = { title = "⚠️ Load Error", text = "That URL cannot be loaded for safety reasons.", color = "yellow" }
+direct_disabled = { title = "⚠️ Load Error", text = "Playing audio file URLs is disabled.", color = "yellow" }
+# Attachments and audio file URLs. Tracks skipped because they could not be fetched just before playback
+attachment_gone = { title = "⚠️ Skipped", text = "Failed to load `{title}`, so it was skipped.\nThe attachment was deleted, or the original message could not be found.", color = "yellow" }
+attachment_expired_no_permission = { title = "⚠️ Skipped", text = "Failed to load `{title}`, so it was skipped.\nThe attachment link expired, and the bot lacks the \"Read Message History\" permission needed to refresh it.", color = "yellow" }
+direct_skipped = { title = "⚠️ Skipped", text = "Failed to load `{title}`, so it was skipped.\nThe audio file could not be fetched. Please check that the URL is still valid.", color = "yellow" }
 video_not_found = { title = "⚠️ Skipped", text = "Failed to load `{title}`, so it was skipped.\nThe video was not found. Please check that it has not been deleted or made private, and that the URL is correct.", color = "yellow" }
 video_geo_blocked = { title = "⚠️ Skipped", text = "Failed to load `{title}`, so it was skipped.\nThis video is not available in this region.", color = "yellow" }
 video_age_restricted = { title = "⚠️ Skipped", text = "Failed to load `{title}`, so it was skipped.\nThis video is age-restricted and cannot be played.", color = "yellow" }
@@ -124,7 +135,7 @@ title_1 = "📖 Command Help #1 (Playback & Basics)"
 title_2 = "📖 Command Help #2 (Queue, Volume & History)"
 title_3 = "📖 Command Help #3 (Bot Admin & Settings)"
 mention = { text = "Need help?\nIf so, run the `{prefix}help` command.", color = "green" }
-usage_p = "Usage: `{prefix}p <URL or song name>`\nExample: `{prefix}p https://www.youtube.com/watch?v=dQw4w9WgXcQ`, `{prefix}p song name`"
+usage_p = "Usage: `{prefix}p <URL or song name>`\nExample: `{prefix}p https://www.youtube.com/watch?v=dQw4w9WgXcQ`, `{prefix}p song name`\nBandcamp track and album URLs and audio file URLs also work. Send just `{prefix}p` with an audio file attached to play the attachment."
 usage_pnow = "Usage: `{prefix}pnow <number>`\nExample: `{prefix}pnow 3` (plays the 3rd track in the queue right now)"
 usage_clear = "Usage: `{prefix}clear [start] [end]`\nExample: `{prefix}clear` (all), `{prefix}clear 5` (first 5), `{prefix}clear 3 8` (3rd to 8th)"
 usage_vol = "Usage: `{prefix}vol <{vol_min}-{vol_max}>`\nExample: `{prefix}vol 50`"
@@ -136,7 +147,7 @@ value = "Shows this help screen."
 
 [[help.page_1]]
 name = "{prefix}p / {prefix}play [URL or title]"
-value = "Plays music (supports YouTube video and playlist URLs, and searching by song name)."
+value = "Plays music (supports YouTube video and playlist URLs, searching by song name, Bandcamp track and album URLs, and audio file URLs). Run it with no argument while attaching an audio file to play the attachment."
 
 [[help.page_1]]
 name = "{prefix}pause / {prefix}ps"

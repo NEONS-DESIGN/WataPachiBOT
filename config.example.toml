@@ -105,6 +105,14 @@ pagination_timeout_secs = 120  # ページ送りのボタンを受け付ける�
 user_avatar_url = "https://cdn.discordapp.com/avatars/{user}/{hash}.png"  # カードのフッターのアイコン
 member_avatar_url = "https://cdn.discordapp.com/guilds/{guild}/users/{user}/avatars/{hash}.png"
 default_avatar_url = "https://cdn.discordapp.com/embed/avatars/{index}.png"  # {index} は (ユーザー ID >> 22) % 6
+message_url = "https://discord.com/channels/{guild}/{channel}/{message}"  # 省略できる。添付の曲の元のメッセージへのリンク
+
+# 添付ファイルと音声ファイルの URL の再生。節ごと省略できる (省略時は下の値)
+[direct]
+enabled = true  # false にすると音声ファイルの URL の再生を断る (添付と YouTube は影響しない)
+max_redirects = 5  # 追うリダイレクトの上限回数 (0〜20)
+probe_timeout_secs = 10  # URL の種類と Range の対応を確かめる通信の上限
+discord_fetch_timeout_secs = 5  # 添付のメッセージを Discord から取り直す通信の上限
 
 [gateway]
 ready_wait_secs = 30  # Ready の後、全ギルドの情報を待つ上限。過ぎたら復元とコマンドの受付を始める

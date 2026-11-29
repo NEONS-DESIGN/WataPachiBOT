@@ -116,6 +116,47 @@ fn default_lang() -> Lang {
 	Lang::Ja
 }
 
+/// `ui.message_url` の既定値 (Discord のメッセージへのリンク)。
+pub const DEFAULT_MESSAGE_URL: &str = "https://discord.com/channels/{guild}/{channel}/{message}";
+/// `ui.message_url` に必ず含める置き換えの部分。
+const MESSAGE_URL_PLACEHOLDERS: [&str; 3] = ["{guild}", "{channel}", "{message}"];
+
+/// serde の既定値。`DEFAULT_MESSAGE_URL` を返す。
+fn default_message_url() -> String {
+	DEFAULT_MESSAGE_URL.to_owned()
+}
+
+/// `direct.enabled` の省略時の値。
+pub const DEFAULT_DIRECT_ENABLED: bool = true;
+/// `direct.max_redirects` の省略時の値。
+pub const DEFAULT_MAX_REDIRECTS: u32 = 5;
+/// `direct.max_redirects` の上限。誤設定でリダイレクトを延々と追わないようにする
+pub const MAX_REDIRECTS_LIMIT: u32 = 20;
+/// `direct.probe_timeout_secs` の省略時の値 (秒)。
+pub const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 10;
+/// `direct.discord_fetch_timeout_secs` の省略時の値 (秒)。
+pub const DEFAULT_DISCORD_FETCH_TIMEOUT_SECS: u64 = 5;
+
+/// serde の既定値。`DEFAULT_DIRECT_ENABLED` を返す。
+fn default_direct_enabled() -> bool {
+	DEFAULT_DIRECT_ENABLED
+}
+
+/// serde の既定値。`DEFAULT_MAX_REDIRECTS` を返す。
+fn default_max_redirects() -> u32 {
+	DEFAULT_MAX_REDIRECTS
+}
+
+/// serde の既定値。`DEFAULT_PROBE_TIMEOUT_SECS` を返す。
+fn default_probe_timeout() -> u64 {
+	DEFAULT_PROBE_TIMEOUT_SECS
+}
+
+/// serde の既定値。`DEFAULT_DISCORD_FETCH_TIMEOUT_SECS` を返す。
+fn default_discord_fetch_timeout() -> u64 {
+	DEFAULT_DISCORD_FETCH_TIMEOUT_SECS
+}
+
 /// 設定全体。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -135,6 +176,39 @@ pub struct Config {
 	pub restore: RestoreConfig,
 	pub ui: UiConfig,
 	pub gateway: GatewayConfig,
+	/// 添付ファイルと音声ファイルの URL の再生。節ごと省略できる
+	#[serde(default)]
+	pub direct: DirectConfig,
+}
+
+/// `[direct]` 添付ファイルと音声ファイルの直リンクの再生。すべての項目を省略できる。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectConfig {
+	/// 音声ファイルの URL の再生を受け付けるか。false なら `error.direct_disabled` で断る
+	#[serde(default = "default_direct_enabled")]
+	pub enabled: bool,
+	/// 直リンクで追うリダイレクトの上限回数 (0 以上 `MAX_REDIRECTS_LIMIT` 以下)
+	#[serde(default = "default_max_redirects")]
+	pub max_redirects: u32,
+	/// 直リンクの種類と Range の対応を確かめる通信の上限 (秒)
+	#[serde(default = "default_probe_timeout")]
+	pub probe_timeout_secs: u64,
+	/// 添付のメッセージを Discord から取り直す通信の上限 (秒)
+	#[serde(default = "default_discord_fetch_timeout")]
+	pub discord_fetch_timeout_secs: u64,
+}
+
+impl Default for DirectConfig {
+	/// 各項目を省略したときの値で作る。
+	fn default() -> Self {
+		Self {
+			enabled: DEFAULT_DIRECT_ENABLED,
+			max_redirects: DEFAULT_MAX_REDIRECTS,
+			probe_timeout_secs: DEFAULT_PROBE_TIMEOUT_SECS,
+			discord_fetch_timeout_secs: DEFAULT_DISCORD_FETCH_TIMEOUT_SECS,
+		}
+	}
 }
 
 /// `[bot]` コマンドの接頭辞とログ。
@@ -341,6 +415,9 @@ pub struct UiConfig {
 	/// 既定のアバターの URL の雛形。`{index}` を置き換える。省略時は既定値
 	#[serde(default = "default_default_avatar_url")]
 	pub default_avatar_url: String,
+	/// 添付のメッセージへのリンクの雛形。`{guild}`、`{channel}`、`{message}` を置き換える。省略時は既定値
+	#[serde(default = "default_message_url")]
+	pub message_url: String,
 }
 
 /// `[gateway]` Discord の Gateway の受信。
@@ -639,6 +716,26 @@ impl Config {
 			"{id} を含む URL の雛形",
 		)?;
 		check_secs(ui.pagination_timeout_secs, 1, "ui.pagination_timeout_secs")?;
+		check(
+			MESSAGE_URL_PLACEHOLDERS
+				.iter()
+				.all(|p| ui.message_url.contains(p)),
+			"ui.message_url",
+			"{guild}・{channel}・{message} をすべて含む URL の雛形",
+		)?;
+
+		let d = &self.direct;
+		check_secs(d.probe_timeout_secs, 1, "direct.probe_timeout_secs")?;
+		check_secs(
+			d.discord_fetch_timeout_secs,
+			1,
+			"direct.discord_fetch_timeout_secs",
+		)?;
+		check(
+			d.max_redirects <= MAX_REDIRECTS_LIMIT,
+			"direct.max_redirects",
+			&format!("0 以上 {MAX_REDIRECTS_LIMIT} 以下"),
+		)?;
 
 		let g = &self.gateway;
 		check_secs(g.ready_wait_secs, 1, "gateway.ready_wait_secs")?;
