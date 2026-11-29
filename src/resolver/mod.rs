@@ -57,15 +57,43 @@ pub trait Resolver: Send + Sync {
 	/// - `format_id`: Some なら同じ形式に固定する
 	///
 	/// # 戻り値
-	/// 新しい解決結果。キャッシュも更新する
+	/// 新しい解決結果。キャッシュも更新する (SoundCloud の HLS の解決結果はキャッシュに書かない)
 	///
 	/// # エラー
 	/// `resolve` と同じ
+	///
+	/// # 例
+	/// `let fresh = resolver.refresh(&key, Some("251")).await?;`
 	async fn refresh(
 		&self,
 		key: &TrackKey,
 		format_id: Option<&str>,
 	) -> Result<ResolvedStream, ResolveError>;
+
+	/// キャッシュを使わずに取り直す。SoundCloud の断片の目録は作らない。PipeInput で流し直す前の取り直しに使う。
+	///
+	/// - 既定の実装は `refresh` へ委ねる。目録を作るのは `RoutingResolver` の SoundCloud の曲だけなので、
+	///   それ以外の音源は `refresh` と同じ結果になる
+	///
+	/// # 引数
+	/// - `key`: 曲の識別子
+	/// - `format_id`: Some なら同じ形式に固定する
+	///
+	/// # 戻り値
+	/// 新しい解決結果。SoundCloud の曲では `hls` は None
+	///
+	/// # エラー
+	/// `refresh` と同じ (目録の作成の失敗は起きない)
+	///
+	/// # 例
+	/// `let fresh = resolver.refresh_without_index(&key, Some("hls_aac_160k")).await?;`
+	async fn refresh_without_index(
+		&self,
+		key: &TrackKey,
+		format_id: Option<&str>,
+	) -> Result<ResolvedStream, ResolveError> {
+		self.refresh(key, format_id).await
+	}
 
 	/// 検索語から先頭の 1 件を得る。
 	///

@@ -68,6 +68,8 @@ pub const SOUNDCLOUD_API_TRACKS_SEGMENT: &str = "tracks";
 pub const SOUNDCLOUD_PRIVATE_SEGMENT_PREFIX: &str = "s-";
 /// SoundCloud のページの曲のパスの区間の数 (`/<利用者>/<曲>`)。
 const SOUNDCLOUD_TRACK_SEGMENTS: usize = 2;
+/// SoundCloud の限定公開の曲のパスの区間の数 (`/<利用者>/<曲>/s-<トークン>`)。
+const SOUNDCLOUD_PRIVATE_TRACK_SEGMENTS: usize = SOUNDCLOUD_TRACK_SEGMENTS + 1;
 /// 音声と見なす `Content-Type` の接頭辞。
 const AUDIO_TYPE_PREFIXES: [&str; 2] = ["audio/", "video/"];
 /// 音声と見なす `Content-Type` (完全一致)。
@@ -322,13 +324,16 @@ pub fn is_soundcloud_private_segment(segment: &str) -> bool {
 pub fn is_soundcloud_track_segments(segments: &[&str]) -> bool {
 	let shape_ok = match segments.len() {
 		SOUNDCLOUD_TRACK_SEGMENTS => true,
-		3 => is_soundcloud_private_segment(segments[2]),
+		SOUNDCLOUD_PRIVATE_TRACK_SEGMENTS => {
+			is_soundcloud_private_segment(segments[SOUNDCLOUD_TRACK_SEGMENTS])
+		}
 		_ => false,
 	};
+	// 利用者と曲の名前の区間 (限定公開の区間の前まで)
 	shape_ok
 		&& segments
 			.iter()
-			.take(2)
+			.take(SOUNDCLOUD_TRACK_SEGMENTS)
 			.all(|segment| is_soundcloud_name(segment))
 		&& !SOUNDCLOUD_RESERVED.contains(&segments[0])
 		&& !SOUNDCLOUD_RESERVED.contains(&segments[1])

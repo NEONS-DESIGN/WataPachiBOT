@@ -3,8 +3,10 @@
 //! - 解決はワーカー (`CachedResolver`) に任せ、`protocol` が `m3u8_native` (HLS) なら、同じ解決の中で
 //!   一覧を取って断片の目録 (`HlsIndex`) を作り、`ResolvedStream::hls` に付ける。全長 (`filesize`) は目録の全長にする
 //! - 進んだ取得の MP3 (`https`) や他のプロトコルは目録を作らずにそのまま返す
-//! - 目録の失敗は `HlsError::to_resolve_error` で解決の失敗に直す。想定の形から外れた (`UnexpectedShape`) ときだけは
-//!   失敗にせず、目録の無い解決結果を返す (PipeInput で流れる。シークはできない)
+//! - 目録の失敗は `HlsError::to_resolve_error` で解決の失敗に直す。想定の形から外れた (`UnexpectedShape`) ときと、
+//!   初期化の断片が無い (`MissingMap`。Opus の HLS など) ときは失敗にせず、目録の無い解決結果を返す
+//!   (PipeInput で流れる。シークはできない)
+//! - PipeInput で流し直す前の取り直し (`refresh_without_index`) は目録を作らない
 //! - 目録を作る時間は、ワーカーの解決の上限とは別に `soundcloud.index_timeout_secs` で打ち切る (一覧の取得を含む)
 //! - `soundcloud.enabled = false` なら、ワーカーにもネットワークにも触れずに `SoundCloudDisabled` を返す
 //! - 短縮リンク (`on.soundcloud.com`) は 1 回だけ要求を送り、転送の先 (`Location`) を `query::classify` にかける。
@@ -74,6 +76,27 @@ fn coded(code: ResolveErrorCode, message: &str) -> ResolveError {
 	ResolveError::Worker {
 		code,
 		message: message.to_owned(),
+	}
+}
+
+/// 目録の作成の失敗を、SoundCloud の解決の失敗に直す。目録なしで流すものは None を返す。
+///
+/// - `UnexpectedShape` (`HlsError::to_resolve_error` が None) と `MissingMap` は目録なし (PipeInput で流す)。
+///   `MissingMap` は初期化の断片を持たない一覧 (Opus の HLS など) で、PipeInput なら再生できる
+/// - それ以外は `HlsError::to_resolve_error` の対応
+///
+/// # 引数
+/// - `error`: 一覧の取得か目録の組み立ての失敗
+///
+/// # 戻り値
+/// 解決の失敗。目録なしで流すなら None
+///
+/// # 例
+/// `assert!(index_failure_to_resolve_error(&HlsError::MissingMap).is_none());`
+fn index_failure_to_resolve_error(error: &HlsError) -> Option<ResolveError> {
+	match error {
+		HlsError::MissingMap => None,
+		other => other.to_resolve_error(),
 	}
 }
 
@@ -353,7 +376,7 @@ impl SoundCloudResolver {
 	/// 解決結果。HLS で目録を作れたら `hls` が Some で、`filesize` は目録の全長
 	///
 	/// # エラー
-	/// 無効なら `SoundCloudDisabled`。ワーカーの失敗。目録の失敗 (`HlsError::to_resolve_error` の対応)
+	/// 無効なら `SoundCloudDisabled`。ワーカーの失敗。目録の失敗 (`index_failure_to_resolve_error` の対応)
 	///
 	/// # 例
 	/// `let stream = soundcloud.resolve(&key, Priority::Interactive).await?;`
@@ -412,8 +435,32 @@ impl SoundCloudResolver {
 		key: &TrackKey,
 		format_id: &str,
 	) -> Result<ResolvedStream, ResolveError> {
+		self.refresh_without_index(key, Some(format_id)).await
+	}
+
+	/// ワーカーで解決し直し、目録を作らずに返す。PipeInput で流し直す前の取り直しに使う。
+	///
+	/// - 断片の取得も `index_timeout_secs` の待ちもしない (PipeInput は目録を使わない)
+	///
+	/// # 引数
+	/// - `key`: SoundCloud の曲の識別子
+	/// - `format_id`: Some なら同じ形式に固定する
+	///
+	/// # 戻り値
+	/// 新しい解決結果 (`hls` は None)
+	///
+	/// # エラー
+	/// 無効なら `SoundCloudDisabled`。ワーカーの失敗
+	///
+	/// # 例
+	/// `let fresh = soundcloud.refresh_without_index(&key, Some("hls_aac_160k")).await?;`
+	pub async fn refresh_without_index(
+		&self,
+		key: &TrackKey,
+		format_id: Option<&str>,
+	) -> Result<ResolvedStream, ResolveError> {
 		self.ensure_enabled()?;
-		Resolver::refresh(self.cached.as_ref(), key, Some(format_id)).await
+		Resolver::refresh(self.cached.as_ref(), key, format_id).await
 	}
 
 	/// 短縮リンクの行き先を得る。
@@ -437,7 +484,7 @@ impl SoundCloudResolver {
 	/// HLS の解決結果に断片の目録を付ける。HLS でなければそのまま返す。
 	///
 	/// - 作った時間・断片の数・全長を DEBUG に出す (URL は出さない)
-	/// - 想定の形から外れたときは WARN を出し、目録の無い解決結果を返す
+	/// - 想定の形から外れたときと `EXT-X-MAP` が無いときは WARN を出し、目録の無い解決結果を返す
 	///
 	/// # 引数
 	/// - `stream`: ワーカーの解決結果
@@ -446,7 +493,7 @@ impl SoundCloudResolver {
 	/// 目録を付けた (または付けない) 解決結果
 	///
 	/// # エラー
-	/// 一覧の URL が読めなければ `Internal`。目録の失敗は `HlsError::to_resolve_error` の対応
+	/// 一覧の URL が読めなければ `Internal`。目録の失敗は `index_failure_to_resolve_error` の対応
 	///
 	/// # 例
 	/// `let stream = self.attach_index(stream).await?;`
@@ -473,7 +520,7 @@ impl SoundCloudResolver {
 				stream.hls = Some(Arc::new(index));
 				Ok(stream)
 			}
-			Err(error) => match error.to_resolve_error() {
+			Err(error) => match index_failure_to_resolve_error(&error) {
 				Some(resolve) => Err(resolve),
 				None => {
 					// HlsError の文言は URL を含まない

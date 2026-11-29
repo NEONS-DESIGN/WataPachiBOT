@@ -293,7 +293,7 @@ pub struct SoundCloudConfig {
 	/// 一覧と断片の取得を許すホスト。https で、ホストが完全一致するものだけに要求を送る
 	#[serde(default = "default_soundcloud_segment_hosts")]
 	pub segment_hosts: Vec<String>,
-	/// 断片の先頭から読む初期化部の最大の大きさ (バイト。1024 以上 65536 以下)
+	/// 各断片の最初の取得の大きさ (バイト。1024 以上 65536 以下)。`mdat` の見出しに届かなければ足りない分を取り直す
 	#[serde(default = "default_soundcloud_header_bytes")]
 	pub header_bytes: u32,
 	/// 断片の長さを調べる通信の同時の数 (1 以上 64 以下)

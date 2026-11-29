@@ -194,7 +194,7 @@ bin\watapachi-bot.exe update-worker
 |---|---|---|
 | `enabled` | `true` | `false` にすると SoundCloud の URL を断り、キューに残った SoundCloud の曲も飛ばします。 |
 | `segment_hosts` | `["playback.media-streaming.soundcloud.cloud"]` | 音声の一覧と断片の取得を許すホスト。https で、ホストが完全に一致するものだけに要求を送ります。(小文字で 1 件以上) |
-| `header_bytes` | `4096` | 断片の先頭から読む見出しの大きさ (バイト)。(1024〜65536) |
+| `header_bytes` | `4096` | 各断片の最初の取得の大きさ (バイト)。`mdat` の見出しに届かなければ足りない分を取り直す。(1024〜65536) |
 | `index_concurrency` | `16` | 再生の前に断片の見出しを読む通信の同時の数。(1〜64) |
 | `index_timeout_secs` | `15` | 断片の見出しを読み終えるまでの上限時間 (秒)。 |
 | `max_segments` | `2000` | 1 曲で扱う断片の数の上限。(1〜10000。約 10 秒の断片で 2000 は約 5.5 時間) 超える曲は「長すぎる」として飛ばします。 |
@@ -283,7 +283,7 @@ sc start WataPachiBOT
 | ビルド時に `cmake` が見つからない | Visual Studio Build Tools 同梱の `Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin` を `PATH` に追加してください。 |
 | `start.ps1` で「実行ファイルがありません」と出る | `cargo build --release` の後、`target\release\watapachi-bot.exe` を `bin\` にコピーしてください。 |
 | `update-worker` が失敗する | Bot が起動中だと実行できません。Bot を止めてから実行してください。uv に `PATH` が通っているか (`uv --version`) も確認してください。 |
-| SoundCloud の曲が飛ばされる | 試聴 (30 秒) しか取れない曲と、暗号化 (DRM) された形式しか無い曲は再生できません。有料会員向けの曲は、日本からは地域の制限 (再生できない地域) として扱われます。 |
+| SoundCloud の曲が飛ばされる | 試聴しか取れない曲と、暗号化 (DRM) された形式しか無い曲は再生できません。有料会員向けの曲は、日本からは地域の制限 (再生できない地域) として扱われます。 |
 | 再生に失敗する・読み込みエラーが続く | YouTube 側の仕様変更の可能性があります。Bot を止めて `bin\watapachi-bot.exe update-worker` を実行し、yt-dlp を更新してください。 |
 | YouTube の取得が遅い・失敗する | Firefox で YouTube にログインしているか、Deno に `PATH` が通っているか (`deno --version`) を確認してください。 |
 | 起動時に設定ファイルのエラーが出る | `config.toml` の綴りと値の範囲を、`config.example.toml` と見比べて確認してください。 |

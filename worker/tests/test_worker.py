@@ -22,7 +22,8 @@ import speedups
 from conftest import FakeDirector, FakeRequest, install_fake_yt_dlp
 from protocol import (
 	COOKIE_FAILURE_INVALID, COOKIE_FAILURE_JS_CHALLENGE, ERROR_CODES, OPS, UnsupportedUrlError, classify_error,
-	cookie_failure, is_bot_check, is_soundcloud_url, validate_url,
+	cookie_failure, is_bot_check, is_drm_protected, is_soundcloud_url, mask_soundcloud_text, soundcloud_log_label,
+	validate_url,
 )
 from worker import DEFAULT_PLAYLIST_LIMIT, StderrLogger, first_mix_video_id, mix_playlist_id
 
@@ -1110,10 +1111,29 @@ def test_validate_url_accepts_soundcloud_forms() -> None:
 	assert not is_soundcloud_url("soundcloud.com", "/forss", "")
 
 
-def test_classify_drm() -> None:
-	"""yt-dlp の DRM の文言を drm に分類する (地域制限より先)"""
-	assert classify_error("ERROR: [soundcloud] 123: This video is DRM protected") == "drm"
+def test_classify_drm_is_soundcloud_only() -> None:
+	"""共通の分類は DRM の文言を drm にしない (YouTube の DRM の動画は internal のまま)。DRM の判定は別の関数で行う"""
+	assert classify_error("ERROR: [youtube] jNQXAC9IVRw: This video is DRM protected") == "internal"
 	assert classify_error("This track is not available in your country") == "geo_blocked"
+	assert is_drm_protected("ERROR: [soundcloud] 123: This video is DRM protected")
+	assert not is_drm_protected("This track is not available in your country")
+
+
+def test_mask_soundcloud_text_hides_private_tokens() -> None:
+	"""限定公開の鍵 (/s-<token> と secret_token=) を伏せ、ほかはそのまま残す"""
+	assert mask_soundcloud_text("ERROR: [soundcloud:set] a/sets/b/s-AbC_1-x: HTTP Error 404") == (
+		"ERROR: [soundcloud:set] a/sets/b/s-***: HTTP Error 404"
+	)
+	assert mask_soundcloud_text("https://api-v2.soundcloud.com/tracks/1?secret_token=s-XyZ&client_id=c") == (
+		"https://api-v2.soundcloud.com/tracks/1?secret_token=***&client_id=c"
+	)
+	assert mask_soundcloud_text("ERROR: [soundcloud] forss/flickermood: HTTP Error 404") == (
+		"ERROR: [soundcloud] forss/flickermood: HTTP Error 404"
+	)
+	assert soundcloud_log_label("https://soundcloud.com/a/sets/b/s-AbC") == "https://soundcloud.com/a/sets/b/s-***"
+	assert soundcloud_log_label("https://api-v2.soundcloud.com/tracks/1?secret_token=s-XyZ") == (
+		"https://api-v2.soundcloud.com/tracks/1"
+	)
 
 
 def test_allowed_extractors_fullmatch_soundcloud_tracks_and_sets_only() -> None:
@@ -1196,19 +1216,87 @@ def test_soundcloud_resolve_rejects_preview_format(monkeypatch, deno_on_path) ->
 
 
 def test_soundcloud_failures_are_final_and_classified(monkeypatch, deno_on_path) -> None:
-	"""DRM と地域制限は取り直さず、それぞれ drm と geo_blocked になる"""
+	"""SoundCloud の DRM と地域制限は取り直さず、それぞれ drm と geo_blocked になる (Cookie と予備設定があっても 1 回だけ)"""
 	import worker as worker_module
 	from conftest import FakeDownloadError
 
 	for message, code in (
 		("ERROR: [soundcloud] 1: This video is DRM protected", "drm"),
 		("ERROR: [soundcloud] 1: This track is not available in your country", "geo_blocked"),
+		("ERROR: [soundcloud] 1: HTTP Error 403: Forbidden", "internal"),
 	):
 		worker, calls = soundcloud_worker(monkeypatch, {SOUNDCLOUD_TRACK_URL: FakeDownloadError(message)}, cookies="firefox")
-		with pytest.raises(FakeDownloadError) as raised:
+		assert worker.fallback_ready is True
+		with pytest.raises(worker_module.SoundCloudFailedError) as raised:
 			worker.resolve(SOUNDCLOUD_TRACK_URL, None)
 		assert worker_module.error_response(1, raised.value)["error"]["code"] == code
 		assert len(calls) == 1
+
+
+def test_soundcloud_list_drm_is_classified_as_drm(monkeypatch, deno_on_path) -> None:
+	"""SoundCloud のプレイリストの一覧の取得が DRM 保護で失敗したら drm になる"""
+	import worker as worker_module
+	from conftest import FakeDownloadError
+
+	failure = FakeDownloadError("ERROR: [soundcloud:set] leviryan/sets/out-of-spite: This video is DRM protected")
+	worker, calls = soundcloud_worker(monkeypatch, {SOUNDCLOUD_SET_URL: failure})
+	with pytest.raises(worker_module.SoundCloudFailedError) as raised:
+		worker.flat_playlist(SOUNDCLOUD_SET_URL, 10)
+	assert worker_module.error_response(1, raised.value)["error"]["code"] == "drm"
+	assert len(calls) == 1
+
+
+def test_soundcloud_failure_message_hides_private_token(monkeypatch, deno_on_path) -> None:
+	"""限定公開のプレイリストの失敗の文言は、応答で /s-<token> を伏せる"""
+	import worker as worker_module
+	from conftest import FakeDownloadError
+
+	url = f"{SOUNDCLOUD_SET_URL}/s-SeCrEt1"
+	failure = FakeDownloadError("ERROR: [soundcloud:set] leviryan/sets/out-of-spite/s-SeCrEt1: HTTP Error 404: Not Found")
+	worker, _ = soundcloud_worker(monkeypatch, {url: failure})
+	with pytest.raises(worker_module.SoundCloudFailedError) as raised:
+		worker.flat_playlist(url, 10)
+	error = worker_module.error_response(1, raised.value)["error"]
+	assert error["code"] == "not_found"
+	assert "SeCrEt1" not in error["message"]
+	assert "out-of-spite/s-***" in error["message"]
+
+
+def test_soundcloud_logger_hides_private_token(monkeypatch, deno_on_path, capsys) -> None:
+	"""SoundCloud のインスタンスのロガーは鍵を伏せて出す。YouTube のロガーは今までのものを使う"""
+	import worker as worker_module
+
+	worker, _ = soundcloud_worker(monkeypatch, {})
+	logger = worker._soundcloud_base["logger"]
+	assert isinstance(logger, worker_module.SoundCloudStderrLogger)
+	assert type(worker._stream_base["logger"]) is StderrLogger
+	logger.error("ERROR: [soundcloud:set] a/sets/b/s-SeCrEt1: HTTP Error 404")
+	logger.warning("[soundcloud:set] a/sets/b/s-SeCrEt2: something")
+	err = capsys.readouterr().err
+	assert "SeCrEt" not in err
+	assert "[error] ERROR: [soundcloud:set] a/sets/b/s-***: HTTP Error 404" in err
+
+
+def test_soundcloud_list_truncated_log_hides_private_token(monkeypatch, deno_on_path, capsys) -> None:
+	"""限定公開のプレイリストを途中までにした記録は、URL の鍵を伏せる"""
+	import worker as worker_module
+
+	left = [100.0]
+	monkeypatch.setattr(request_budget, "remaining", lambda: left[0])
+
+	def spend(count: int) -> None:
+		"""1 件目を返した後に、持ち時間の残りを足りなくする"""
+		if count == 1:
+			left[0] = worker_module.FLAT_LIST_RESERVE_SECONDS - 1
+
+	url = f"{SOUNDCLOUD_SET_URL}/s-SeCrEt1"
+	worker, _ = soundcloud_worker(monkeypatch, {
+		url: {"_type": "playlist", "title": "Spite", "entries": counted_entries(5, [0], spend)},
+	})
+	assert worker.flat_playlist(url, 10)["truncated"] is True
+	err = capsys.readouterr().err
+	assert "SeCrEt1" not in err
+	assert f"list_truncated: 1 entries: {SOUNDCLOUD_SET_URL}/s-***" in err
 
 
 def test_soundcloud_pinned_format_uses_own_instance(monkeypatch, deno_on_path) -> None:

@@ -159,6 +159,20 @@ def test_not_found_with_cookies_uses_fallback(monkeypatch, deno_on_path):
 	assert "impersonate" in fake.calls[1]
 
 
+def test_youtube_drm_is_internal_and_uses_fallback(monkeypatch, deno_on_path):
+	"""YouTube の DRM の動画の失敗は internal に分類し、予備設定で取り直す (drm は SoundCloud だけが返す)"""
+	from worker import Worker, build_options, error_response
+
+	message = "ERROR: [youtube] jNQXAC9IVRw: This video is DRM protected"
+	fake = install_first_fails(monkeypatch, message)
+	worker = Worker(build_options("cache", None, None))
+	result = worker.resolve("https://www.youtube.com/watch?v=jNQXAC9IVRw", None)
+	assert result["fallback"] is True
+	assert len(fake.calls) == 2
+	assert "impersonate" in fake.calls[1]
+	assert error_response(1, FakeDownloadError(message))["error"]["code"] == "internal"
+
+
 def test_not_found_without_cookies_skips_fallback(monkeypatch, deno_on_path):
 	"""Cookie なしの not_found は確定した失敗として、予備設定で取り直さない"""
 	fake = install_first_fails(monkeypatch, "Video unavailable. This video is not available")

@@ -23,8 +23,6 @@ ERROR_PATTERNS: tuple[tuple[str, str], ...] = (
 	("age_restricted", r"confirm your age|age.?restrict|inappropriate for some users"),
 	("rate_limited", rf"rate.?limit|too many requests|http error 429|{BOT_CHECK_PATTERN}"),
 	("private", r"private video|video is private"),
-	# DRM 保護の曲 (SoundCloud の一部) は再生できない。地域制限の文言と取り違えないよう、先に判定する
-	("drm", r"drm protected"),
 	# yt-dlp の YouTube の地域制限は "The uploader has not made this video available in your country"
 	# (動画の再生画面の文言をそのまま使う)。既定の文言は "...not available from your location due to geo restriction"
 	(
@@ -56,6 +54,27 @@ def classify_error(message: str) -> str:
 		if re.search(pattern, lowered):
 			return code
 	return "internal"
+
+
+# DRM 保護の文言。SoundCloud の解決と一覧の失敗にだけ当てる (drm の応答は SoundCloud だけが返す)
+# - YouTube の DRM の動画は ERROR_PATTERNS のどれにも当たらず internal になり、予備設定で取り直す
+DRM_PATTERN = r"drm protected"
+
+
+def is_drm_protected(message: str) -> bool:
+	"""
+	例外メッセージが DRM 保護の失敗か。SoundCloud の解決と一覧の失敗の判定にだけ使う。
+
+	Args:
+		message: yt-dlp の例外メッセージ
+	Returns:
+		DRM_PATTERN を含むなら True
+	Raises:
+		なし
+	Example:
+		is_drm_protected("ERROR: [soundcloud] 1: This video is DRM protected") -> True
+	"""
+	return re.search(DRM_PATTERN, message.lower()) is not None
 
 
 def is_bot_check(message: str) -> bool:
@@ -144,6 +163,11 @@ SOUNDCLOUD_TRACK_PATH = re.compile(rf"/({SOUNDCLOUD_NAME_PATTERN})/({SOUNDCLOUD_
 SOUNDCLOUD_SET_PATH = re.compile(rf"/({SOUNDCLOUD_NAME_PATTERN})/sets/{SOUNDCLOUD_NAME_PATTERN}(?:/{SOUNDCLOUD_TOKEN_PATTERN})?")
 SOUNDCLOUD_API_TRACK_PATH = re.compile(r"/tracks/\d+")
 SOUNDCLOUD_API_QUERY = re.compile(rf"secret_token={SOUNDCLOUD_TOKEN_PATTERN}")
+
+# ログと失敗の文言で限定公開の鍵を伏せる規則と、伏せた後の形 (Rust の log_label の s-*** に合わせる)
+SOUNDCLOUD_MASK = "***"
+SOUNDCLOUD_TOKEN_IN_TEXT = re.compile(rf"/{SOUNDCLOUD_TOKEN_PATTERN}")
+SOUNDCLOUD_SECRET_QUERY_IN_TEXT = re.compile(r"secret_token=[^&\s]+")
 
 # 受け付ける URL のスキーム
 ALLOWED_SCHEMES: frozenset[str] = frozenset(("http", "https"))
@@ -234,3 +258,39 @@ def is_soundcloud_url(host: str, path: str, query: str) -> bool:
 	if matched is None:
 		return False
 	return not any(segment in SOUNDCLOUD_RESERVED_SEGMENTS for segment in matched.groups())
+
+
+def mask_soundcloud_text(text: str) -> str:
+	"""
+	文言の中の SoundCloud の限定公開の鍵を伏せる。
+	- パスの区間 /s-<token> は /s-***、問い合わせの secret_token=<値> は secret_token=*** にする
+	- s- で始まる利用者名などの区間も伏せる (伏せすぎは許す)
+
+	Args:
+		text: yt-dlp の失敗の文言、ログの行、URL など
+	Returns:
+		伏せた文言
+	Raises:
+		なし
+	Example:
+		mask_soundcloud_text("[soundcloud:set] a/sets/b/s-AbC: HTTP Error 404") -> "[soundcloud:set] a/sets/b/s-***: HTTP Error 404"
+	"""
+	masked = SOUNDCLOUD_TOKEN_IN_TEXT.sub(f"/s-{SOUNDCLOUD_MASK}", text)
+	return SOUNDCLOUD_SECRET_QUERY_IN_TEXT.sub(f"secret_token={SOUNDCLOUD_MASK}", masked)
+
+
+def soundcloud_log_label(url: str) -> str:
+	"""
+	SoundCloud の URL をログに出す形にする。問い合わせと断片を落とし、パスの /s-<token> を伏せる。
+
+	Args:
+		url: SoundCloud の曲・プレイリストの URL
+	Returns:
+		ログに出す文字列
+	Raises:
+		なし
+	Example:
+		soundcloud_log_label("https://soundcloud.com/a/sets/b/s-AbC") -> "https://soundcloud.com/a/sets/b/s-***"
+	"""
+	parsed = urlparse(url)
+	return mask_soundcloud_text(parsed._replace(query="", fragment="").geturl())

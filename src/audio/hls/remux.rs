@@ -48,6 +48,10 @@ const HANDLER_SOUND: &Kind = b"soun";
 const HEADER_LEN: usize = 8;
 /// 64 ビットの大きさを持つ箱の見出しの大きさ
 const LARGE_HEADER_LEN: usize = 16;
+/// `stsz` の 1 項目 (サンプル 1 つの大きさ、u32) のバイト数。
+const STSZ_ENTRY_LEN: usize = 4;
+/// `co64` の 1 項目 (断片 1 つの中身の位置、u64) のバイト数。
+const CO64_ENTRY_LEN: usize = 8;
 /// 大きさの欄がこの値なら、種類の後ろに 64 ビットの大きさが続く
 const SIZE_IS_LARGE: u32 = 1;
 /// 大きさの欄がこの値なら、箱はファイルの終わりまで続く (扱わない)
@@ -971,10 +975,10 @@ pub fn remux_head(init: &InitInfo, fragments: &[FragmentInfo]) -> Result<Bytes, 
 		.iter()
 		.try_fold(0usize, |total, f| total.checked_add(f.sample_sizes.len()))
 		.ok_or_else(too_large)?;
-	// 主に stsz (サンプルごとに 4 バイト) と co64 (断片ごとに 8 バイト) の分。見積もりなので飽和でよい
+	// 主に stsz (サンプルごとに 1 項目) と co64 (断片ごとに 1 項目) の分。見積もりなので飽和でよい
 	let capacity = (init.ftyp.len() + init.moov.len())
-		.saturating_add(sample_count.saturating_mul(4))
-		.saturating_add(fragments.len().saturating_mul(8));
+		.saturating_add(sample_count.saturating_mul(STSZ_ENTRY_LEN))
+		.saturating_add(fragments.len().saturating_mul(CO64_ENTRY_LEN));
 	let mut writer = BoxWriter::with_capacity(capacity);
 	writer.bytes(&init.ftyp);
 	let co64_entries = write_moov(&mut writer, init, fragments, &totals).map_err(|e| match e {
@@ -994,13 +998,13 @@ pub fn remux_head(init: &InitInfo, fragments: &[FragmentInfo]) -> Result<Bytes, 
 	// co64 の各項目は中身の先頭からの位置で書いてあるので、見出しの長さを足して仮想のファイルの位置にする
 	let base = writer.buf.len() as u64;
 	for index in 0..fragments.len() {
-		let at = co64_entries + index * 8;
-		let mut bytes = [0u8; 8];
-		bytes.copy_from_slice(&writer.buf[at..at + 8]);
+		let at = co64_entries + index * CO64_ENTRY_LEN;
+		let mut bytes = [0u8; CO64_ENTRY_LEN];
+		bytes.copy_from_slice(&writer.buf[at..at + CO64_ENTRY_LEN]);
 		let absolute = u64::from_be_bytes(bytes)
 			.checked_add(base)
 			.ok_or(HlsError::UnexpectedShape("payload too large"))?;
-		writer.buf[at..at + 8].copy_from_slice(&absolute.to_be_bytes());
+		writer.buf[at..at + CO64_ENTRY_LEN].copy_from_slice(&absolute.to_be_bytes());
 	}
 	Ok(Bytes::from(writer.buf))
 }

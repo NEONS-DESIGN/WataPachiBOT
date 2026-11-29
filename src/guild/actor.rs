@@ -1438,6 +1438,8 @@ impl GuildActor {
 	/// 今の曲の解決を別タスクで始める。結果は今の世代を添えた `Resolved` で届く。
 	///
 	/// - 今の曲に取り直しの指定 (曲の失敗の後) があれば、キャッシュを使わずに同じ形式で取り直す
+	/// - PipeInput で流し直す SoundCloud の曲は、断片の目録を作らずに取り直す (`refresh_without_index`)。
+	///   PipeInput は目録を使わないため、断片の取得と待ちを省き、目録の失敗で飛ばされないようにする
 	///
 	/// # 引数
 	/// - `key`: 今の曲
@@ -1453,14 +1455,22 @@ impl GuildActor {
 			.current
 			.as_ref()
 			.filter(|current| current.refresh && current.item.key == key)
-			.map(|current| current.format_id.clone());
+			.map(|current| {
+				let without_index = current.use_pipe && key.kind() == TrackKind::SoundCloud;
+				(current.format_id.clone(), without_index)
+			});
 		let kind = TaskKind::Resolve {
 			generation,
 			key: key.clone(),
 		};
 		self.spawn_task(kind, async move {
 			let result = match refresh {
-				Some(format_id) => resolver.refresh(&key, format_id.as_deref()).await,
+				Some((format_id, true)) => {
+					resolver
+						.refresh_without_index(&key, format_id.as_deref())
+						.await
+				}
+				Some((format_id, false)) => resolver.refresh(&key, format_id.as_deref()).await,
 				None => resolver.resolve(&key, Priority::Interactive).await,
 			};
 			GuildMessage::Resolved {

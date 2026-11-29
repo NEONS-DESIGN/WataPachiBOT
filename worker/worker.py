@@ -28,13 +28,16 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Iterator
-from typing import Any, BinaryIO, Callable
+from typing import Any, BinaryIO, Callable, NoReturn
 
 import request_budget
 import speedups
 # 予備設定の記憶と失敗の型は別のモジュールに置く。従来どおり worker からも参照できるようにする
 from fallback import FallbackFailedError, FallbackMemory
-from protocol import UnsupportedUrlError, classify_error, cookie_failure, is_bot_check, is_soundcloud_url, validate_url
+from protocol import (
+	UnsupportedUrlError, classify_error, cookie_failure, is_bot_check, is_drm_protected, is_soundcloud_url,
+	mask_soundcloud_text, soundcloud_log_label, validate_url,
+)
 from runner import BoundedRunner
 
 # 既定の形式。opus を優先し、無ければ音声のみ、それも無ければ最良
@@ -564,6 +567,64 @@ class PreviewOnlyError(Exception):
 	"""選ばれた形式が試聴 (preview) だけの曲。応答では preview になる"""
 
 
+class SoundCloudFailedError(Exception):
+	"""
+	SoundCloud の解決・一覧の取得の失敗。応答では code のエラーコードになる。
+	- 文言は限定公開の鍵 (/s-<token>、secret_token=) を伏せたもの
+	- DRM 保護は drm にする。YouTube の DRM の動画には使わない (internal のまま予備設定で取り直す)
+
+	呼び出し例:
+		raise SoundCloudFailedError("ERROR: [soundcloud:set] a/sets/b/s-***: HTTP Error 404", "not_found")
+	"""
+
+	def __init__(self, message: str, code: str) -> None:
+		"""
+		Args:
+			message: 鍵を伏せた失敗の文言
+			code: ERROR_CODES のいずれか
+		Example:
+			SoundCloudFailedError("This video is DRM protected", "drm")
+		"""
+		super().__init__(message)
+		self.code = code
+
+
+def raise_soundcloud_failure(error: Exception) -> NoReturn:
+	"""
+	SoundCloud の取得の失敗を、分類と鍵の伏せを済ませた SoundCloudFailedError にして送出する。
+	- DRM 保護の文言なら drm、それ以外は classify_error の分類
+
+	Args:
+		error: yt-dlp の extract_info などが送出した例外
+	Returns:
+		なし (必ず送出する)
+	Raises:
+		SoundCloudFailedError: 常に
+	Example:
+		try:
+			info = instance.extract_info(url, download=False)
+		except Exception as error:
+			raise_soundcloud_failure(error)
+	"""
+	message = str(error)
+	code = "drm" if is_drm_protected(message) else classify_error(message)
+	raise SoundCloudFailedError(mask_soundcloud_text(message), code) from error
+
+
+class SoundCloudStderrLogger(StderrLogger):
+	"""
+	SoundCloud の取得に使うロガー。標準エラーへ出す前に限定公開の鍵を伏せる。
+	- yt-dlp の失敗の文言 (to_stderr) と警告は、プレイリストの識別子 (<user>/sets/<name>/s-<token>) を含む
+
+	呼び出し例:
+		yt_dlp.YoutubeDL({"logger": SoundCloudStderrLogger()})
+	"""
+
+	def _write(self, level: str, message: str) -> None:
+		"""鍵を伏せて 1 行を標準エラーへ出す。Args: level はログレベル、message は本文。Example: self._write("error", "abc")"""
+		super()._write(level, mask_soundcloud_text(message))
+
+
 class Worker:
 	"""
 	yt_dlp のインスタンスを保持して要求を処理する。スレッド間で共有しないこと。
@@ -594,6 +655,9 @@ class Worker:
 		self.flat = yt_dlp.YoutubeDL({**options, "extract_flat": "in_playlist", "noplaylist": False})
 		# SoundCloud 用の設定。Cookie を含めない。インスタンスは最初の SoundCloud の要求で作る (メインスレッドだけが使う)
 		self._soundcloud_base = {key: value for key, value in options.items() if key not in COOKIE_OPTION_KEYS}
+		# yt-dlp の失敗の文言や警告に限定公開の鍵が入るため、伏せるロガーに替える
+		if isinstance(self._soundcloud_base.get("logger"), StderrLogger):
+			self._soundcloud_base["logger"] = SoundCloudStderrLogger()
 		self._soundcloud_streams: dict[str | None, Any] = {}
 		self._soundcloud_flat: Any | None = None
 		# format_id ごとの固定用インスタンス。同じ形式の再利用で生成コストを避ける。キーの None は既定の形式
@@ -969,7 +1033,8 @@ class Worker:
 	def _resolve_soundcloud(self, url: str, format_id: str | None) -> dict[str, Any]:
 		"""
 		SoundCloud の 1 曲を解決する。Cookie も予備設定での取り直しも使わず、1 回だけ取得する。
-		- 選ばれた形式が試聴だけなら PreviewOnlyError。DRM と地域制限は yt-dlp の例外のまま返し、取り直さない
+		- 選ばれた形式が試聴だけなら PreviewOnlyError。取得の失敗は SoundCloudFailedError にする
+			(DRM 保護は drm、地域制限などは文言の分類。限定公開の鍵は伏せる)。どれも取り直さない
 		- HLS は expires_at と filesize を None にする (Rust 側が一覧から決める)
 
 		Args:
@@ -978,13 +1043,16 @@ class Worker:
 		Returns:
 			resolve と同じ形の辞書 (fallback は常に False)
 		Raises:
-			yt_dlp.utils.DownloadError: 解決できない場合
+			SoundCloudFailedError: 解決できない場合 (DRM 保護を含む)
 			PreviewOnlyError: 試聴の形式しか無い場合
 			ValueError: 結果が再生リストで url を持たない場合
 		Example:
 			self._resolve_soundcloud("https://soundcloud.com/forss/flickermood", None)["protocol"] -> "m3u8_native"
 		"""
-		info = self._soundcloud_stream(format_id).extract_info(url, download=False)
+		try:
+			info = self._soundcloud_stream(format_id).extract_info(url, download=False)
+		except Exception as error:
+			raise_soundcloud_failure(error)
 		if info.get("entries") is not None and not info.get("url"):
 			raise ValueError("resolve に再生リストの URL が渡されました")
 		if SOUNDCLOUD_PREVIEW_MARK in str(info.get("format_id") or "").lower():
@@ -1011,14 +1079,18 @@ class Worker:
 		Returns:
 			title、entries (id, title, duration)、truncated (持ち時間で途中までにしたら True) を含む辞書
 		Raises:
-			yt_dlp.utils.DownloadError: 取得できない場合
+			yt_dlp.utils.DownloadError: 取得できない場合 (YouTube)
+			SoundCloudFailedError: SoundCloud の一覧を取得できない場合 (DRM 保護を含む)
 			UnsupportedUrlError: URL が YouTube のものでない場合
 		Example:
 			worker.flat_playlist("https://www.youtube.com/playlist?list=PL...", 100)["entries"]
 		"""
 		validate_url(url)
 		if is_soundcloud_target(url):
-			return self._extract_list(url, limit, self._soundcloud_list())
+			try:
+				return self._extract_list(url, limit, self._soundcloud_list())
+			except Exception as error:
+				raise_soundcloud_failure(error)
 		return self._extract_list(self._mix_watch_url(url), limit)
 
 	def _mix_watch_url(self, url: str) -> str:
@@ -1082,7 +1154,9 @@ class Worker:
 		info = self._extract_list_info(target, lister or self.flat)
 		entries, truncated = collect_entries(info.get("entries"), limit)
 		if truncated:
-			speedups.log(f"list_truncated: {len(entries)} entries: {target}")
+			# SoundCloud の限定公開のプレイリストは URL に鍵を含むため、伏せた形で出す
+			label = soundcloud_log_label(target) if is_soundcloud_target(target) else target
+			speedups.log(f"list_truncated: {len(entries)} entries: {label}")
 		return {"title": info.get("title"), "entries": entries, "truncated": truncated}
 
 	def _extract_list_info(self, target: str, lister: Any) -> dict[str, Any]:
@@ -1273,6 +1347,8 @@ def error_response(request_id: Any, error: Exception) -> dict[str, Any]:
 		code = "unsupported_url"
 	elif isinstance(error, PreviewOnlyError):
 		code = "preview"
+	elif isinstance(error, SoundCloudFailedError):
+		code = error.code
 	elif isinstance(error, FallbackFailedError):
 		code = classify_error(str(error.first))
 		if code == "internal":

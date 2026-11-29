@@ -654,6 +654,12 @@ impl HlsStream {
 }
 
 impl Drop for HlsStream {
+	/// 入力を捨てるときに、取得中のチャンクのタスクを止める。
+	///
+	/// - 止めないと、捨てた入力のための取得が終わるまで通信が続く
+	///
+	/// # 例
+	/// `drop(stream);`
 	fn drop(&mut self) {
 		if let Some(pending) = self.pending.take() {
 			pending.task.abort();

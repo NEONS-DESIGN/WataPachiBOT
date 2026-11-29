@@ -415,6 +415,9 @@ async fn second_failure_uses_pipe_from_start_and_notifies() {
 	assert_eq!(titles_of(&env, "play.pipe_fallback"), vec![title(&a)]);
 	assert_eq!(env.count_notice("play.now_playing"), 1);
 	assert!(!env.has_notice("error.track_skipped"));
+	// YouTube の曲の PipeInput の段も、今までどおり `refresh` で取り直す
+	assert_eq!(env.resolver.refresh_calls().len(), 2);
+	assert!(env.resolver.refresh_without_index_calls().is_empty());
 }
 
 #[tokio::test]

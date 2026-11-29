@@ -22,6 +22,8 @@ struct State {
 	sequences: HashMap<TrackKey, VecDeque<ResolveResult>>,
 	/// `refresh` の呼び出し (動画 ID、形式) を呼ばれた順に持つ。
 	refresh_calls: Vec<(TrackKey, Option<String>)>,
+	/// `refresh_without_index` の呼び出し (動画 ID、形式) を呼ばれた順に持つ。
+	refresh_without_index_calls: Vec<(TrackKey, Option<String>)>,
 	/// 保留中の動画 ID。値が true になったら解放済み。
 	holds: HashMap<TrackKey, watch::Sender<bool>>,
 	/// 検索語ごとの `search` の結果。
@@ -43,6 +45,7 @@ struct State {
 /// - 結果が未指定の動画 ID は `NotFound` で失敗する
 /// - `resolve` は呼ばれた時点 (保留で待つ前) に呼び出しを記録する
 /// - `refresh` は `resolve` と同じ結果を返す。保留はしないが、呼び出しは `refresh_calls` に記録する
+/// - `refresh_without_index` も `resolve` と同じ結果を返し、呼び出しは `refresh_without_index_calls` に記録する
 /// - `push_results` で指定した結果は、`resolve` と `refresh` が呼ばれた順に 1 つずつ先に返す
 /// - `search` と `flat_playlist` は未指定なら `Unavailable` を返す
 /// - `flat_playlist` は本物のワーカーと同じく、要素を `limit` 件までに切り詰めて返す
@@ -85,13 +88,25 @@ impl FakeResolver {
 			.unwrap_or_default()
 	}
 
-	/// 動画の `resolve` と `refresh` の呼び出しの合計。
+	/// これまでの `refresh_without_index` の呼び出しを、呼ばれた順に返す。
+	pub fn refresh_without_index_calls(&self) -> Vec<(TrackKey, Option<String>)> {
+		self.state
+			.lock()
+			.map(|s| s.refresh_without_index_calls.clone())
+			.unwrap_or_default()
+	}
+
+	/// 動画の `resolve` と `refresh` と `refresh_without_index` の呼び出しの合計。
 	pub fn resolve_count(&self, key: &TrackKey) -> usize {
 		self.state
 			.lock()
 			.map(|s| {
 				s.resolve_calls.iter().filter(|(id, _)| id == key).count()
 					+ s.refresh_calls.iter().filter(|(id, _)| id == key).count()
+					+ s.refresh_without_index_calls
+						.iter()
+						.filter(|(id, _)| id == key)
+						.count()
 			})
 			.unwrap_or_default()
 	}
@@ -199,6 +214,18 @@ impl Resolver for FakeResolver {
 	async fn refresh(&self, key: &TrackKey, format_id: Option<&str>) -> ResolveResult {
 		if let Ok(mut s) = self.state.lock() {
 			s.refresh_calls
+				.push((key.clone(), format_id.map(str::to_owned)));
+		}
+		self.lookup(key)
+	}
+
+	async fn refresh_without_index(
+		&self,
+		key: &TrackKey,
+		format_id: Option<&str>,
+	) -> ResolveResult {
+		if let Ok(mut s) = self.state.lock() {
+			s.refresh_without_index_calls
 				.push((key.clone(), format_id.map(str::to_owned)));
 		}
 		self.lookup(key)

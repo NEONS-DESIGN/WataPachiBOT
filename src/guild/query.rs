@@ -50,6 +50,8 @@ const SOUNDCLOUD_SCHEME: &str = "https";
 const SOUNDCLOUD_SETS_SEGMENT: &str = "sets";
 /// SoundCloud のプレイリストのパスの区間の数 (`<利用者>/sets/<名前>`)。
 const SOUNDCLOUD_SET_SEGMENTS: usize = 3;
+/// SoundCloud の限定公開のプレイリストのパスの区間の数 (`<利用者>/sets/<名前>/s-<トークン>`)。
+const SOUNDCLOUD_PRIVATE_SET_SEGMENTS: usize = SOUNDCLOUD_SET_SEGMENTS + 1;
 /// SoundCloud のページのホストに付きうる接頭辞 (小文字)。正規形の `soundcloud.com` に寄せる。
 const SOUNDCLOUD_PAGE_HOST_PREFIXES: [&str; 2] = ["www.", "m."];
 /// 直リンクの URL の長さの上限 (バイト)。`#` 以降を除いた文字列に適用する。Embed の URL の上限に合わせる。
@@ -220,7 +222,8 @@ fn is_soundcloud_host(host: &str) -> bool {
 ///
 /// - 曲のページの形 (`/<利用者>/<曲>`、限定公開は `/<利用者>/<曲>/s-<トークン>`) は、
 ///   `https://soundcloud.com/...` にし、`www.` と `m.` を除き、クエリと `#` 以降を除く (パスの大小は保つ)
-/// - 番号の形 (`api-v2.soundcloud.com/tracks/<数字>`) は、クエリのうち `secret_token` だけを残す
+/// - 番号の形 (`api-v2.soundcloud.com/tracks/<数字>`) は、クエリのうち `secret_token` だけを残す。
+///   値が `s-<トークン>` の形でなければ残さない (ワーカーの URL の検査が通す形だけを鍵に入れる)
 /// - 利用者や曲の名前が予約語のもの、それ以外の形は None
 ///
 /// # 引数
@@ -249,9 +252,9 @@ pub fn normalize_soundcloud_track(url: &Url) -> Option<TrackKey> {
 			segments.join("/")
 		))
 		.ok()?;
-		let secret = url
-			.query_pairs()
-			.find(|(name, value)| name == SOUNDCLOUD_SECRET_QUERY && !value.is_empty());
+		let secret = url.query_pairs().find(|(name, value)| {
+			name == SOUNDCLOUD_SECRET_QUERY && is_soundcloud_private_segment(value)
+		});
 		if let Some((name, value)) = secret {
 			key.query_pairs_mut().append_pair(&name, &value);
 		}
@@ -294,7 +297,9 @@ pub fn normalize_soundcloud_set(url: &Url) -> Option<String> {
 	let segments = soundcloud_path_segments(url);
 	let shape_ok = match segments.len() {
 		SOUNDCLOUD_SET_SEGMENTS => true,
-		4 => is_soundcloud_private_segment(segments[3]),
+		SOUNDCLOUD_PRIVATE_SET_SEGMENTS => {
+			is_soundcloud_private_segment(segments[SOUNDCLOUD_SET_SEGMENTS])
+		}
 		_ => false,
 	};
 	if !shape_ok
@@ -699,6 +704,23 @@ mod tests {
 			(
 				"https://api-v2.soundcloud.com/tracks/1378971022?secret_token=s-XyZ&x=1",
 				"https://api-v2.soundcloud.com/tracks/1378971022?secret_token=s-XyZ",
+			),
+			// s-<トークン> の形でない値は鍵に入れない
+			(
+				"https://api-v2.soundcloud.com/tracks/1378971022?secret_token=abc",
+				"https://api-v2.soundcloud.com/tracks/1378971022",
+			),
+			(
+				"https://api-v2.soundcloud.com/tracks/1378971022?secret_token=s-",
+				"https://api-v2.soundcloud.com/tracks/1378971022",
+			),
+			(
+				"https://api-v2.soundcloud.com/tracks/1378971022?secret_token=s-a%2Fb",
+				"https://api-v2.soundcloud.com/tracks/1378971022",
+			),
+			(
+				"https://api-v2.soundcloud.com/tracks/1378971022?secret_token=bad&secret_token=s-Ok1",
+				"https://api-v2.soundcloud.com/tracks/1378971022?secret_token=s-Ok1",
 			),
 		];
 		for (input, expected) in cases {

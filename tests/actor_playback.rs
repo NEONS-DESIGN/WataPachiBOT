@@ -1379,6 +1379,16 @@ async fn soundcloud_failure_falls_back_to_pipe_with_key_url() {
 	assert_eq!(last.start_at, Duration::ZERO);
 	assert!(env.has_notice("play.pipe_fallback"));
 	assert!(!env.has_notice("error.track_skipped"));
+	// 1 回目の再開は目録を作る取り直し、PipeInput の段は目録を作らない取り直し (同じ形式)
+	let format = Some("hls_aac_160k".to_string());
+	assert_eq!(
+		env.resolver.refresh_calls(),
+		vec![(a.clone(), format.clone())]
+	);
+	assert_eq!(
+		env.resolver.refresh_without_index_calls(),
+		vec![(a.clone(), format)]
+	);
 }
 
 /// プレイリストの SoundCloud の曲は、仮の題名と不明の長さを、再生の開始で解決の値に替えること。

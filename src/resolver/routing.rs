@@ -128,6 +128,33 @@ impl Resolver for RoutingResolver {
 		}
 	}
 
+	/// 目録を作らずに取り直す。SoundCloud だけ `SoundCloudResolver::refresh_without_index` へ渡す。
+	///
+	/// - SoundCloud 以外は `Resolver::refresh` と同じ (振り分けも同じ)
+	///
+	/// # 引数
+	/// - `key`: 曲の識別子
+	/// - `format_id`: YouTube・Bandcamp・SoundCloud で固定する形式 (添付と直リンクでは使わない)
+	///
+	/// # 戻り値
+	/// 新しい解決結果。SoundCloud の曲は目録なし
+	///
+	/// # エラー
+	/// 振り分け先の解決器の失敗
+	///
+	/// # 例
+	/// `let fresh = routing.refresh_without_index(&key, Some("hls_aac_160k")).await?;`
+	async fn refresh_without_index(
+		&self,
+		key: &TrackKey,
+		format_id: Option<&str>,
+	) -> Result<ResolvedStream, ResolveError> {
+		match key.kind() {
+			TrackKind::SoundCloud => self.soundcloud.refresh_without_index(key, format_id).await,
+			_ => Resolver::refresh(self, key, format_id).await,
+		}
+	}
+
 	/// 検索を `CachedResolver` へ渡す。
 	///
 	/// # 引数

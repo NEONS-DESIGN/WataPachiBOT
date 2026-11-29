@@ -481,6 +481,41 @@ async fn url_refresh_for_soundcloud_has_no_index() {
 }
 
 #[tokio::test]
+async fn refresh_without_index_for_soundcloud_fetches_no_segments() {
+	// PipeInput の段の取り直しは目録を作らない (一覧も断片も取らない)
+	let env = SoundCloudEnv::new().await;
+	let fresh = env
+		.routing
+		.refresh_without_index(&sc_key(), Some(TEST_FORMAT_ID))
+		.await
+		.unwrap();
+	assert!(fresh.hls.is_none());
+	assert_eq!(fresh.protocol, "m3u8_native");
+	assert_eq!(env.header_fetches(), 0);
+	assert_eq!(env.server.playlist_fetches(), 0);
+	assert!(matches!(
+		env.worker.requests().as_slice(),
+		[WorkerRequest::Resolve { format_id: Some(id), .. }] if id == TEST_FORMAT_ID
+	));
+	env.wait_rows("track_meta", 1).await;
+	assert_eq!(env.rows("resolve_cache").await, 0);
+}
+
+#[tokio::test]
+async fn refresh_without_index_is_rejected_when_disabled() {
+	let env = SoundCloudEnv::with(|config| config.enabled = false).await;
+	assert_eq!(
+		code_of(
+			env.routing
+				.refresh_without_index(&sc_key(), Some(TEST_FORMAT_ID))
+				.await
+		),
+		ResolveErrorCode::SoundCloudDisabled
+	);
+	assert_eq!(env.worker_calls(), 0);
+}
+
+#[tokio::test]
 async fn disabled_soundcloud_is_rejected_without_worker() {
 	let env = SoundCloudEnv::with(|c| c.enabled = false).await;
 	assert_eq!(
@@ -545,6 +580,35 @@ async fn encrypted_playlist_is_drm() {
 		code_of(env.routing.resolve(&sc_key(), Priority::Interactive).await),
 		ResolveErrorCode::Drm
 	);
+	assert_eq!(env.header_fetches(), 0);
+}
+
+#[tokio::test]
+async fn playlist_without_map_resolves_without_index() {
+	// 初期化の断片の無い一覧 (Opus の HLS など) は失敗にせず、目録なし (PipeInput で流れる) で返す
+	let env = SoundCloudEnv::new().await;
+	let text = String::from_utf8(env.server.file("/playlist.m3u8").to_vec()).unwrap();
+	let without_map: String = text
+		.lines()
+		.filter(|line| !line.starts_with("#EXT-X-MAP:"))
+		.map(|line| {
+			format!(
+				"{line}
+"
+			)
+		})
+		.collect();
+	assert_ne!(without_map, text);
+	env.server
+		.replace_file("/playlist.m3u8", without_map.into_bytes());
+	let stream = env
+		.routing
+		.resolve(&sc_key(), Priority::Interactive)
+		.await
+		.unwrap();
+	assert!(stream.hls.is_none());
+	assert_eq!(stream.filesize, 0);
+	assert_eq!(stream.protocol, "m3u8_native");
 	assert_eq!(env.header_fetches(), 0);
 }
 
