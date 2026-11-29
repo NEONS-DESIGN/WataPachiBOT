@@ -34,7 +34,7 @@ import request_budget
 import speedups
 # 予備設定の記憶と失敗の型は別のモジュールに置く。従来どおり worker からも参照できるようにする
 from fallback import FallbackFailedError, FallbackMemory
-from protocol import UnsupportedUrlError, classify_error, cookie_failure, is_bot_check, validate_url
+from protocol import UnsupportedUrlError, classify_error, cookie_failure, is_bot_check, is_soundcloud_url, validate_url
 from runner import BoundedRunner
 
 # 既定の形式。opus を優先し、無ければ音声のみ、それも無ければ最良
@@ -165,7 +165,19 @@ def reset_connections(instances: list[Any]) -> None:
 
 # yt-dlp に許可する extractor 名の正規表現。YouTube 系と Bandcamp の曲・アルバムのみで generic を含めない (任意ホストへの接続を防ぐ)
 # yt-dlp は名前全体に fullmatch で当てる (IE_NAME は youtube、youtube:search、youtube:tab、YoutubeYtBe、Bandcamp、Bandcamp:album など)
-ALLOWED_EXTRACTORS = (r"(?i)youtube(:.*)?", r"(?i)youtubeytbe", r"(?i)bandcamp", r"(?i)bandcamp:album")
+ALLOWED_EXTRACTORS = (
+	r"(?i)youtube(:.*)?", r"(?i)youtubeytbe", r"(?i)bandcamp", r"(?i)bandcamp:album",
+	r"(?i)soundcloud", r"(?i)soundcloud:set",
+)
+
+# SoundCloud の形式の選び方。HLS の AAC、無ければ progressive の MP3、最後に何でも。試聴 (preview) の形式は前の 2 つから外す
+SOUNDCLOUD_FORMAT = (
+	"bestaudio[format_id^=hls_aac][format_id!*=preview]/bestaudio[format_id^=http_mp3][format_id!*=preview]/bestaudio"
+)
+# 選ばれた形式の format_id にこの語があれば、試聴だけの曲として断る
+SOUNDCLOUD_PREVIEW_MARK = "preview"
+# HLS の protocol 名。期限と大きさは Rust 側が一覧から決めるため、応答では None にする
+HLS_PROTOCOLS = ("m3u8", "m3u8_native")
 
 # Bandcamp の再生用 URL のホストの接尾辞と、期限 (unix 秒) を持つ問い合わせの鍵
 BANDCAMP_STREAM_HOST_SUFFIX = "bcbits.com"
@@ -475,6 +487,36 @@ def bandcamp_expiry(stream_url: object) -> int | None:
 	return int(match.group(1)) if match else None
 
 
+def is_soundcloud_target(url: str) -> bool:
+	"""
+	検査済みの URL が SoundCloud のものか返す。
+
+	Args:
+		url: validate_url を通った URL
+	Returns:
+		SoundCloud の曲・プレイリストの URL なら True
+	Example:
+		is_soundcloud_target("https://soundcloud.com/forss/flickermood") -> True
+	"""
+	parsed = urllib.parse.urlparse(url)
+	return parsed.hostname is not None and is_soundcloud_url(parsed.hostname, parsed.path, parsed.query)
+
+
+def expiry_from_url(stream_url: object) -> int | None:
+	"""
+	再生用 URL から期限 (unix 秒) を取り出す。YouTube の expire、無ければ Bandcamp の ts。
+
+	Args:
+		stream_url: 再生用の URL (文字列以外や None は期限なし)
+	Returns:
+		期限、取り出せなければ None
+	Example:
+		expiry_from_url("https://x.invalid/a?expire=99") -> 99
+	"""
+	match = re.search(r"[?&/]expire[=/](\d+)", stream_url if isinstance(stream_url, str) else "")
+	return int(match.group(1)) if match else bandcamp_expiry(stream_url)
+
+
 def collect_entries(raw: Any, limit: int) -> tuple[list[dict[str, Any]], bool]:
 	"""
 	yt-dlp の一覧の要素を 1 件ずつ読み、id、title、duration だけの辞書にする。
@@ -518,6 +560,10 @@ def collect_entries(raw: Any, limit: int) -> tuple[list[dict[str, Any]], bool]:
 	return entries, False
 
 
+class PreviewOnlyError(Exception):
+	"""選ばれた形式が試聴 (preview) だけの曲。応答では preview になる"""
+
+
 class Worker:
 	"""
 	yt_dlp のインスタンスを保持して要求を処理する。スレッド間で共有しないこと。
@@ -546,6 +592,10 @@ class Worker:
 		self._stream_base = {**options, **(stream_options or {})}
 		self.stream = yt_dlp.YoutubeDL({**self._stream_base, "format": DEFAULT_FORMAT})
 		self.flat = yt_dlp.YoutubeDL({**options, "extract_flat": "in_playlist", "noplaylist": False})
+		# SoundCloud 用の設定。Cookie を含めない。インスタンスは最初の SoundCloud の要求で作る (メインスレッドだけが使う)
+		self._soundcloud_base = {key: value for key, value in options.items() if key not in COOKIE_OPTION_KEYS}
+		self._soundcloud_streams: dict[str | None, Any] = {}
+		self._soundcloud_flat: Any | None = None
 		# format_id ごとの固定用インスタンス。同じ形式の再利用で生成コストを避ける。キーの None は既定の形式
 		self._pinned: dict[str | None, Any] = {None: self.stream}
 		# 最後に通信を伴う要求を処理した、または接続を温めた時刻 (_now の値)。放置の後に接続を張り直す判定に使う
@@ -870,6 +920,8 @@ class Worker:
 			worker.resolve("https://www.youtube.com/watch?v=jNQXAC9IVRw", None)["fallback"] -> False
 		"""
 		validate_url(url)
+		if is_soundcloud_target(url):
+			return self._resolve_soundcloud(url, format_id)
 		info, used_fallback = self._extract_stream(url, format_id)
 		if info.get("entries") is not None and not info.get("url"):
 			raise ValueError("resolve に再生リストの URL が渡されました")
@@ -877,11 +929,76 @@ class Worker:
 		# 概算 (filesize_approx) は使わない。Rust 側が byte 単位で Range を取るため、正確な値だけ返す
 		# 正確な値が無ければ None を返し、Rust 側が Range 要求で全長を得る
 		result["filesize"] = info.get("filesize") or None
-		match = re.search(r"[?&/]expire[=/](\d+)", info.get("url") or "")
-		result["expires_at"] = int(match.group(1)) if match else bandcamp_expiry(info.get("url"))
+		result["expires_at"] = expiry_from_url(info.get("url"))
 		result["is_live"] = bool(info.get("is_live"))
 		result["available_at"] = selected_available_at(info)
 		result["fallback"] = used_fallback
+		return result
+
+	def _soundcloud_stream(self, format_id: str | None) -> Any:
+		"""
+		SoundCloud の解決用インスタンスを返す。無ければ Cookie なしで作る。メインスレッドだけが呼ぶこと。
+
+		Args:
+			format_id: 固定する形式。None なら SOUNDCLOUD_FORMAT
+		Returns:
+			YoutubeDL のインスタンス (形式ごとに 1 つ)
+		Example:
+			self._soundcloud_stream(None).extract_info(url, download=False)
+		"""
+		key = format_id or None
+		if key not in self._soundcloud_streams:
+			self._soundcloud_streams[key] = self._yt_dlp.YoutubeDL({**self._soundcloud_base, "format": key or SOUNDCLOUD_FORMAT})
+		return self._soundcloud_streams[key]
+
+	def _soundcloud_list(self) -> Any:
+		"""
+		SoundCloud の一覧用インスタンスを返す。無ければ Cookie なしで作る。メインスレッドだけが呼ぶこと。
+
+		Returns:
+			YoutubeDL のインスタンス
+		Example:
+			self._soundcloud_list().extract_info(url, download=False, process=False)
+		"""
+		if self._soundcloud_flat is None:
+			self._soundcloud_flat = self._yt_dlp.YoutubeDL(
+				{**self._soundcloud_base, "extract_flat": "in_playlist", "noplaylist": False},
+			)
+		return self._soundcloud_flat
+
+	def _resolve_soundcloud(self, url: str, format_id: str | None) -> dict[str, Any]:
+		"""
+		SoundCloud の 1 曲を解決する。Cookie も予備設定での取り直しも使わず、1 回だけ取得する。
+		- 選ばれた形式が試聴だけなら PreviewOnlyError。DRM と地域制限は yt-dlp の例外のまま返し、取り直さない
+		- HLS は expires_at と filesize を None にする (Rust 側が一覧から決める)
+
+		Args:
+			url: 検査済みの SoundCloud の URL
+			format_id: 固定する形式。None なら SOUNDCLOUD_FORMAT
+		Returns:
+			resolve と同じ形の辞書 (fallback は常に False)
+		Raises:
+			yt_dlp.utils.DownloadError: 解決できない場合
+			PreviewOnlyError: 試聴の形式しか無い場合
+			ValueError: 結果が再生リストで url を持たない場合
+		Example:
+			self._resolve_soundcloud("https://soundcloud.com/forss/flickermood", None)["protocol"] -> "m3u8_native"
+		"""
+		info = self._soundcloud_stream(format_id).extract_info(url, download=False)
+		if info.get("entries") is not None and not info.get("url"):
+			raise ValueError("resolve に再生リストの URL が渡されました")
+		if SOUNDCLOUD_PREVIEW_MARK in str(info.get("format_id") or "").lower():
+			raise PreviewOnlyError("soundcloud preview only")
+		result = {key: info.get(key) for key in RESOLVE_KEYS}
+		if info.get("protocol") in HLS_PROTOCOLS:
+			result["filesize"] = None
+			result["expires_at"] = None
+		else:
+			result["filesize"] = info.get("filesize") or None
+			result["expires_at"] = expiry_from_url(info.get("url"))
+		result["is_live"] = bool(info.get("is_live"))
+		result["available_at"] = selected_available_at(info)
+		result["fallback"] = False
 		return result
 
 	def flat_playlist(self, url: str, limit: int) -> dict[str, Any]:
@@ -900,6 +1017,8 @@ class Worker:
 			worker.flat_playlist("https://www.youtube.com/playlist?list=PL...", 100)["entries"]
 		"""
 		validate_url(url)
+		if is_soundcloud_target(url):
+			return self._extract_list(url, limit, self._soundcloud_list())
 		return self._extract_list(self._mix_watch_url(url), limit)
 
 	def _mix_watch_url(self, url: str) -> str:
@@ -938,7 +1057,7 @@ class Worker:
 			return url
 		return f"{MIX_WATCH_URL}?{urllib.parse.urlencode({'v': video_id, 'list': playlist_id})}"
 
-	def _extract_list(self, target: str, limit: int) -> dict[str, Any]:
+	def _extract_list(self, target: str, limit: int, lister: Any | None = None) -> dict[str, Any]:
 		"""
 		一覧用インスタンスで取得して整形する。URL の検査は呼び出し側で済ませること。
 		- yt-dlp には一覧を処理させず (process=False)、要素を 1 件ずつ読む。次のページの取得は要素を読むときに起きる
@@ -951,6 +1070,7 @@ class Worker:
 		Args:
 			target: URL または ytsearch 形式の文字列
 			limit: 返す上限件数
+			lister: 取得に使う一覧用インスタンス。None なら self.flat (SoundCloud は Cookie なしのもの)
 		Returns:
 			title、entries、truncated を含む辞書
 		Raises:
@@ -959,13 +1079,13 @@ class Worker:
 		Example:
 			self._extract_list("ytsearch1:abc", 1)
 		"""
-		info = self._extract_list_info(target)
+		info = self._extract_list_info(target, lister or self.flat)
 		entries, truncated = collect_entries(info.get("entries"), limit)
 		if truncated:
 			speedups.log(f"list_truncated: {len(entries)} entries: {target}")
 		return {"title": info.get("title"), "entries": entries, "truncated": truncated}
 
-	def _extract_list_info(self, target: str) -> dict[str, Any]:
+	def _extract_list_info(self, target: str, lister: Any) -> dict[str, Any]:
 		"""
 		一覧の情報を、要素を処理させずに取得する。yt-dlp が返す転送 (url、url_transparent) はたどる。
 		- 転送先も一覧用インスタンスで取る。extractor は allowed_extractors の範囲に限られる (YouTube 以外へ行かない)
@@ -973,20 +1093,21 @@ class Worker:
 
 		Args:
 			target: URL または ytsearch 形式の文字列
+			lister: 取得に使う一覧用インスタンス
 		Returns:
 			yt-dlp の結果の辞書 (entries は未処理のイテラブル)
 		Raises:
 			yt_dlp.utils.DownloadError: 取得できない場合
 			ValueError: 結果が無い、または転送が MAX_LIST_REDIRECTS 回を超えた場合
 		Example:
-			info = self._extract_list_info("https://www.youtube.com/playlist?list=PLabc")
+			info = self._extract_list_info("https://www.youtube.com/playlist?list=PLabc", self.flat)
 		"""
-		info = self.flat.extract_info(target, download=False, process=False)
+		info = lister.extract_info(target, download=False, process=False)
 		for _ in range(MAX_LIST_REDIRECTS):
 			if not isinstance(info, dict) or info.get("_type") not in LIST_REDIRECT_TYPES:
 				break
 			title = info.get("title")
-			info = self.flat.extract_info(info.get("url"), download=False, ie_key=info.get("ie_key"), process=False)
+			info = lister.extract_info(info.get("url"), download=False, ie_key=info.get("ie_key"), process=False)
 			if isinstance(info, dict) and not info.get("title") and title:
 				info["title"] = title
 		if not isinstance(info, dict):
@@ -1061,7 +1182,8 @@ class Worker:
 		Example:
 			reset_connections(self._main_instances())
 		"""
-		return [*self._pinned.values(), self.flat]
+		soundcloud_flat = [] if self._soundcloud_flat is None else [self._soundcloud_flat]
+		return [*self._pinned.values(), self.flat, *self._soundcloud_streams.values(), *soundcloud_flat]
 
 	def after_response(self) -> None:
 		"""
@@ -1149,6 +1271,8 @@ def error_response(request_id: Any, error: Exception) -> dict[str, Any]:
 	message = str(error)
 	if isinstance(error, UnsupportedUrlError):
 		code = "unsupported_url"
+	elif isinstance(error, PreviewOnlyError):
+		code = "preview"
 	elif isinstance(error, FallbackFailedError):
 		code = classify_error(str(error.first))
 		if code == "internal":

@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 OPS: tuple[str, ...] = ("resolve", "flat_playlist", "search", "ping")
 
 # エラーコード。protocol.json の error_codes と同じ順序にする
-ERROR_CODES: tuple[str, ...] = ("not_found", "private", "geo_blocked", "age_restricted", "rate_limited", "unsupported_url", "internal")
+ERROR_CODES: tuple[str, ...] = ("not_found", "private", "geo_blocked", "age_restricted", "rate_limited", "unsupported_url", "internal", "preview", "drm")
 
 # ボット判定 ("Sign in to confirm you're not a bot") の文言。rate_limited の規則の一部で、
 # 予備設定 (TLS 偽装) で取り直すかの判定 (is_bot_check) にも使う
@@ -23,6 +23,8 @@ ERROR_PATTERNS: tuple[tuple[str, str], ...] = (
 	("age_restricted", r"confirm your age|age.?restrict|inappropriate for some users"),
 	("rate_limited", rf"rate.?limit|too many requests|http error 429|{BOT_CHECK_PATTERN}"),
 	("private", r"private video|video is private"),
+	# DRM 保護の曲 (SoundCloud の一部) は再生できない。地域制限の文言と取り違えないよう、先に判定する
+	("drm", r"drm protected"),
 	# yt-dlp の YouTube の地域制限は "The uploader has not made this video available in your country"
 	# (動画の再生画面の文言をそのまま使う)。既定の文言は "...not available from your location due to geo restriction"
 	(
@@ -124,6 +126,25 @@ BANDCAMP_HOST_SUFFIX = ".bandcamp.com"
 # Bandcamp で受け付けるパスの接頭辞 (曲とアルバムのみ)
 BANDCAMP_PATH_PREFIXES: tuple[str, ...] = ("/track/", "/album/")
 
+# SoundCloud のページのホスト (完全一致)。api-v2 は曲の番号の形だけに使う
+SOUNDCLOUD_PAGE_HOSTS: frozenset[str] = frozenset(("soundcloud.com", "www.soundcloud.com", "m.soundcloud.com"))
+SOUNDCLOUD_API_HOST = "api-v2.soundcloud.com"
+
+# SoundCloud のユーザー名・曲名・プレイリスト名の 1 区間 (ASCII の英数字、_、-)
+SOUNDCLOUD_NAME_PATTERN = r"[A-Za-z0-9_-]+"
+# 非公開の曲・プレイリストの共有の鍵 (s-<token>)
+SOUNDCLOUD_TOKEN_PATTERN = r"s-[A-Za-z0-9_-]+"
+
+# 曲でもプレイリストでもないページの先頭の区間 (ユーザーの下の同名の区間も、ユーザーのページとして断る)
+SOUNDCLOUD_RESERVED_SEGMENTS: frozenset[str] = frozenset((
+	"sets", "tracks", "albums", "reposts", "likes", "spotlight", "comments", "stations", "discover", "you", "upload", "search",
+))
+
+SOUNDCLOUD_TRACK_PATH = re.compile(rf"/({SOUNDCLOUD_NAME_PATTERN})/({SOUNDCLOUD_NAME_PATTERN})(?:/{SOUNDCLOUD_TOKEN_PATTERN})?")
+SOUNDCLOUD_SET_PATH = re.compile(rf"/({SOUNDCLOUD_NAME_PATTERN})/sets/{SOUNDCLOUD_NAME_PATTERN}(?:/{SOUNDCLOUD_TOKEN_PATTERN})?")
+SOUNDCLOUD_API_TRACK_PATH = re.compile(r"/tracks/\d+")
+SOUNDCLOUD_API_QUERY = re.compile(rf"secret_token={SOUNDCLOUD_TOKEN_PATTERN}")
+
 # 受け付ける URL のスキーム
 ALLOWED_SCHEMES: frozenset[str] = frozenset(("http", "https"))
 
@@ -134,7 +155,7 @@ class UnsupportedUrlError(ValueError):
 
 def validate_url(url: object) -> str:
 	"""
-	URL が YouTube か Bandcamp の曲・アルバムのものか検査する。SSRF の防止が目的 (URL は利用者の入力で、ワーカーは Cookie を持つ)。
+	URL が YouTube、Bandcamp の曲・アルバム、SoundCloud の曲・プレイリストのものか検査する。SSRF の防止が目的 (URL は利用者の入力で、ワーカーは Cookie を持つ)。
 
 	Args:
 		url: 要求に入っていた URL
@@ -142,7 +163,7 @@ def validate_url(url: object) -> str:
 		検査を通った URL (そのまま)
 	Raises:
 		UnsupportedUrlError: 文字列でない、スキームが http / https でない、
-			ユーザー情報やポートを含む、ホストが ALLOWED_HOSTS に完全一致せず、Bandcamp の曲・アルバムでもない場合
+			ユーザー情報やポートを含む、ホストが ALLOWED_HOSTS に完全一致せず、Bandcamp の曲・アルバムでも SoundCloud の曲・プレイリストでもない場合
 	Example:
 		validate_url("https://youtu.be/abc") -> "https://youtu.be/abc"
 	"""
@@ -158,7 +179,7 @@ def validate_url(url: object) -> str:
 		raise UnsupportedUrlError("unsupported url")
 	if port is not None or host is None:
 		raise UnsupportedUrlError("unsupported url")
-	if host in ALLOWED_HOSTS or is_bandcamp_page(host, parsed.path):
+	if host in ALLOWED_HOSTS or is_bandcamp_page(host, parsed.path) or is_soundcloud_url(host, parsed.path, parsed.query):
 		return url
 	raise UnsupportedUrlError("unsupported url")
 
@@ -182,3 +203,34 @@ def is_bandcamp_page(host: str, path: str) -> bool:
 	if not host.endswith(BANDCAMP_HOST_SUFFIX) or host == BANDCAMP_HOST_SUFFIX.lstrip("."):
 		return False
 	return path.startswith(BANDCAMP_PATH_PREFIXES)
+
+
+def is_soundcloud_url(host: str, path: str, query: str) -> bool:
+	"""
+	SoundCloud の曲またはプレイリストの URL か判定する。
+	- ページ (soundcloud.com、www.、m.): /<user>/<track>、/<user>/<track>/s-<token>、/<user>/sets/<name>(/s-<token>)。
+		問い合わせは付けない。先頭の区間と、曲の位置の区間が SOUNDCLOUD_RESERVED_SEGMENTS の語なら曲ではない
+	- api-v2.soundcloud.com: /tracks/<数字> に、任意で secret_token=s-<token> だけの問い合わせ
+	- 短縮のホスト (on.soundcloud.com) と、末尾が一致するだけの別ドメインは偽
+
+	Args:
+		host: URL のホスト (urlparse の hostname。小文字)
+		path: URL のパス
+		query: URL の問い合わせ (? の後ろ)
+	Returns:
+		SoundCloud の曲かプレイリストの URL なら True
+	Raises:
+		なし
+	Example:
+		is_soundcloud_url("soundcloud.com", "/forss/flickermood", "") -> True
+	"""
+	if host == SOUNDCLOUD_API_HOST:
+		return SOUNDCLOUD_API_TRACK_PATH.fullmatch(path) is not None and (not query or SOUNDCLOUD_API_QUERY.fullmatch(query) is not None)
+	if host not in SOUNDCLOUD_PAGE_HOSTS or query:
+		return False
+	if SOUNDCLOUD_SET_PATH.fullmatch(path):
+		return path.split("/")[1] not in SOUNDCLOUD_RESERVED_SEGMENTS
+	matched = SOUNDCLOUD_TRACK_PATH.fullmatch(path)
+	if matched is None:
+		return False
+	return not any(segment in SOUNDCLOUD_RESERVED_SEGMENTS for segment in matched.groups())

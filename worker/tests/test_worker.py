@@ -22,7 +22,7 @@ import speedups
 from conftest import FakeDirector, FakeRequest, install_fake_yt_dlp
 from protocol import (
 	COOKIE_FAILURE_INVALID, COOKIE_FAILURE_JS_CHALLENGE, ERROR_CODES, OPS, UnsupportedUrlError, classify_error,
-	cookie_failure, is_bot_check, validate_url,
+	cookie_failure, is_bot_check, is_soundcloud_url, validate_url,
 )
 from worker import DEFAULT_PLAYLIST_LIMIT, StderrLogger, first_mix_video_id, mix_playlist_id
 
@@ -448,7 +448,7 @@ def test_allowed_extractors_fullmatch_youtube_family():
 	allowed = ["youtube", "youtube:search", "youtube:tab", "youtube:playlist", "YoutubeYtBe", "youtube:music:search_url"]
 	for name in allowed:
 		assert any(re.fullmatch(p, name) for p in ALLOWED_EXTRACTORS), name
-	for name in ["Generic", "generic", "niconico", "soundcloud"]:
+	for name in ["Generic", "generic", "niconico", "vimeo"]:
 		assert not any(re.fullmatch(p, name) for p in ALLOWED_EXTRACTORS), name
 
 
@@ -1063,3 +1063,174 @@ def test_flat_entries_carry_url_for_non_youtube(monkeypatch, deno_on_path) -> No
 	result = worker.flat_playlist(album, 10)
 	assert result["entries"][0] == {"id": "1317106790", "title": "Entropy", "duration": None, "url": BANDCAMP_TRACK_URL}
 	assert result["entries"][1] == {"id": "jNQXAC9IVRw", "title": "Y", "duration": 1}
+
+
+SOUNDCLOUD_TRACK_URL = "https://soundcloud.com/forss/flickermood"
+SOUNDCLOUD_SET_URL = "https://soundcloud.com/leviryan/sets/out-of-spite"
+HLS_INFO = {
+	"id": "1", "title": "t", "url": "https://playback.media-streaming.soundcloud.cloud/x/playlist.m3u8?Policy=p&Signature=s",
+	"format_id": "hls_aac_160k", "protocol": "m3u8_native", "ext": "m4a", "filesize": 123,
+	"webpage_url": SOUNDCLOUD_TRACK_URL,
+}
+
+
+def test_validate_url_accepts_soundcloud_forms() -> None:
+	"""SoundCloud の曲・プレイリスト・曲の番号の形を通し、他を断る"""
+	for url in (
+		SOUNDCLOUD_TRACK_URL,
+		"https://m.soundcloud.com/forss/flickermood",
+		"https://www.soundcloud.com/forss/flickermood",
+		"https://soundcloud.com/forss/flickermood/s-AbC",
+		SOUNDCLOUD_SET_URL,
+		"https://soundcloud.com/leviryan/sets/out-of-spite/s-AbC",
+		"https://api-v2.soundcloud.com/tracks/1378971022",
+		"https://api-v2.soundcloud.com/tracks/1378971022?secret_token=s-XyZ",
+	):
+		assert validate_url(url) == url
+	for url in (
+		"https://soundcloud.com/forss",
+		"https://soundcloud.com/forss/sets",
+		"https://soundcloud.com/forss/likes",
+		"https://soundcloud.com/discover/sets",
+		"https://soundcloud.com/you/library",
+		"https://soundcloud.com/forss/flickermood?utm=1",
+		"https://soundcloud.com/forss/flickermood/",
+		"https://api-v2.soundcloud.com/tracks/1?client_id=x",
+		"https://api-v2.soundcloud.com/tracks/1?secret_token=s-a&client_id=x",
+		"https://api-v2.soundcloud.com/tracks/abc",
+		"https://api-v2.soundcloud.com/users/1",
+		"https://evilsoundcloud.com/a/b",
+		"https://soundcloud.com.evil.example/a/b",
+		"https://on.soundcloud.com/AbCd1",
+		"https://soundcloud.com:8443/a/b",
+		"https://user:pw@soundcloud.com/a/b",
+	):
+		with pytest.raises(UnsupportedUrlError):
+			validate_url(url)
+	assert not is_soundcloud_url("soundcloud.com", "/forss", "")
+
+
+def test_classify_drm() -> None:
+	"""yt-dlp の DRM の文言を drm に分類する (地域制限より先)"""
+	assert classify_error("ERROR: [soundcloud] 123: This video is DRM protected") == "drm"
+	assert classify_error("This track is not available in your country") == "geo_blocked"
+
+
+def test_allowed_extractors_fullmatch_soundcloud_tracks_and_sets_only() -> None:
+	"""SoundCloud の曲とプレイリストの抽出器だけを通し、ユーザーや検索は通さない"""
+	import re
+
+	from worker import ALLOWED_EXTRACTORS
+
+	for name in ("Soundcloud", "soundcloud:set"):
+		assert any(re.fullmatch(p, name) for p in ALLOWED_EXTRACTORS), name
+	for name in ("soundcloud:user", "soundcloud:search", "SoundcloudEmbed"):
+		assert not any(re.fullmatch(p, name) for p in ALLOWED_EXTRACTORS), name
+
+
+def soundcloud_worker(monkeypatch: pytest.MonkeyPatch, results: dict[str, Any], cookies: str | None = None) -> tuple[Any, list[dict[str, Any]]]:
+	"""
+	extract_info の呼び出し (インスタンスの設定と url) を記録する Worker を作る。
+
+	Args:
+		monkeypatch: pytest の monkeypatch
+		results: URL と、その extract_info の戻り値 (または送出する例外) の対応
+		cookies: Worker に渡す Cookie の指定
+	Returns:
+		(Worker、呼び出しの記録 (params、url) の一覧)
+	Example:
+		worker, calls = soundcloud_worker(monkeypatch, {SOUNDCLOUD_TRACK_URL: HLS_INFO})
+	"""
+	fake = install_fake_yt_dlp(monkeypatch)
+	calls: list[dict[str, Any]] = []
+
+	def extract(self: Any, url: str, download: bool = False, ie_key: str | None = None, process: bool = True) -> Any:
+		"""Returns: results の値。呼び出しを記録する。Raises: 値が例外のときはそれ"""
+		calls.append({"params": self.params, "url": url})
+		value = results[url]
+		if isinstance(value, Exception):
+			raise value
+		return value
+
+	monkeypatch.setattr(fake.YoutubeDL, "extract_info", extract)
+	import worker as worker_module
+
+	return worker_module.Worker(worker_module.build_options("cache", cookies, None)), calls
+
+
+def test_soundcloud_resolve_hls_has_no_cookies_and_no_expiry(monkeypatch, deno_on_path) -> None:
+	"""SoundCloud の解決は Cookie なしの専用の形式で 1 回だけ取得し、HLS は期限と大きさを None にする"""
+	from worker import SOUNDCLOUD_FORMAT
+
+	worker, calls = soundcloud_worker(monkeypatch, {SOUNDCLOUD_TRACK_URL: HLS_INFO}, cookies="firefox")
+	result = worker.resolve(SOUNDCLOUD_TRACK_URL, None)
+	assert len(calls) == 1
+	assert calls[0]["params"]["format"] == SOUNDCLOUD_FORMAT
+	assert not any(key in calls[0]["params"] for key in ("cookiesfrombrowser", "cookiefile"))
+	assert result["protocol"] == "m3u8_native"
+	assert result["expires_at"] is None
+	assert result["filesize"] is None
+	assert result["webpage_url"] == SOUNDCLOUD_TRACK_URL
+	assert result["fallback"] is False
+
+
+def test_soundcloud_resolve_progressive_keeps_expiry_and_filesize(monkeypatch, deno_on_path) -> None:
+	"""progressive の MP3 は URL の期限と大きさを今までどおり返す"""
+	info = {**HLS_INFO, "format_id": "http_mp3_128", "protocol": "https", "url": "https://x.invalid/a.mp3?expire=77"}
+	worker, _ = soundcloud_worker(monkeypatch, {SOUNDCLOUD_TRACK_URL: info})
+	result = worker.resolve(SOUNDCLOUD_TRACK_URL, None)
+	assert result["expires_at"] == 77
+	assert result["filesize"] == 123
+
+
+def test_soundcloud_resolve_rejects_preview_format(monkeypatch, deno_on_path) -> None:
+	"""選ばれた形式が試聴なら preview を返し、取り直さない"""
+	import worker as worker_module
+
+	preview = {**HLS_INFO, "format_id": "hls_aac_160k_preview"}
+	worker, calls = soundcloud_worker(monkeypatch, {SOUNDCLOUD_TRACK_URL: preview}, cookies="firefox")
+	with pytest.raises(worker_module.PreviewOnlyError) as raised:
+		worker.resolve(SOUNDCLOUD_TRACK_URL, None)
+	assert worker_module.error_response(1, raised.value)["error"]["code"] == "preview"
+	assert len(calls) == 1
+
+
+def test_soundcloud_failures_are_final_and_classified(monkeypatch, deno_on_path) -> None:
+	"""DRM と地域制限は取り直さず、それぞれ drm と geo_blocked になる"""
+	import worker as worker_module
+	from conftest import FakeDownloadError
+
+	for message, code in (
+		("ERROR: [soundcloud] 1: This video is DRM protected", "drm"),
+		("ERROR: [soundcloud] 1: This track is not available in your country", "geo_blocked"),
+	):
+		worker, calls = soundcloud_worker(monkeypatch, {SOUNDCLOUD_TRACK_URL: FakeDownloadError(message)}, cookies="firefox")
+		with pytest.raises(FakeDownloadError) as raised:
+			worker.resolve(SOUNDCLOUD_TRACK_URL, None)
+		assert worker_module.error_response(1, raised.value)["error"]["code"] == code
+		assert len(calls) == 1
+
+
+def test_soundcloud_pinned_format_uses_own_instance(monkeypatch, deno_on_path) -> None:
+	"""format_id の固定は SoundCloud の専用インスタンスの format に使う。同じ形式のインスタンスは使い回す"""
+	worker, calls = soundcloud_worker(monkeypatch, {SOUNDCLOUD_TRACK_URL: HLS_INFO})
+	worker.resolve(SOUNDCLOUD_TRACK_URL, "hls_aac_160k")
+	worker.resolve(SOUNDCLOUD_TRACK_URL, "hls_aac_160k")
+	assert [call["params"]["format"] for call in calls] == ["hls_aac_160k", "hls_aac_160k"]
+	assert calls[0]["params"] is calls[1]["params"]
+	assert "cookiesfrombrowser" not in calls[0]["params"]
+
+
+def test_soundcloud_flat_playlist_uses_cookieless_flat_and_keeps_url(monkeypatch, deno_on_path) -> None:
+	"""プレイリストの一覧は Cookie なしの一覧用インスタンスで取り、各要素の url を残す"""
+	track_url = "https://api-v2.soundcloud.com/tracks/1378971022?secret_token=s-XyZ"
+	worker, calls = soundcloud_worker(monkeypatch, {
+		SOUNDCLOUD_SET_URL: {"_type": "playlist", "title": "Spite", "entries": [
+			{"id": "1378971022", "url": track_url, "title": "A", "duration": 10},
+		]},
+	}, cookies="firefox")
+	result = worker.flat_playlist(SOUNDCLOUD_SET_URL, 10)
+	assert result["entries"] == [{"id": "1378971022", "title": "A", "duration": 10, "url": track_url}]
+	params = calls[0]["params"]
+	assert params["extract_flat"] == "in_playlist"
+	assert "cookiesfrombrowser" not in params
