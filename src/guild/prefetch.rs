@@ -317,10 +317,11 @@ impl Prefetcher {
 		self.preloaded = Some((video_id, track, format_id));
 	}
 
-	/// `preload` の失敗を記録する。同じ曲では `preload` を求めなくなる。
+	/// `preload` の失敗、または準備しない曲 (ライブ配信、PipeInput の曲) を記録する。
+	/// 同じ曲では `preload` を求めなくなる。解決の結果は残す
 	///
 	/// # 引数
-	/// - `video_id`: 準備に失敗した曲
+	/// - `video_id`: 準備に失敗した、または準備しない曲
 	///
 	/// # 呼び出し例
 	/// ```ignore

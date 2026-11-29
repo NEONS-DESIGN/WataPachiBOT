@@ -1580,6 +1580,8 @@ impl GuildActor {
 	/// 次の曲を `preload` で準備する。失敗したらその曲では繰り返さない。
 	///
 	/// - ライブ配信は準備しない (準備の失敗として扱う)。再生の直前に解決し直され、`play_stream` で飛ばす
+	/// - PipeInput で再生する曲 (https 以外の配信) は準備しない。準備の時点で yt-dlp を起動し、今の曲が終わるまで
+	///   プロセスと接続を持ち続けるため。解決の結果は先読みの状態に残し、再生を始めるときに使う
 	///
 	/// # 引数
 	/// - `stream`: 次の曲のストリーム
@@ -1590,8 +1592,8 @@ impl GuildActor {
 	/// ```
 	async fn preload(&mut self, stream: ResolvedStream) {
 		let video_id = stream.video_id.clone();
-		// ライブ配信は準備しない。再生の直前に解決し直し、play_stream で飛ばす
-		if stream.is_live {
+		// ライブ配信と PipeInput の曲は準備しない (ライブ配信は play_stream で飛ばす)
+		if uses_pipe(&stream) {
 			self.prefetch.mark_preload_failed(video_id);
 			return;
 		}
@@ -2524,7 +2526,7 @@ fn play_request(
 	force_pipe: bool,
 	paused: bool,
 ) -> PlayRequest {
-	let use_pipe = force_pipe || stream.is_live || stream.protocol != CHUNKED_PROTOCOL;
+	let use_pipe = force_pipe || uses_pipe(&stream);
 	PlayRequest {
 		video_id: stream.video_id.clone(),
 		stream: Some(stream),
@@ -2533,6 +2535,22 @@ fn play_request(
 		use_pipe,
 		paused,
 	}
+}
+
+/// 配信の種類から、PipeInput で再生するか (ライブ配信と https 以外の配信)。
+///
+/// # 引数
+/// - `stream`: 解決済みのストリーム
+///
+/// # 戻り値
+/// PipeInput で再生するなら true
+///
+/// # 呼び出し例
+/// ```ignore
+/// if uses_pipe(&stream) { /* 準備しない */ }
+/// ```
+fn uses_pipe(stream: &ResolvedStream) -> bool {
+	stream.is_live || stream.protocol != CHUNKED_PROTOCOL
 }
 
 /// 設定を読めないときの既定値。ループは無効。

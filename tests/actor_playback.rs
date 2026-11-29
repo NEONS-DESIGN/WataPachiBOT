@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use actor_env::*;
 use fake_audio::{AudioCall, AudioOp, FakeAudio};
 use fake_notifier::Logged::{Edited, Sent};
-use watapachi_bot::audio::backend::{AudioError, AudioEvent};
+use watapachi_bot::audio::backend::{AudioError, AudioEvent, PlayRequest};
 use watapachi_bot::db::queue::NewQueueItem;
 use watapachi_bot::db::settings;
 use watapachi_bot::domain::{ChannelId, GuildId, Priority, ResolveError, UserId, VideoId};
@@ -465,6 +465,42 @@ async fn next_track_is_preloaded() {
 		Some(vec![("title", title(&b))])
 	);
 	assert_eq!(env.playback()[0].item.video_id, b);
+}
+
+/// PipeInput で再生する次の曲 (https 以外の配信) は準備 (`preload`) せず、解決の結果だけを持って再生に使うこと。
+///
+/// - 準備すると yt-dlp を起動し、今の曲が終わるまでプロセスと接続を持ち続けるため
+#[tokio::test]
+async fn pipe_track_is_not_preloaded_but_reuses_resolve() {
+	let env = Env::new();
+	let (a, b) = (vid('a'), vid('b'));
+	env.set_playlist(&[&a, &b]);
+	let mut hls = stream(&b);
+	hls.protocol = "m3u8_native".to_string();
+	env.resolver.set_result(&b, Ok(hls.clone()));
+
+	env.play(PLAYLIST_URL);
+	wait_until("次の曲の先読み", || {
+		env.resolver.resolve_count(&b) == 1
+	})
+	.await;
+	env.barrier().await;
+	assert!(
+		preloads(&env.audio).is_empty(),
+		"PipeInput の曲は準備しない"
+	);
+
+	end_track(&env, &a).await;
+	wait_until("2 曲目の再生", || started(&env.audio, &b)).await;
+	env.barrier().await;
+	let expected = PlayRequest {
+		video_id: b.clone(),
+		stream: Some(hls),
+		use_pipe: true,
+		..expected_request(&env, &b)
+	};
+	assert_eq!(plays(&env.audio).last(), Some(&expected));
+	assert_eq!(env.resolver.resolve_count(&b), 1, "解決し直さない");
 }
 
 #[tokio::test]
