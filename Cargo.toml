@@ -1,6 +1,6 @@
 [package]
 name = "watapachi-bot"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.89"
 publish = false
@@ -55,7 +55,7 @@ features = ["driver", "gateway", "twilight", "rustls", "tungstenite"]
 
 [dependencies.symphonia]
 version = "0.6"
-features = ["aac", "isomp4"]
+features = ["aac", "isomp4", "mp3"]
 
 [dev-dependencies]
 axum = "0.8"

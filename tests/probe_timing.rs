@@ -1,8 +1,8 @@
 //! 入力の作成から最初のパケットまでの時間の計測。通常の試験では実行しない (`#[ignore]`)。
 //!
 //! - 環境変数 `WATAPACHI_PROBE_SAMPLE` が指す WebM/Opus のファイルをローカルの Range サーバーで配って測る
-//! - 環境変数 `WATAPACHI_PROBE_SAMPLE_MP3` があれば MP3 でも測る。MP3 のデコードを有効にするまでは
-//!   解析に失敗するため、失敗は表示だけして試験は落とさない
+//! - 環境変数 `WATAPACHI_PROBE_SAMPLE_MP3` があれば MP3 でも測る。失敗は表示だけして試験は落とさない
+//!   (MP3 が再生できることの確認は `mp3_input_is_playable`)
 //! - どちらも未設定なら、スキップの旨を表示して成功で終わる
 //!
 //! 実行: `cargo test --release --test probe_timing -- --ignored --nocapture`
@@ -182,4 +182,24 @@ async fn webm_first_packet_timing() {
 		Ok(path) => run_sample("mp3", ENV_MP3, &path, "audio/mpeg").await,
 		Err(_) => println!("{ENV_MP3} が未設定のため MP3 の計測を飛ばす"),
 	}
+}
+
+/// MP3 の入力が解析でき、最初のパケットが読めること。
+///
+/// - 環境変数 `WATAPACHI_PROBE_SAMPLE_MP3` の MP3 を使う。未設定なら飛ばす
+/// - 実行: `WATAPACHI_PROBE_SAMPLE_MP3=a.mp3 cargo test --test probe_timing mp3_input_is_playable -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn mp3_input_is_playable() {
+	let Ok(path) = std::env::var(ENV_MP3) else {
+		println!("{ENV_MP3} が未設定のため MP3 の再生の確認を飛ばす");
+		return;
+	};
+	let data = std::fs::read(&path).unwrap_or_else(|e| panic!("{ENV_MP3}={path} を読めない: {e}"));
+	let filesize = data.len() as u64;
+	let server = RangeServer::start(data).await;
+	server.set_content_type(Some("audio/mpeg"));
+	let client = http_client::new_client();
+	let result = measure_once(&client, &server, filesize).await;
+	assert!(result.is_ok(), "MP3 を再生できない: {result:?}");
 }
