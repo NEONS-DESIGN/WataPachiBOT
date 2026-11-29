@@ -19,6 +19,7 @@ use tokio::time::Instant;
 
 use super::supervise::Trigger;
 use super::GuildActor;
+use crate::commands::{VOLUME_PERCENT_MAX, VOLUME_PERCENT_MIN};
 use crate::db::{playback, settings};
 use crate::domain::ChannelId;
 use crate::guild::message::{ClearRange, CommandContext, GuildCommand};
@@ -27,10 +28,6 @@ use crate::guild::state::{PlayerState, SessionChannels};
 use crate::guild::store::{self, QueueEdit};
 use crate::guild::voice_call::{check_access, AccessPurpose};
 
-/// `?vol` で受け付ける百分率の下限。
-const VOLUME_PERCENT_MIN: u16 = 1;
-/// `?vol` で受け付ける百分率の上限。
-const VOLUME_PERCENT_MAX: u16 = 200;
 /// 百分率を音量 (1.0 が等倍) に直すときに割る数。
 const PERCENT_PER_UNIT: f32 = 100.0;
 

@@ -1908,11 +1908,12 @@ impl GuildActor {
 		}
 		let guild = self.guild;
 		let defaults = self.deps.config.defaults.clone();
+		let limits = self.deps.config.limits.clone();
 		match self
 			.deps
 			.db
 			.reader
-			.read(move |c| settings::load(c, guild, &defaults))
+			.read(move |c| settings::load_bounded(c, guild, &defaults, &limits))
 			.await
 		{
 			Ok(loaded) => {

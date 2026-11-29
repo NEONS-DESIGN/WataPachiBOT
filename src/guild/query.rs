@@ -7,6 +7,7 @@
 use url::Url;
 
 use crate::domain::VideoId;
+use crate::resolver::cached::is_video_id;
 
 /// 動画とプレイリストの URL を受け付ける YouTube のホスト (小文字)。
 const YOUTUBE_HOSTS: &[&str] = &[
@@ -21,8 +22,6 @@ const SHORT_HOST: &str = "youtu.be";
 const URL_SCHEMES: &[&str] = &["http://", "https://"];
 /// 接頭辞の無い URL に補う接頭辞。
 const DEFAULT_SCHEME: &str = "https://";
-/// 動画 ID の長さ。
-const VIDEO_ID_LEN: usize = 11;
 /// プレイリストの URL を組み立て直すときの基底。キャッシュの鍵を揃えるため、ホストを 1 つに寄せる。
 const PLAYLIST_BASE: &str = "https://www.youtube.com/playlist";
 /// 動画 ID を持つクエリ引数の名前。
@@ -164,7 +163,7 @@ fn param(url: &Url, name: &str) -> Option<String> {
 /// # 戻り値
 /// 分類の結果
 fn video(id: &str) -> Query {
-	if id.len() == VIDEO_ID_LEN && is_id_text(id) {
+	if is_video_id(id) {
 		Query::Video(VideoId(id.to_owned()))
 	} else {
 		Query::Unsupported

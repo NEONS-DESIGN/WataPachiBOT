@@ -12,7 +12,7 @@
 //! - 再試行はこの入力の内部で完結させる。`AsyncAdapterSink::try_resume` には頼らない
 //!   (`seen_bytes` がシーク後に誤った位置になりうるため)
 //! - URL は `ArcSwap` に持つ。期限が近いとき、403 を受けたときは `UrlRefresher` で取り直す。
-//!   取り直しの上限は `refresh_timeout` (ワーカーの応答の上限に合わせる)
+//!   取り直しの上限は `refresh_timeout` (ワーカーの応答の上限に、全長を取る前の `available_at` の待ちの上限を足す)
 //! - 解決結果の `available_at` (YouTube が URL を 403 で拒む期間の終わり) までは取得を始めない。
 //!   待つのは取得の前で、読み手と先読みのどちらが先でも同じ時刻まで待つ。上限は `available_wait_max`。
 //!   403 での取り直しで `available_at` が得られたら、次の取得の前に同じく待つ
@@ -199,7 +199,8 @@ impl ChunkConfig {
 				config
 					.worker
 					.resolve_timeout_secs
-					.saturating_add(playback.chunk_fetch_timeout_secs),
+					.saturating_add(playback.chunk_fetch_timeout_secs)
+					.saturating_add(playback.available_wait_max_secs),
 			),
 			attempts: playback.chunk_fetch_attempts,
 			refresh_margin: Duration::from_secs(playback.url_refresh_margin_secs),

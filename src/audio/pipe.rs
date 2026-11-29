@@ -46,9 +46,8 @@ use crate::audio::chunked::{ChunkError, ChunkFailure};
 use crate::audio::watch::{ReadActivity, WatchedSource};
 use crate::config::Config;
 use crate::platform::job::Job;
+use crate::platform::CREATE_NO_WINDOW;
 
-/// Windows でコンソールの窓を出さない起動フラグ (CREATE_NO_WINDOW)。
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// 標準エラーの 1 行に含まれる URL の置き換え先。
 const URL_PLACEHOLDER: &str = "<url>";
 /// 子に渡してよい URL のスキーム。
