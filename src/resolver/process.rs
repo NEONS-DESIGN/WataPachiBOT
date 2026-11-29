@@ -17,10 +17,9 @@ use tokio::task::JoinHandle;
 
 use crate::domain::ResolveErrorCode;
 use crate::platform::job::Job;
+use crate::platform::CREATE_NO_WINDOW;
 use crate::resolver::protocol::{parse_response, WorkerRequest, WorkerResponse};
 
-/// コンソールを持たせない。Ctrl+C がワーカーへ直接届くと、Bot が順に止める前にワーカーが先に終わる。
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// 強制終了の後、プロセスの回収を待つ上限。Job で落としているため通常はすぐ終わる。
 const KILL_WAIT: Duration = Duration::from_secs(5);
 /// 終了後に標準エラーの残りを読み切る上限。異常終了の原因を記録に残すために待つ。

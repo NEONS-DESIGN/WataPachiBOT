@@ -1,5 +1,5 @@
 //! 再生履歴の操作。
-//! - 保持期間を過ぎた行は `cache::purge_expired` (または `cache::purge_expired_in_chunks`) が消す
+//! - 保持期間を過ぎた行は `cache::purge_expired_in_chunks` が消す
 //! - 呼び出し: `writer.run(move |c| history::record(c, guild, &item, now)).await`
 
 use rusqlite::{params, Connection};

@@ -31,6 +31,7 @@ use serde_json::{Map, Value};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::config::{CacheConfig, PlaybackConfig};
+use crate::db::cache::SECS_PER_DAY;
 use crate::db::{cache, now_secs, Connection, DbError, DbHandles, DbWriter};
 use crate::domain::{
 	PlaylistMeta, Priority, ResolveError, ResolveErrorCode, ResolvedStream, TrackMeta, VideoId,
@@ -43,8 +44,6 @@ use crate::resolver::Resolver;
 const WATCH_URL_PREFIX: &str = "https://www.youtube.com/watch?v=";
 /// 検索で取得する件数。先頭 1 件だけ使う。
 const SEARCH_LIMIT: u32 = 1;
-/// 1 日の秒数。
-const SECS_PER_DAY: i64 = 86_400;
 /// 全長の取得に使う Range ヘッダの値。先頭の 1 バイトだけを求め、応答の `Content-Range` から全長を読む。
 const RANGE_FIRST_BYTE: &str = "bytes=0-0";
 /// 解決でこのエラーを受けた動画は、検索のキャッシュから消す。設定を変えても結果が変わらない失敗に限る

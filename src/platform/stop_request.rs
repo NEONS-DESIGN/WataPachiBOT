@@ -35,6 +35,8 @@ use windows_sys::Win32::System::Threading::{
 	WaitForSingleObject, EVENT_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE,
 };
 
+use super::to_wide_nul;
+
 /// 停止の命令のイベント名。製品名の固定値。設定にしない。
 pub const STOP_EVENT_NAME: &str = "Global\\WataPachiBOT-Stop";
 
@@ -117,7 +119,7 @@ impl StopListener {
 	/// # 例
 	/// `let mut listener = StopListener::create(STOP_EVENT_NAME)?;`
 	pub fn create(name: &str) -> io::Result<StopListener> {
-		let wide = to_wide(name);
+		let wide = to_wide_nul(name);
 		// SAFETY: wide は NUL 終端の有効な UTF-16。セキュリティ属性は既定 (null)
 		let handle = unsafe { CreateEventW(ptr::null(), 1, 0, wide.as_ptr()) };
 		if handle.is_null() {
@@ -261,7 +263,7 @@ pub fn request_stop(
 	timeout: Duration,
 ) -> Result<StopOutcome, StopRequestError> {
 	let started = Instant::now();
-	let wide = to_wide(event_name);
+	let wide = to_wide_nul(event_name);
 	// SAFETY: wide は NUL 終端の有効な UTF-16
 	let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr()) };
 	if event.is_null() {
@@ -311,7 +313,7 @@ pub fn request_stop(
 /// # 例
 /// `if mutex_exists(MUTEX_NAME)? { /* 動いている */ }`
 fn mutex_exists(name: &str) -> io::Result<bool> {
-	let wide = to_wide(name);
+	let wide = to_wide_nul(name);
 	// SAFETY: wide は NUL 終端の有効な UTF-16
 	let handle = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, wide.as_ptr()) };
 	if !handle.is_null() {
@@ -325,18 +327,4 @@ fn mutex_exists(name: &str) -> io::Result<bool> {
 		Some(code) if code == ERROR_ACCESS_DENIED as i32 => Ok(true),
 		_ => Err(error),
 	}
-}
-
-/// 文字列を NUL 終端の UTF-16 にする。
-///
-/// # 引数
-/// - `text`: 変える文字列
-///
-/// # 戻り値
-/// 末尾に 0 を足した UTF-16 の列
-///
-/// # 例
-/// `let wide = to_wide("Local\\Example");`
-fn to_wide(text: &str) -> Vec<u16> {
-	text.encode_utf16().chain(std::iter::once(0)).collect()
 }

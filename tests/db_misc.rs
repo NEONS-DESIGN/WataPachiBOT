@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use rusqlite::Connection;
 use watapachi_bot::config::{CacheConfig, DbConfig, DefaultsConfig, LimitsConfig};
 use watapachi_bot::db::queue::NewQueueItem;
-use watapachi_bot::db::{cache, history, settings, Database};
+use watapachi_bot::db::{cache, history, settings, Database, DbError};
 use watapachi_bot::domain::{GuildId, PlaylistMeta, ResolvedStream, TrackMeta, UserId, VideoId};
 use watapachi_bot::lang::Lang;
 
@@ -48,7 +48,7 @@ fn cache_config() -> CacheConfig {
 	}
 }
 
-const DAY: i64 = 86_400;
+const DAY: i64 = cache::SECS_PER_DAY;
 
 fn item(n: u32) -> NewQueueItem {
 	NewQueueItem {
@@ -398,59 +398,109 @@ fn replacing_playlist_removes_old_items() {
 	assert_eq!(got.entries.len(), 3);
 }
 
-#[test]
-fn purge_removes_only_expired_rows() {
-	let c = conn();
+/// 一時ディレクトリに DB を開く。TempDir は DB ファイルのために持っておく。
+fn open_db() -> (tempfile::TempDir, Database) {
+	let dir = tempfile::tempdir().unwrap();
+	let db = Database::open(
+		&dir.path().join("test.db"),
+		&DbConfig {
+			batch_size: 256,
+			read_connections: 2,
+			writer_queue: 1024,
+		},
+	)
+	.unwrap();
+	(dir, db)
+}
+
+/// 書き込みスレッドで `f` を実行する。
+async fn write(db: &Database, f: impl FnOnce(&Connection) -> Result<(), DbError> + Send + 'static) {
+	db.handles.writer.run(f).await.unwrap();
+}
+
+/// 読み取り接続で `f` を実行して値を返す。
+async fn read<T: Send + 'static>(
+	db: &Database,
+	f: impl FnOnce(&Connection) -> Result<T, DbError> + Send + 'static,
+) -> T {
+	db.handles.reader.read(f).await.unwrap()
+}
+
+/// 期限切れの行を `purge_expired_in_chunks` で消し、消した数を返す。
+async fn purge(db: &Database, now: i64, cfg: &CacheConfig) -> u32 {
+	cache::purge_expired_in_chunks(&db.handles.writer, now, cfg)
+		.await
+		.unwrap()
+}
+
+#[tokio::test]
+async fn purge_removes_only_expired_rows() {
+	let (_dir, db) = open_db();
 	let cfg = cache_config();
 	let now = 10 * DAY;
 
-	// ストリーム: 期限切れ 1 件、有効 1 件
-	cache::put_stream(&c, &stream(1, now - 1)).unwrap();
-	cache::put_stream(&c, &stream(2, now + 1000)).unwrap();
-	// 検索: search_days = 1
-	cache::put_search(&c, "old", &meta(3), now - DAY - 1).unwrap();
-	cache::put_search(&c, "new", &meta(4), now - DAY + 10).unwrap();
-	// プレイリスト: ttl = 100 秒
-	cache::put_playlist(&c, "old", &playlist(2), 100, now - 101).unwrap();
-	cache::put_playlist(&c, "new", &playlist(2), 100, now - 10).unwrap();
-	// 履歴: history_days = 3
-	history::record(&c, guild(1), &item(1), now - 3 * DAY - 1).unwrap();
-	history::record(&c, guild(1), &item(2), now - 3 * DAY + 10).unwrap();
+	write(&db, move |c| {
+		// ストリーム: 期限切れ 1 件、有効 1 件
+		cache::put_stream(c, &stream(1, now - 1))?;
+		cache::put_stream(c, &stream(2, now + 1000))?;
+		// 検索: search_days = 1
+		cache::put_search(c, "old", &meta(3), now - DAY - 1)?;
+		cache::put_search(c, "new", &meta(4), now - DAY + 10)?;
+		// プレイリスト: ttl = 100 秒
+		cache::put_playlist(c, "old", &playlist(2), 100, now - 101)?;
+		cache::put_playlist(c, "new", &playlist(2), 100, now - 10)?;
+		// 履歴: history_days = 3
+		history::record(c, guild(1), &item(1), now - 3 * DAY - 1)?;
+		history::record(c, guild(1), &item(2), now - 3 * DAY + 10)?;
+		Ok(())
+	})
+	.await;
 
-	let removed = cache::purge_expired(&c, now, &cfg).unwrap();
+	let removed = purge(&db, now, &cfg).await;
 	assert!(removed > 0);
 
-	assert!(
-		cache::get_stream(&c, &VideoId(format!("vid{:08}", 1)), 0, 0)
-			.unwrap()
-			.is_none()
-	);
-	assert!(
-		cache::get_stream(&c, &VideoId(format!("vid{:08}", 2)), 0, 0)
-			.unwrap()
-			.is_some()
-	);
-	assert_eq!(row_count(&c, "search_cache"), 1);
-	assert!(cache::get_search(&c, "new", now, DAY).unwrap().is_some());
-	assert_eq!(row_count(&c, "playlist_cache"), 1);
+	let (expired, valid, search_rows, new_search, playlist_rows, item_rows, history_rows) =
+		read(&db, move |c| {
+			Ok((
+				cache::get_stream(c, &VideoId(format!("vid{:08}", 1)), 0, 0)?.is_none(),
+				cache::get_stream(c, &VideoId(format!("vid{:08}", 2)), 0, 0)?.is_some(),
+				row_count(c, "search_cache"),
+				cache::get_search(c, "new", now, DAY)?.is_some(),
+				row_count(c, "playlist_cache"),
+				row_count(c, "playlist_items"),
+				history::list(c, guild(1), 0, 10)?.len(),
+			))
+		})
+		.await;
+	assert!(expired);
+	assert!(valid);
+	assert_eq!(search_rows, 1);
+	assert!(new_search);
+	assert_eq!(playlist_rows, 1);
 	// 期限切れのプレイリストの要素も消える（新しい側の 2 件だけ残る）
-	assert_eq!(row_count(&c, "playlist_items"), 2);
-	assert_eq!(history::list(&c, guild(1), 0, 10).unwrap().len(), 1);
+	assert_eq!(item_rows, 2);
+	assert_eq!(history_rows, 1);
 
 	// 2 回目は何も消えない
-	assert_eq!(cache::purge_expired(&c, now, &cfg).unwrap(), 0);
+	assert_eq!(purge(&db, now, &cfg).await, 0);
+	db.close().await.unwrap();
 }
 
-#[test]
-fn purge_removes_old_track_meta() {
-	let c = conn();
+#[tokio::test]
+async fn purge_removes_old_track_meta() {
+	let (_dir, db) = open_db();
 	let cfg = cache_config();
 	let now = 10 * DAY;
 	// track_days = 2。検索の保存で track_meta も入る
-	cache::put_search(&c, "q1", &meta(1), now - 2 * DAY - 1).unwrap();
-	cache::put_search(&c, "q2", &meta(2), now - 10).unwrap();
-	cache::purge_expired(&c, now, &cfg).unwrap();
-	assert_eq!(row_count(&c, "track_meta"), 1);
+	write(&db, move |c| {
+		cache::put_search(c, "q1", &meta(1), now - 2 * DAY - 1)?;
+		cache::put_search(c, "q2", &meta(2), now - 10)?;
+		Ok(())
+	})
+	.await;
+	purge(&db, now, &cfg).await;
+	assert_eq!(read(&db, |c| Ok(row_count(c, "track_meta"))).await, 1);
+	db.close().await.unwrap();
 }
 
 /// 1 回の削除の上限を超える件数 (上限ちょうどで止まらないことも確かめる)。
@@ -464,22 +514,33 @@ fn fill_history(c: &Connection, count: u32, now: i64) {
 	history::record(c, guild(1), &item(count), now - 10).unwrap();
 }
 
-#[test]
-fn purge_removes_rows_beyond_one_chunk() {
-	let c = conn();
+#[tokio::test]
+async fn purge_removes_rows_beyond_one_chunk() {
+	let (_dir, db) = open_db();
 	let cfg = cache_config();
 	let now = 10 * DAY;
-	fill_history(&c, MORE_THAN_CHUNK, now);
-	// 要素数が上限を超えるプレイリストも、親を消せば要素がすべて消える
-	cache::put_playlist(&c, "old", &playlist(MORE_THAN_CHUNK), 10_000, now - 101).unwrap();
+	write(&db, move |c| {
+		fill_history(c, MORE_THAN_CHUNK, now);
+		// 要素数が上限を超えるプレイリストも、親を消せば要素がすべて消える
+		cache::put_playlist(c, "old", &playlist(MORE_THAN_CHUNK), 10_000, now - 101)?;
+		Ok(())
+	})
+	.await;
 
-	let removed = cache::purge_expired(&c, now, &cfg).unwrap();
+	let removed = purge(&db, now, &cfg).await;
 
-	assert_eq!(row_count(&c, "history"), 1);
-	assert_eq!(row_count(&c, "playlist_cache"), 0);
-	assert_eq!(row_count(&c, "playlist_items"), 0);
+	let rows = read(&db, |c| {
+		Ok((
+			row_count(c, "history"),
+			row_count(c, "playlist_cache"),
+			row_count(c, "playlist_items"),
+		))
+	})
+	.await;
+	assert_eq!(rows, (1, 0, 0));
 	// 履歴、プレイリスト 1 件と要素、put_playlist は track_meta を書かない
 	assert_eq!(removed, MORE_THAN_CHUNK * 2 + 1);
+	db.close().await.unwrap();
 }
 
 #[test]
@@ -493,19 +554,24 @@ fn purge_chunk_stops_at_limit() {
 	assert_eq!(row_count(&c, "history"), 4);
 }
 
-#[test]
-fn huge_retention_does_not_overflow_and_keeps_rows() {
-	let c = conn();
+#[tokio::test]
+async fn huge_retention_does_not_overflow_and_keeps_rows() {
+	let (_dir, db) = open_db();
 	let now = 10 * DAY;
-	cache::put_playlist(&c, "p", &playlist(2), 100, now - 10_000).unwrap();
+	write(&db, move |c| {
+		cache::put_playlist(c, "p", &playlist(2), 100, now - 10_000)?;
+		Ok(())
+	})
+	.await;
 	let cfg = CacheConfig {
 		playlist_ttl_secs: u64::MAX,
 		search_days: u32::MAX,
 		track_days: u32::MAX,
 		history_days: u32::MAX,
 	};
-	assert_eq!(cache::purge_expired(&c, now, &cfg).unwrap(), 0);
-	assert_eq!(row_count(&c, "playlist_cache"), 1);
+	assert_eq!(purge(&db, now, &cfg).await, 0);
+	assert_eq!(read(&db, |c| Ok(row_count(c, "playlist_cache"))).await, 1);
+	db.close().await.unwrap();
 }
 
 #[tokio::test]

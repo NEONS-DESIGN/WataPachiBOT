@@ -28,8 +28,8 @@ const CACHEABLE_PROTOCOL: &str = "https";
 /// - 小さいと回数が増える。索引の無い条件で表を走査するため、数百件程度にとどめる
 pub const PURGE_CHUNK_ROWS: u32 = 500;
 
-/// 1 日の秒数。
-const SECS_PER_DAY: i64 = 86_400;
+/// 1 日の秒数。保持期間の日数 (`[cache]` の `*_days`) を秒に直すのに使う。
+pub const SECS_PER_DAY: i64 = 86_400;
 
 /// JSON の変換エラーを rusqlite のエラーにする。
 fn json_error(e: serde_json::Error, column: usize) -> rusqlite::Error {
@@ -502,40 +502,6 @@ pub fn purge_chunk(
 		),
 	};
 	Ok(c.prepare_cached(sql)?.execute(params![threshold, limit])?)
-}
-
-/// 期限切れの行をすべて削除する (1 つの接続の上で続けて消す)。
-///
-/// - `DbWriter::run` の中で呼ぶと、全部を消し終えるまで書き込みスレッドを占める。
-///   動いている Bot では `purge_expired_in_chunks` を使う
-///
-/// # 引数
-/// - `now`: 現在の UNIX 秒
-/// - `config`: `[cache]` の設定（検索、動画情報、履歴は日数、プレイリストは秒数）
-///
-/// # 戻り値
-/// 削除した行の合計 (u32 に収まらなければ u32::MAX)。
-///
-/// # エラー
-/// - SQLite のエラー
-///
-/// # 呼び出し例
-/// ```ignore
-/// let n = cache::purge_expired(&conn, now, &cfg)?;
-/// ```
-pub fn purge_expired(c: &Connection, now: i64, config: &CacheConfig) -> Result<u32, DbError> {
-	let thresholds = PurgeThresholds::new(now, config);
-	let mut removed = 0usize;
-	for target in PurgeTarget::ALL {
-		loop {
-			let n = purge_chunk(c, target, thresholds, PURGE_CHUNK_ROWS)?;
-			removed = removed.saturating_add(n);
-			if n < PURGE_CHUNK_ROWS as usize {
-				break;
-			}
-		}
-	}
-	Ok(u32::try_from(removed).unwrap_or(u32::MAX))
 }
 
 /// 期限切れの行をすべて削除する。表ごと・`PURGE_CHUNK_ROWS` 件ごとに別々の `DbWriter::run` で消す。

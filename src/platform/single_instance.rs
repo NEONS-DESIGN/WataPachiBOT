@@ -87,7 +87,7 @@ impl SingleInstance {
 	/// # 例
 	/// `let guard = SingleInstance::acquire("Local\\Example")?;`
 	pub fn acquire(name: &str) -> Result<SingleInstance, SingleInstanceError> {
-		let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+		let wide = super::to_wide_nul(name);
 		// SAFETY: wide は NUL 終端の有効な UTF-16。セキュリティ属性は既定 (null)
 		let handle = unsafe { CreateMutexW(ptr::null(), 0, wide.as_ptr()) };
 		if handle.is_null() {

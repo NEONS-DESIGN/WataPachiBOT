@@ -440,7 +440,7 @@ fn lsa_error(status: i32) -> u32 {
 /// # エラー
 /// 名前を解決できない場合は `Io` (OS のエラー)
 fn lookup_account_sid(account: &str) -> Result<Vec<u8>, ServiceError> {
-	let wide: Vec<u16> = account.encode_utf16().chain(std::iter::once(0)).collect();
+	let wide = super::to_wide_nul(account);
 	let mut sid_len: u32 = 0;
 	let mut domain_len: u32 = 0;
 	let mut use_kind: SID_NAME_USE = 0;

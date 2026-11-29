@@ -27,13 +27,12 @@ use tokio::process::Command;
 
 use crate::config::Config;
 use crate::platform::job::Job;
+use crate::platform::CREATE_NO_WINDOW;
 use crate::resolver::process::{WorkerProcess, WorkerSpec};
 use crate::resolver::protocol::WorkerRequest;
 use crate::update::envs::PYTHON_RELATIVE;
 use crate::update::procedure::{EnvTools, UpdateError};
 
-/// コンソールを持たせない。
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// 失敗の詳細に入れる出力の末尾の行数。
 const TAIL_LINES: usize = 20;
 /// 検査のワーカーが自発的に終わるのを待つ上限。超えたら強制終了する。
