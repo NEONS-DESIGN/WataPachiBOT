@@ -418,6 +418,48 @@ fn emit_missed_end(sink: &EventSink, gate: &TrackGate, play_error: Option<&str>)
 	}
 }
 
+/// 接続のイベントを登録した直後に、Call のチャンネルから取りこぼした切断と移動を補う。
+///
+/// - 参加の完了から登録までに起きた接続のイベントは、ハンドラに届かない
+/// - Call がどこにも居なければ (参加の直後に切断された)、接続が切れたものとして `Lost` を送る (アクターの回復に任せる)
+/// - Call が別のチャンネルに居れば (参加の直後に移された)、今のチャンネルを移動先にして `Moved` を送る
+/// - 送り口は `deferred` のため、イベントはアクターがセッションを受け取ってから届く
+///
+/// # 引数
+/// - `sink`: セッションの送り口
+/// - `requested`: 参加を頼んだチャンネル
+/// - `observed`: 登録の直後の Call のチャンネル (`Call::current_channel`)
+///
+/// # 例
+/// `check_after_register(&sink, channel.get(), call.current_channel().map(|c| c.get()));`
+fn check_after_register(sink: &EventSink, requested: u64, observed: Option<u64>) {
+	match observed {
+		None => {
+			tracing::warn!(
+				guild = sink.guild().get(),
+				"参加の直後に接続が切れていたため、切断として知らせます"
+			);
+			sink.set_link_up(false);
+			sink.emit(AudioEvent::Disconnected {
+				reason: DisconnectKind::Lost,
+			});
+		}
+		Some(channel) if channel != requested => {
+			tracing::info!(
+				guild = sink.guild().get(),
+				from = requested,
+				to = channel,
+				"参加の直後に別のボイスチャンネルへ移されていました"
+			);
+			sink.set_voice_channel(channel);
+			if let Some(channel) = ChannelId::new_checked(channel) {
+				sink.emit(AudioEvent::Moved { channel });
+			}
+		}
+		Some(_) => {}
+	}
+}
+
 /// 曲の操作のエラーを `AudioError::Failed` に変える。
 ///
 /// # 例
@@ -1029,6 +1071,11 @@ impl VoiceSession for SongbirdSession {
 	fn health(&self) -> VoiceHealth {
 		self.read_health()
 	}
+
+	/// 接続からアクターが受け取るまでに積んだイベントを送り始める (`EventSink::arm`)。
+	fn activate(&mut self) {
+		self.sink.arm();
+	}
 }
 
 impl Drop for SongbirdSession {
@@ -1220,6 +1267,9 @@ impl AudioBackend for SongbirdBackend {
 	/// - 参加の前に Call の持ち主になる (`CallOwners::claim`)。前のセッションの `disconnect` は以後 Call に触れない
 	/// - 参加の上限は `join_timeout_secs`。失敗したら Call を消す (Songbird は失敗でも Call を残す)
 	/// - 参加の後、前の接続の残りのトラックとイベントを消してから、接続・切断・再接続のイベントを登録する
+	/// - 登録の後に Call のチャンネルを確かめる (参加から登録までのイベントはハンドラに届かないため)。
+	///   どこにも居なければ切断 (`Lost`) を、別のチャンネルに居れば移動 (`Moved`) を送る。
+	///   イベントはアクターがセッションを受け取る (`VoiceSession::activate`) まで送らずに積む
 	/// - 参加の後の Call の操作 (止める、イベントの付け替え、失敗の後の削除) は、持ち主の記録をロックし、
 	///   まだ持ち主のときだけ行う。参加の間に同じサーバーの新しい接続が始まっていれば、Call に触れずに失敗を返す
 	///   (古い接続が新しいセッションの曲を止め、ハンドラを消さないように)。
@@ -1254,8 +1304,9 @@ impl AudioBackend for SongbirdBackend {
 			);
 			return Err(AudioError::Connect(SUPERSEDED_CONNECT.to_owned()));
 		}
-		let sink = EventSink::new(guild, events, self.event_send_timeout);
+		let sink = EventSink::deferred(guild, events, self.event_send_timeout);
 		sink.set_voice_channel(channel.get());
+		let observer = sink.clone();
 		let weak_call = Arc::downgrade(&call);
 		let lock_limit = Duration::from_secs(self.voice.call_timeout_secs);
 		let session = SongbirdSession::new(
@@ -1286,8 +1337,12 @@ impl AudioBackend for SongbirdBackend {
 						},
 					);
 				}
+				call.current_channel().map(|channel| channel.get())
 			})
 			.await;
+		if let Ok(observed) = &registered {
+			check_after_register(&observer, channel.get(), *observed);
+		}
 		if let Err(error) = registered {
 			drop(session);
 			self.remove_owned_call(guild, owner).await;

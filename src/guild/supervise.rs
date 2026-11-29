@@ -168,6 +168,8 @@ impl GuildActor {
 
 	/// 新しい音声セッションを持つ。健全性の監視を最初から始める。
 	///
+	/// - 持った直後にセッションへ知らせ (`VoiceSession::activate`)、接続からここまでのイベントを届けさせる
+	///
 	/// # 引数
 	/// - `voice`: 接続済みのセッション
 	///
@@ -178,6 +180,9 @@ impl GuildActor {
 	pub(super) fn attach_voice(&mut self, voice: Box<dyn VoiceSession>) {
 		let now = Instant::now();
 		self.voice = Some(voice);
+		if let Some(voice) = self.voice.as_mut() {
+			voice.activate();
+		}
 		self.sup.timed_out = false;
 		self.sup.broken = false;
 		self.sup.judge.reset();

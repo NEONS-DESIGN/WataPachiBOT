@@ -216,4 +216,17 @@ pub trait VoiceSession: Send {
 
 	/// 接続の健全性を同期的に返す。
 	fn health(&self) -> VoiceHealth;
+
+	/// アクターがセッションを受け取った (接続の結果を処理し始めた) ことを知らせる。
+	///
+	/// - 実装は、接続からここまでに起きたイベントをここから送り始めてよい (アクターがセッションを
+	///   持たない間に切断などを届けると、アクターが取りこぼすため)
+	/// - 既定は何もしない (イベントをすぐ送る実装)
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// self.voice = Some(voice);
+	/// if let Some(voice) = self.voice.as_mut() { voice.activate(); }
+	/// ```
+	fn activate(&mut self) {}
 }

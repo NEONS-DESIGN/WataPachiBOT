@@ -407,6 +407,45 @@ fn event_sink_tracks_channel_and_held_disconnect() {
 	assert!(!sink.take_held_disconnect(), "取り出した後は消える");
 }
 
+/// 接続の送り口 (`deferred`) は、アクターがセッションを受け取る (`arm`) まで送らず、受け取った後に順に送ること。
+///
+/// - 接続のタスクがセッションを渡すより先に届いた切断を、アクターがセッションを持たずに取りこぼさないように
+#[tokio::test(flavor = "multi_thread")]
+async fn deferred_sink_sends_after_arm_in_order() {
+	let (tx, mut rx) = mpsc::channel(4);
+	let sink = EventSink::deferred(guild(1), tx, SEND_TIMEOUT);
+	sink.emit(AudioEvent::Disconnected {
+		reason: DisconnectKind::Lost,
+	});
+	sink.emit(AudioEvent::Reconnected);
+	assert!(
+		tokio::time::timeout(QUIET, rx.recv()).await.is_err(),
+		"受け取る前は送らない"
+	);
+	sink.arm();
+	sink.emit(AudioEvent::TrackEnded { track: TrackId(3) });
+	assert_eq!(
+		next_event(&mut rx).await,
+		Some(AudioEvent::Disconnected {
+			reason: DisconnectKind::Lost,
+		})
+	);
+	assert_eq!(next_event(&mut rx).await, Some(AudioEvent::Reconnected));
+	assert_eq!(
+		next_event(&mut rx).await,
+		Some(AudioEvent::TrackEnded { track: TrackId(3) }),
+		"受け取った後のイベントも順に届く"
+	);
+
+	// 受け取らなかった (古い接続の) 送り口は、閉じた後も送らない
+	let (tx, mut rx) = mpsc::channel(4);
+	let stale = EventSink::deferred(guild(1), tx, SEND_TIMEOUT);
+	stale.emit(AudioEvent::Reconnected);
+	stale.close();
+	stale.arm();
+	assert!(tokio::time::timeout(QUIET, rx.recv()).await.is_err());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn event_sink_closed_sends_nothing() {
 	let (tx, mut rx) = mpsc::channel(4);

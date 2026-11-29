@@ -186,6 +186,8 @@ struct Backlog {
 	queue: VecDeque<AudioEvent>,
 	/// 待ち行列を送るタスクが動いているか。true の間は `emit` もその場で送らずに積む
 	draining: bool,
+	/// アクターがセッションを受け取るまで送らずに積むか (`EventSink::deferred`、`arm` で解く)
+	held: bool,
 }
 
 /// セッションからアクターへイベントを送る口。「開いている」印を持つ。
@@ -195,6 +197,8 @@ struct Backlog {
 ///   1 件ずつ待って送る (捨てない)。待ち行列がある間の後続も積むため、届く順序は `emit` の順のまま
 /// - 上限を超えたら、捨てられないイベント (`must_deliver`) はログに残して待ち続け、それ以外は捨てる
 /// - 捨てた、またはアクターが終わっていたら、種類と曲をログに残す
+/// - `deferred` で作った送り口は、`arm` までイベントを送らずに積む。接続の直後 (アクターがセッションを
+///   受け取る前) のイベントを、アクターがセッションを持ってから順に届けるため
 ///
 /// 呼び出し方:
 /// ```ignore
@@ -238,6 +242,58 @@ impl EventSink {
 			voice_channel: Arc::new(AtomicU64::new(UNKNOWN_CHANNEL)),
 			held_disconnect: Arc::new(AtomicBool::new(false)),
 		}
+	}
+
+	/// `arm` までイベントを送らずに積む送信口を作る。接続 (`SongbirdBackend::connect`) が使う。
+	///
+	/// - 接続のタスクがアクターへセッションを渡すより先にイベントを送ると、アクターはセッションを持たない
+	///   状態で受け取り、切断などを取りこぼす。アクターがセッションを持った直後に `arm` を呼ぶ
+	/// - アクターが受け取らなかったセッション (古い接続) は `arm` されず、積んだイベントは送られない
+	///
+	/// # 引数
+	/// - `guild`: ログに出すサーバー
+	/// - `tx`: アクターのメールボックス
+	/// - `send_timeout`: 1 件の送信を待つ上限
+	///
+	/// # 例
+	/// `let sink = EventSink::deferred(guild, tx, Duration::from_secs(5));`
+	pub fn deferred(
+		guild: GuildId,
+		tx: mpsc::Sender<GuildMessage>,
+		send_timeout: Duration,
+	) -> Self {
+		let sink = Self::new(guild, tx, send_timeout);
+		sink.lock_backlog().held = true;
+		sink
+	}
+
+	/// 積んでいたイベントを送り始め、以後はその場で送る。何度呼んでもよい。
+	///
+	/// - 積んだイベントは別タスク (`drain`) が順に送る。ランタイムの外では送れずログに残す
+	///
+	/// # 例
+	/// `sink.arm();`
+	pub fn arm(&self) {
+		let mut backlog = self.lock_backlog();
+		if !backlog.held {
+			return;
+		}
+		backlog.held = false;
+		if backlog.queue.is_empty() || backlog.draining {
+			return;
+		}
+		let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+			tracing::warn!(
+				guild = self.guild.get(),
+				dropped = backlog.queue.len(),
+				"ランタイムの外のため積んだイベントを送れません"
+			);
+			backlog.queue.clear();
+			return;
+		};
+		backlog.draining = true;
+		drop(backlog);
+		runtime.spawn(self.clone().drain());
 	}
 
 	/// セッションの今のボイスチャンネル。0 は不明。
@@ -339,7 +395,7 @@ impl EventSink {
 			return;
 		}
 		let mut backlog = self.lock_backlog();
-		if backlog.draining {
+		if backlog.draining || backlog.held {
 			backlog.queue.push_back(event);
 			return;
 		}
