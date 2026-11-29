@@ -12,11 +12,8 @@ use twilight_http::Client;
 use twilight_model::channel::permission_overwrite::PermissionOverwrite;
 use twilight_model::channel::ChannelType;
 use twilight_model::guild::Permissions;
-use twilight_model::id::marker::RoleMarker;
-use twilight_model::id::Id;
 
-use super::cache_view::guild_permission_data;
-use super::permissions::channel_permissions;
+use super::bot_permissions::BotPermissions;
 use crate::audio::access::{AccessVerdict, Denial, VoiceAccess, VoicePermission};
 use crate::domain::{ChannelId, GuildId, UserId};
 
@@ -89,10 +86,9 @@ struct VoiceChannelInfo {
 
 /// Discord (キャッシュと REST) で参加の前の確認をする `VoiceAccess` の本番の実装。
 pub struct DiscordVoiceAccess {
-	http: Arc<Client>,
 	cache: Arc<DefaultInMemoryCache>,
+	bot: BotPermissions,
 	bot_id: UserId,
-	rest_timeout: Duration,
 }
 
 impl DiscordVoiceAccess {
@@ -118,10 +114,9 @@ impl DiscordVoiceAccess {
 		rest_timeout: Duration,
 	) -> Self {
 		Self {
-			http,
+			bot: BotPermissions::new(http, cache.clone(), bot_id, rest_timeout),
 			cache,
 			bot_id,
-			rest_timeout,
 		}
 	}
 
@@ -161,46 +156,6 @@ impl DiscordVoiceAccess {
 			user_limit: cached.user_limit,
 		})
 	}
-
-	/// Bot の役職を取る。REST で取り直し、失敗したらキャッシュのものを使う。
-	///
-	/// - REST は `rest_timeout` で打ち切る。失敗と時間切れは WARN に残す
-	///
-	/// # 引数
-	/// - `guild`: ギルド
-	///
-	/// # 戻り値
-	/// Bot の役職 (`@everyone` を含まない)。REST でもキャッシュでも分からなければ None
-	///
-	/// # 呼び出し例
-	/// ```ignore
-	/// let roles = self.bot_roles(guild).await;
-	/// ```
-	async fn bot_roles(&self, guild: GuildId) -> Option<Vec<Id<RoleMarker>>> {
-		let request = async {
-			let response = self
-				.http
-				.guild_member(guild, self.bot_id)
-				.await
-				.map_err(|error| error.to_string())?;
-			response.model().await.map_err(|error| error.to_string())
-		};
-		match tokio::time::timeout(self.rest_timeout, request).await {
-			Ok(Ok(member)) => return Some(member.roles),
-			Ok(Err(error)) => tracing::warn!(
-				guild = guild.get(),
-				%error,
-				"Bot の役職を取り直せないため、キャッシュの役職で確かめます"
-			),
-			Err(_) => tracing::warn!(
-				guild = guild.get(),
-				"Bot の役職の取り直しが上限時間を過ぎたため、キャッシュの役職で確かめます"
-			),
-		}
-		self.cache
-			.member(guild, self.bot_id)
-			.map(|member| member.roles().to_vec())
-	}
 }
 
 #[async_trait]
@@ -230,32 +185,17 @@ impl VoiceAccess for DiscordVoiceAccess {
 				return AccessVerdict::Unknown;
 			}
 		};
-		let Some(roles) = self.bot_roles(guild).await else {
-			tracing::debug!(
-				guild = guild.get(),
-				"Bot の役職が分からないため、権限を確かめません"
-			);
-			return AccessVerdict::Unknown;
+		let perms = match self
+			.bot
+			.in_channel(guild, info.kind, &info.overwrites)
+			.await
+		{
+			Ok(perms) => perms,
+			Err(reason) => {
+				tracing::debug!(guild = guild.get(), "{reason}");
+				return AccessVerdict::Unknown;
+			}
 		};
-		let Some(data) = guild_permission_data(&self.cache, guild, &roles) else {
-			tracing::debug!(
-				guild = guild.get(),
-				"ギルドの情報がキャッシュに無いため、権限を確かめません"
-			);
-			return AccessVerdict::Unknown;
-		};
-		// キャッシュに無い役職は権限も上書きも計算に入らず、入れるのに断ることがあるため、確かめない
-		if data.known_roles() != roles.len() {
-			tracing::debug!(
-				guild = guild.get(),
-				roles = roles.len(),
-				known = data.known_roles(),
-				"Bot の役職の一部がキャッシュに無いため、権限を確かめません"
-			);
-			return AccessVerdict::Unknown;
-		}
-		let perms =
-			channel_permissions(&data.input(guild, self.bot_id), info.kind, &info.overwrites);
 		// 声の状態のロックは集めた後に手放す
 		let users: Vec<UserId> = match self.cache.voice_channel_states(channel) {
 			Some(states) => states.map(|state| state.user_id()).collect(),

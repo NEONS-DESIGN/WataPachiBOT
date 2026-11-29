@@ -1,27 +1,34 @@
-//! 音声ファイルの直リンクの解決。ワーカーを使わず Rust の中で完結する。
+//! 音声ファイルの直リンクと、Discord の添付ファイルの解決。ワーカーを使わず Rust の中で完結する。
 //!
-//! - `Range: bytes=0-0` の GET 1 回で、到達できるか・Range に対応するか・全長・種類を確かめる
-//! - 要求は `GuardedClient` を通し、LAN のアドレスと転送先を断る
+//! - 直リンクは `Range` の GET 1 回で、到達できるか・Range に対応するか・全長・種類を確かめる
+//! - 添付は期限の近づくまでキャッシュの URL を使い、近づいたらメッセージを取り直して新しい URL を得る
+//! - 要求は `GuardedClient` を通し、LAN のアドレスと転送先を断る。取り直した添付の URL も同じ確認を通す
 //! - 本文は読まずに捨てる
 //! - エラーの文言に URL を入れない (署名や利用者の情報が入るため)
 //!
 //! 呼び出し方:
 //! ```ignore
-//! let resolver = DirectResolver::new(client, config.direct.clone(), config.playback.clone(), db);
+//! let resolver = DirectResolver::new(client, direct, playback, db, attachments);
 //! let stream = resolver.resolve_direct(&key).await?;
+//! let stream = resolver.resolve_attachment(&key, false).await?;
 //! ```
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::header::{CONTENT_DISPOSITION, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use reqwest::{StatusCode, Url};
 
 use crate::config::{DirectConfig, PlaybackConfig};
-use crate::db::DbHandles;
+use crate::db::{cache, now_secs, DbHandles};
 use crate::domain::{sanitize_title, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey};
+use crate::gateway::attachments::AttachmentSource;
 use crate::net::guard::{blocked_cause, GuardError, GuardedClient};
 use crate::resolver::cached::parse_content_range_total;
+
+// 判定は直リンクと添付で共有するため domain に置き、ここからも使えるようにする
+pub use crate::domain::{classify_type, TypeClass};
 
 /// 解決結果の `format_id`。
 const FORMAT_ID: &str = "direct";
@@ -31,12 +38,6 @@ const PROTOCOL: &str = "https";
 const RANGE_HEAD: &str = "bytes=0-15";
 /// 型が不明なときの判定に読む先頭のバイト数の上限。
 const SNIFF_BYTES: usize = 16;
-/// 音声と見なす `Content-Type` の接頭辞。
-const AUDIO_TYPE_PREFIXES: [&str; 2] = ["audio/", "video/"];
-/// 音声と見なす `Content-Type` (完全一致)。
-const AUDIO_TYPES: [&str; 1] = ["application/ogg"];
-/// 型が汎用のため先頭のバイトで判定する `Content-Type`。
-const GENERIC_TYPE: &str = "application/octet-stream";
 /// 音声の入れ物の署名。各要素は (先頭からの位置, 一致すべきバイト列) で、すべて一致すれば合格。
 const AUDIO_SIGNATURES: [&[(usize, &[u8])]; 6] = [
 	&[(0, b"ID3")],
@@ -57,17 +58,32 @@ const EXT_VALUE_SEPARATOR: char = '\'';
 /// 題名に使える文字集合 (`filename*` の先頭の指定)。
 const EXT_VALUE_CHARSET: &str = "utf-8";
 
-/// 音声ファイルの直リンクの解決器。
+/// 期限を問わず前の行を読むときの `get_stream` の現在時刻 (どの期限より前)。
+const ANY_EXPIRY_NOW: i64 = i64::MIN;
+/// 期限を問わず前の行を読むときの `get_stream` の余裕。
+const ANY_EXPIRY_MARGIN: i64 = 0;
+
+/// 音声ファイルの直リンクと添付の解決器。
 ///
 /// 呼び出し方:
 /// ```ignore
-/// let stream = DirectResolver::new(client, direct, playback, db).resolve_direct(&key).await?;
+/// let resolver = DirectResolver::new(client, direct, playback, db, attachments);
+/// let stream = resolver.resolve_direct(&key).await?;
 /// ```
 pub struct DirectResolver {
 	client: GuardedClient,
 	config: DirectConfig,
-	_playback: PlaybackConfig,
-	_db: DbHandles,
+	playback: PlaybackConfig,
+	db: DbHandles,
+	attachments: Arc<dyn AttachmentSource>,
+}
+
+/// 添付のキャッシュの読み取りの結果。
+struct CachedAttachment {
+	/// 期限までに余裕のある行 (`force` のときは読まない)
+	fresh: Option<ResolvedStream>,
+	/// 期限を問わない前の行。`fresh` が Some のときは読まない
+	previous: Option<ResolvedStream>,
 }
 
 impl DirectResolver {
@@ -76,26 +92,151 @@ impl DirectResolver {
 	/// # 引数
 	/// - `client`: LAN のアドレスを断る HTTP の Client
 	/// - `config`: `[direct]` の設定
-	/// - `playback`: `[playback]` の設定
-	/// - `db`: DB のハンドル
+	/// - `playback`: `[playback]` の設定 (URL の期限の余裕を使う)
+	/// - `db`: DB のハンドル (添付の URL のキャッシュ)
+	/// - `attachments`: 添付のメッセージを取り直す窓口
 	///
 	/// # 戻り値
 	/// 解決器
 	///
 	/// # 例
-	/// `DirectResolver::new(client, direct, playback, db)`
+	/// `DirectResolver::new(client, direct, playback, db, attachments)`
 	pub fn new(
 		client: GuardedClient,
 		config: DirectConfig,
 		playback: PlaybackConfig,
 		db: DbHandles,
+		attachments: Arc<dyn AttachmentSource>,
 	) -> Self {
 		Self {
 			client,
 			config,
-			_playback: playback,
-			_db: db,
+			playback,
+			db,
+			attachments,
 		}
+	}
+
+	/// 添付を解決する。
+	///
+	/// - `enabled` の確認 -> キャッシュ (`force` でなく、期限までに余裕があればそれを返す)
+	///   -> 取り直す権限の確認 -> メッセージの取り直し -> 大きさと URL の確認 -> キャッシュへの書き込み
+	/// - キャッシュの読み書きの失敗は WARN に残し、解決は続ける
+	///
+	/// # 引数
+	/// - `key`: 添付の識別子 (`discord:<チャンネル>/<メッセージ>/<添付>`)
+	/// - `force`: true ならキャッシュを使わず取り直す (再生中に URL が拒まれたとき)
+	///
+	/// # 戻り値
+	/// 添付の解決結果
+	///
+	/// # エラー
+	/// - `DirectDisabled`: 設定で無効
+	/// - `UnsupportedUrl`: 添付の識別子でない、取り直した URL が https でないなど
+	/// - `NoHistoryPermission`: 取り直す権限が無い (このときは Discord に要求しない)
+	/// - `AttachmentGone`: メッセージか添付が消えている
+	/// - `Internal`: 添付の大きさが前と違う、他の取り直しの失敗
+	/// - `Blocked`: 取り直した URL が LAN などのアドレス
+	/// - `ResolveError::Timeout`: 取り直しが `discord_fetch_timeout_secs` を過ぎた
+	///
+	/// # 例
+	/// `let stream = resolver.resolve_attachment(&key, false).await?;`
+	pub async fn resolve_attachment(
+		&self,
+		key: &TrackKey,
+		force: bool,
+	) -> Result<ResolvedStream, ResolveError> {
+		if !self.config.enabled {
+			return Err(coded(
+				ResolveErrorCode::DirectDisabled,
+				"direct url disabled",
+			));
+		}
+		let parts = key
+			.attachment_parts()
+			.ok_or_else(|| coded(ResolveErrorCode::UnsupportedUrl, "invalid attachment key"))?;
+		let cached = self.read_attachment_cache(key, force).await;
+		if let Some(stream) = cached.fresh {
+			return Ok(stream);
+		}
+		if !self.attachments.can_refetch(parts.channel).await {
+			return Err(coded(
+				ResolveErrorCode::NoHistoryPermission,
+				"cannot read message history",
+			));
+		}
+		let limit = Duration::from_secs(self.config.discord_fetch_timeout_secs);
+		let fetched = tokio::time::timeout(limit, self.attachments.fetch(&parts))
+			.await
+			.map_err(|_| ResolveError::Timeout)??;
+		if fetched.id != parts.attachment {
+			return Err(coded(
+				ResolveErrorCode::AttachmentGone,
+				"attachment removed",
+			));
+		}
+		if let Some(previous) = &cached.previous {
+			if previous.filesize != fetched.size {
+				return Err(coded(ResolveErrorCode::Internal, "attachment size changed"));
+			}
+		}
+		let url = Url::parse(&fetched.url)
+			.map_err(|_| coded(ResolveErrorCode::UnsupportedUrl, "invalid url"))?;
+		self.client.check(&url).map_err(|e| guard_error(&url, e))?;
+
+		let stream = fetched.to_stream();
+		let row = stream.clone();
+		if let Err(e) = self
+			.db
+			.writer
+			.run(move |c| cache::put_stream(c, &row))
+			.await
+		{
+			tracing::warn!(key = %key.log_label(), "添付のキャッシュの書き込みに失敗: {e}");
+		}
+		Ok(stream)
+	}
+
+	/// 添付のキャッシュを読む。
+	///
+	/// - `force` でなければ、期限までに `url_refresh_margin_secs` 以上の余裕のある行を探す
+	/// - 無ければ、大きさの比べのために期限を問わず前の行を読む
+	///
+	/// # 引数
+	/// - `key`: 添付の識別子
+	/// - `force`: true なら余裕のある行を探さない
+	///
+	/// # 戻り値
+	/// 読み取りの結果。読み取りに失敗したら WARN に残し、どちらも None
+	///
+	/// # 例
+	/// `let cached = self.read_attachment_cache(key, force).await;`
+	async fn read_attachment_cache(&self, key: &TrackKey, force: bool) -> CachedAttachment {
+		let id = key.clone();
+		let margin = i64::try_from(self.playback.url_refresh_margin_secs).unwrap_or(i64::MAX);
+		let found = self
+			.db
+			.reader
+			.read(move |c| {
+				let fresh = if force {
+					None
+				} else {
+					cache::get_stream(c, &id, now_secs(), margin)?
+				};
+				let previous = match fresh {
+					Some(_) => None,
+					None => cache::get_stream(c, &id, ANY_EXPIRY_NOW, ANY_EXPIRY_MARGIN)?,
+				};
+				Ok(CachedAttachment { fresh, previous })
+			})
+			.await;
+		found.unwrap_or_else(|e| {
+			tracing::warn!(key = %key.log_label(), "添付のキャッシュの読み取りに失敗: {e}");
+			CachedAttachment {
+				fresh: None,
+				previous: None,
+			}
+		})
 	}
 
 	/// 直リンクを解決する。
@@ -298,52 +439,6 @@ fn warn_blocked(url: &Url, ip: &str) {
 		blocked_ip = ip,
 		"直リンクの接続先を断った"
 	);
-}
-
-/// `Content-Type` の扱いの分類。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TypeClass {
-	/// 音声の型。そのまま受け付ける
-	Audio,
-	/// 型が無い、または汎用。先頭のバイトで判定する
-	Sniff,
-	/// 音声ではない型
-	Other,
-}
-
-/// `Content-Type` を分類する。
-///
-/// - パラメータを除き、前後の空白を除いて小文字にした上で判定する
-///
-/// # 引数
-/// - `content_type`: `Content-Type` の値 (無ければ None)
-///
-/// # 戻り値
-/// `audio/` `video/` `application/ogg` なら Audio、型なしと `application/octet-stream` は Sniff、他は Other
-///
-/// # 例
-/// `assert_eq!(classify_type(Some(" Audio/MPEG ; x=1")), TypeClass::Audio);`
-pub fn classify_type(content_type: Option<&str>) -> TypeClass {
-	let Some(value) = content_type else {
-		return TypeClass::Sniff;
-	};
-	let essence = value
-		.split(';')
-		.next()
-		.unwrap_or("")
-		.trim()
-		.to_ascii_lowercase();
-	if essence.is_empty() || essence == GENERIC_TYPE {
-		TypeClass::Sniff
-	} else if AUDIO_TYPE_PREFIXES
-		.iter()
-		.any(|prefix| essence.starts_with(prefix))
-		|| AUDIO_TYPES.contains(&essence.as_str())
-	{
-		TypeClass::Audio
-	} else {
-		TypeClass::Other
-	}
 }
 
 /// 先頭のバイトが音声の入れ物の署名に合うかを返す。

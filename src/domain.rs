@@ -1,11 +1,12 @@
 //! 層をまたいで共有する型。
-//! - 他モジュールへの依存を持たない（twilight-model の ID 型と tokio の Instant のみ使う）
+//! - 他モジュールへの依存を持たない（twilight-model の ID 型と添付の型、tokio の Instant のみ使う）
 //! - ワーカーのプロトコルで受け渡す型は serde の Serialize / Deserialize を実装する
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use twilight_model::channel::Attachment;
 use twilight_model::id::marker::{
 	AttachmentMarker, ChannelMarker, GuildMarker, MessageMarker, UserMarker,
 };
@@ -31,6 +32,24 @@ const ATTACHMENT_KEY_SEPARATOR: char = '/';
 const BANDCAMP_HOST_SUFFIX: &str = ".bandcamp.com";
 /// Bandcamp の曲のページのパスの先頭。
 const BANDCAMP_TRACK_PATH_PREFIX: &str = "/track/";
+/// 音声と見なす `Content-Type` の接頭辞。
+const AUDIO_TYPE_PREFIXES: [&str; 2] = ["audio/", "video/"];
+/// 音声と見なす `Content-Type` (完全一致)。
+const AUDIO_TYPES: [&str; 1] = ["application/ogg"];
+/// 型が汎用のため中身や拡張子で判定する `Content-Type`。
+const GENERIC_TYPE: &str = "application/octet-stream";
+/// 型が分からない添付を音声と見なすファイルの拡張子 (小文字)。
+const AUDIO_EXTENSIONS: [&str; 12] = [
+	"mp3", "m4a", "mp4", "aac", "flac", "wav", "ogg", "oga", "opus", "webm", "mka", "mkv",
+];
+/// 添付の解決結果の `format_id`。
+const ATTACHMENT_FORMAT_ID: &str = "discord";
+/// 添付の解決結果の `protocol`。
+const ATTACHMENT_PROTOCOL: &str = "https";
+/// Discord の CDN の URL で、期限を 16 進の UNIX 秒で持つクエリの名前。
+const DISCORD_EXPIRY_PARAM: &str = "ex";
+/// `DISCORD_EXPIRY_PARAM` の値の基数。
+const DISCORD_EXPIRY_RADIX: u32 = 16;
 
 /// 曲の識別子。形で音源の種類が決まる。
 ///
@@ -253,6 +272,191 @@ pub(crate) fn sanitize_title(text: &str) -> Option<String> {
 	let clamped: String = cleaned.chars().take(MAX_TITLE_CHARS).collect();
 	let clamped = clamped.trim_end().to_owned();
 	(!clamped.is_empty()).then_some(clamped)
+}
+
+/// `Content-Type` の扱いの分類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeClass {
+	/// 音声の型。そのまま受け付ける
+	Audio,
+	/// 型が無い、または汎用。中身や拡張子で判定する
+	Sniff,
+	/// 音声ではない型
+	Other,
+}
+
+/// `Content-Type` を分類する。
+///
+/// - パラメータを除き、前後の空白を除いて小文字にした上で判定する
+///
+/// # 引数
+/// - `content_type`: `Content-Type` の値 (無ければ None)
+///
+/// # 戻り値
+/// `audio/` `video/` `application/ogg` なら Audio、型なしと `application/octet-stream` は Sniff、他は Other
+///
+/// # 例
+/// `assert_eq!(classify_type(Some(" Audio/MPEG ; x=1")), TypeClass::Audio);`
+pub fn classify_type(content_type: Option<&str>) -> TypeClass {
+	let Some(value) = content_type else {
+		return TypeClass::Sniff;
+	};
+	let essence = value
+		.split(';')
+		.next()
+		.unwrap_or("")
+		.trim()
+		.to_ascii_lowercase();
+	if essence.is_empty() || essence == GENERIC_TYPE {
+		TypeClass::Sniff
+	} else if AUDIO_TYPE_PREFIXES
+		.iter()
+		.any(|prefix| essence.starts_with(prefix))
+		|| AUDIO_TYPES.contains(&essence.as_str())
+	{
+		TypeClass::Audio
+	} else {
+		TypeClass::Other
+	}
+}
+
+/// Discord の CDN の URL の期限 (クエリの `ex`) を読む。
+///
+/// # 引数
+/// - `url`: 添付の URL
+///
+/// # 戻り値
+/// `ex` を 16 進の UNIX 秒として読めれば Some。URL として読めない、`ex` が無い、数でなければ None
+///
+/// # 例
+/// `assert_eq!(discord_expiry("https://cdn.discordapp.com/a.mp3?ex=10"), Some(16));`
+pub fn discord_expiry(url: &str) -> Option<i64> {
+	let url = Url::parse(url).ok()?;
+	let (_, value) = url
+		.query_pairs()
+		.find(|(name, _)| name == DISCORD_EXPIRY_PARAM)?;
+	i64::from_str_radix(&value, DISCORD_EXPIRY_RADIX).ok()
+}
+
+/// Discord のメッセージの添付ファイル 1 件の、再生に要る情報。
+///
+/// - `title` は表示に使う題名で、添付の題名 (無ければファイル名) から不可視の文字を除いたもの。
+///   どちらも空になれば None
+/// - `filename` は拡張子の判定のため、Discord の値のまま持つ
+/// - `url` は署名付きの CDN の URL。ログやエラーの文言に入れない
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttachmentRef {
+	pub channel: ChannelId,
+	pub message: MessageId,
+	pub id: Id<AttachmentMarker>,
+	pub filename: String,
+	pub title: Option<String>,
+	pub content_type: Option<String>,
+	pub size: u64,
+	pub url: String,
+	pub duration_secs: Option<f64>,
+}
+
+impl AttachmentRef {
+	/// twilight の添付から作る。題名はここで整える。
+	///
+	/// # 引数
+	/// - `channel`: 添付のあるチャンネル
+	/// - `message`: 添付のあるメッセージ
+	/// - `attachment`: 添付
+	///
+	/// # 戻り値
+	/// 添付の参照
+	///
+	/// # 例
+	/// `let r = AttachmentRef::from_twilight(channel, message.id, &message.attachments[0]);`
+	pub fn from_twilight(channel: ChannelId, message: MessageId, attachment: &Attachment) -> Self {
+		let title = attachment
+			.title
+			.as_deref()
+			.and_then(sanitize_title)
+			.or_else(|| sanitize_title(&attachment.filename));
+		Self {
+			channel,
+			message,
+			id: attachment.id,
+			filename: attachment.filename.clone(),
+			title,
+			content_type: attachment.content_type.clone(),
+			size: attachment.size,
+			url: attachment.url.clone(),
+			duration_secs: attachment.duration_secs,
+		}
+	}
+
+	/// 曲の識別子 (`discord:<チャンネル>/<メッセージ>/<添付>`) を返す。
+	///
+	/// # 例
+	/// `let key = attachment.key();`
+	pub fn key(&self) -> TrackKey {
+		TrackKey::attachment(self.channel, self.message, self.id)
+	}
+
+	/// 音声の添付か。
+	///
+	/// - 型が音声なら true、音声以外の型なら拡張子を問わず false
+	/// - 型が無いか汎用なら、ファイル名の拡張子 (大小を問わない) で決める
+	///
+	/// # 戻り値
+	/// 再生を試みてよい添付なら true
+	///
+	/// # 例
+	/// `let playable: Vec<_> = refs.into_iter().filter(AttachmentRef::is_audio).collect();`
+	pub fn is_audio(&self) -> bool {
+		match classify_type(self.content_type.as_deref()) {
+			TypeClass::Audio => true,
+			TypeClass::Other => false,
+			TypeClass::Sniff => self.filename.rsplit_once('.').is_some_and(|(_, ext)| {
+				AUDIO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+			}),
+		}
+	}
+
+	/// 表示に使う題名を返す。
+	///
+	/// # 戻り値
+	/// 整えた題名。無ければファイル名
+	///
+	/// # 例
+	/// `let name = attachment.display_title();`
+	pub fn display_title(&self) -> &str {
+		self.title.as_deref().unwrap_or(&self.filename)
+	}
+
+	/// 再生に使う解決結果にする。
+	///
+	/// - 期限は URL の `ex`。長さは秒に丸める (負や有限でない値は None)
+	///
+	/// # 戻り値
+	/// `format_id` が `discord`、`protocol` が `https` の解決結果
+	///
+	/// # 例
+	/// `let stream = attachment.to_stream();`
+	pub fn to_stream(&self) -> ResolvedStream {
+		let duration_s = self
+			.duration_secs
+			.filter(|secs| secs.is_finite() && *secs >= 0.0)
+			// 範囲外は飽和する (u32 の上限を超える長さは無い)
+			.map(|secs| secs.round() as u32);
+		ResolvedStream {
+			key: self.key(),
+			title: self.display_title().to_owned(),
+			duration_s,
+			url: self.url.clone(),
+			http_headers: BTreeMap::new(),
+			filesize: self.size,
+			format_id: ATTACHMENT_FORMAT_ID.to_owned(),
+			expires_at: discord_expiry(&self.url),
+			available_at: None,
+			is_live: false,
+			protocol: ATTACHMENT_PROTOCOL.to_owned(),
+		}
+	}
 }
 
 /// 動画 1 件の軽量な情報（検索結果、プレイリストの要素）。

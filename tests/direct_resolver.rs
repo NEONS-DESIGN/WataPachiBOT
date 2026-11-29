@@ -2,19 +2,27 @@
 //!
 //! - 試験のサーバー (RangeServer) は 127.0.0.1 で動くため、loopback を通すフィルタを渡す
 //! - 「断る」試験だけ本番のフィルタを使う
+//! - 添付の試験は Discord の代わりに `FakeAttachments` を渡す
 
 #[path = "support/range_server.rs"]
 mod range_server;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::http::{header, StatusCode};
 use axum::response::Response;
 use axum::Router;
 use tempfile::TempDir;
+use twilight_model::id::Id;
 use watapachi_bot::config::{DbConfig, DirectConfig, PlaybackConfig};
-use watapachi_bot::db::Database;
-use watapachi_bot::domain::{ResolveError, ResolveErrorCode, TrackKey};
+use watapachi_bot::db::{cache, Database};
+use watapachi_bot::domain::{
+	AttachmentParts, AttachmentRef, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey,
+};
+use watapachi_bot::gateway::attachments::AttachmentSource;
 use watapachi_bot::net::guard::{guarded_client, is_blocked_ip, AddressFilter};
 use watapachi_bot::resolver::direct::{
 	classify_type, has_audio_signature, title_from, DirectResolver, TypeClass,
@@ -32,8 +40,52 @@ fn mp3_data(len: usize) -> Vec<u8> {
 /// 試験の一式。TempDir は DB ファイルのために保持する。
 struct Fixture {
 	resolver: DirectResolver,
-	_db: Database,
+	attachments: Arc<FakeAttachments>,
+	db: Database,
 	_dir: TempDir,
+}
+
+/// Discord の代わり。権限の有無と取り直しの結果を差し替え、取り直しの回数を数える。
+struct FakeAttachments {
+	can_refetch: Mutex<bool>,
+	result: Mutex<Result<AttachmentRef, ResolveError>>,
+	fetches: AtomicUsize,
+	delay: Mutex<Duration>,
+}
+
+impl FakeAttachments {
+	fn new() -> Self {
+		Self {
+			can_refetch: Mutex::new(true),
+			result: Mutex::new(Err(ResolveError::Unavailable)),
+			fetches: AtomicUsize::new(0),
+			delay: Mutex::new(Duration::ZERO),
+		}
+	}
+
+	fn set_result(&self, result: Result<AttachmentRef, ResolveError>) {
+		*self.result.lock().unwrap() = result;
+	}
+
+	fn fetches(&self) -> usize {
+		self.fetches.load(Ordering::SeqCst)
+	}
+}
+
+#[async_trait]
+impl AttachmentSource for FakeAttachments {
+	async fn can_refetch(&self, _channel: watapachi_bot::domain::ChannelId) -> bool {
+		*self.can_refetch.lock().unwrap()
+	}
+
+	async fn fetch(&self, _parts: &AttachmentParts) -> Result<AttachmentRef, ResolveError> {
+		self.fetches.fetch_add(1, Ordering::SeqCst);
+		let delay = *self.delay.lock().unwrap();
+		if !delay.is_zero() {
+			tokio::time::sleep(delay).await;
+		}
+		self.result.lock().unwrap().clone()
+	}
 }
 
 fn playback() -> PlaybackConfig {
@@ -67,9 +119,17 @@ fn build(filter: AddressFilter, config: DirectConfig) -> Fixture {
 	)
 	.unwrap();
 	let client = guarded_client(filter, config.max_redirects).unwrap();
+	let attachments = Arc::new(FakeAttachments::new());
 	Fixture {
-		resolver: DirectResolver::new(client, config, playback(), db.handles.clone()),
-		_db: db,
+		resolver: DirectResolver::new(
+			client,
+			config,
+			playback(),
+			db.handles.clone(),
+			attachments.clone(),
+		),
+		attachments,
+		db,
 		_dir: dir,
 	}
 }
@@ -87,9 +147,7 @@ fn key(url: &str) -> TrackKey {
 }
 
 /// 失敗の符号を取り出す。
-fn code_of(
-	result: Result<watapachi_bot::domain::ResolvedStream, ResolveError>,
-) -> ResolveErrorCode {
+fn code_of(result: Result<ResolvedStream, ResolveError>) -> ResolveErrorCode {
 	match result {
 		Err(ResolveError::Worker { code, .. }) => code,
 		other => panic!("符号付きの失敗ではない: {other:?}"),
@@ -471,4 +529,227 @@ fn title_drops_spoofing_chars_and_collapses_spaces() {
 	// URL のパスの部分にも同じ整形を当てる
 	let spoofed: reqwest::Url = "https://a.test/x%E2%80%AEy.mp3".parse().unwrap();
 	assert_eq!(title_from(None, &spoofed), "xy.mp3");
+}
+
+/// 試験の添付の識別子 (`discord:10/20/30`)。
+fn attachment_key() -> TrackKey {
+	TrackKey::attachment(Id::new(10), Id::new(20), Id::new(30))
+}
+
+/// 現在の UNIX 秒。
+fn now() -> i64 {
+	std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap()
+		.as_secs() as i64
+}
+
+/// 期限 `ex` を持つ CDN の URL。
+fn cdn_url(ex: i64, tag: &str) -> String {
+	format!("https://cdn.discordapp.com/attachments/10/20/a.mp3?ex={ex:x}&is=0&hm={tag}")
+}
+
+/// 期限 `ex` の URL を持つ、大きさ `size` の添付の参照。
+fn attachment(ex: i64, tag: &str, size: u64) -> AttachmentRef {
+	AttachmentRef {
+		channel: Id::new(10),
+		message: Id::new(20),
+		id: Id::new(30),
+		filename: "a.mp3".to_owned(),
+		title: None,
+		content_type: Some("audio/mpeg".to_owned()),
+		size,
+		url: cdn_url(ex, tag),
+		duration_secs: Some(12.0),
+	}
+}
+
+/// 前の解決結果の行を書く。
+async fn put_row(f: &Fixture, row: AttachmentRef) {
+	let stream = row.to_stream();
+	f.db.handles
+		.writer
+		.run(move |c| cache::put_stream(c, &stream))
+		.await
+		.unwrap();
+}
+
+/// 期限を問わず、キャッシュの行を読む。
+async fn read_row(f: &Fixture) -> Option<ResolvedStream> {
+	let key = attachment_key();
+	f.db.handles
+		.reader
+		.read(move |c| cache::get_stream(c, &key, 0, 0))
+		.await
+		.unwrap()
+}
+
+#[tokio::test]
+async fn fresh_cache_needs_no_discord_request() {
+	let f = resolver();
+	let ex = now() + 3600;
+	put_row(&f, attachment(ex, "old", 100)).await;
+	let stream = f
+		.resolver
+		.resolve_attachment(&attachment_key(), false)
+		.await
+		.unwrap();
+	assert_eq!(f.attachments.fetches(), 0);
+	assert_eq!(stream.url, cdn_url(ex, "old"));
+	assert_eq!(stream.format_id, "discord");
+}
+
+#[tokio::test]
+async fn expiring_url_is_refetched_and_cached() {
+	let f = resolver();
+	// margin (300 秒) の内に期限が来る
+	put_row(&f, attachment(now() + 100, "old", 100)).await;
+	let new_ex = now() + 86_400;
+	f.attachments.set_result(Ok(attachment(new_ex, "new", 100)));
+	let stream = f
+		.resolver
+		.resolve_attachment(&attachment_key(), false)
+		.await
+		.unwrap();
+	assert_eq!(f.attachments.fetches(), 1);
+	assert_eq!(stream.url, cdn_url(new_ex, "new"));
+	assert_eq!(stream.expires_at, Some(new_ex));
+	let row = read_row(&f).await.unwrap();
+	assert_eq!(row.url, cdn_url(new_ex, "new"));
+	assert_eq!(row.expires_at, Some(new_ex));
+}
+
+#[tokio::test]
+async fn force_refetches_even_when_fresh() {
+	let f = resolver();
+	put_row(&f, attachment(now() + 3600, "old", 100)).await;
+	let new_ex = now() + 86_400;
+	f.attachments.set_result(Ok(attachment(new_ex, "new", 100)));
+	let stream = f
+		.resolver
+		.resolve_attachment(&attachment_key(), true)
+		.await
+		.unwrap();
+	assert_eq!(f.attachments.fetches(), 1);
+	assert_eq!(stream.url, cdn_url(new_ex, "new"));
+}
+
+#[tokio::test]
+async fn deleted_message_or_attachment_is_gone() {
+	let f = resolver();
+	f.attachments.set_result(Err(ResolveError::Worker {
+		code: ResolveErrorCode::AttachmentGone,
+		message: "gone".to_owned(),
+	}));
+	let result = f
+		.resolver
+		.resolve_attachment(&attachment_key(), false)
+		.await;
+	assert_eq!(code_of(result), ResolveErrorCode::AttachmentGone);
+
+	// メッセージは残っているが、別の添付しか無い
+	let mut other = attachment(now() + 86_400, "new", 100);
+	other.id = Id::new(31);
+	f.attachments.set_result(Ok(other));
+	let result = f
+		.resolver
+		.resolve_attachment(&attachment_key(), false)
+		.await;
+	assert_eq!(code_of(result), ResolveErrorCode::AttachmentGone);
+}
+
+#[tokio::test]
+async fn missing_permission_skips_without_fetching() {
+	let f = resolver();
+	put_row(&f, attachment(now() - 10, "old", 100)).await;
+	*f.attachments.can_refetch.lock().unwrap() = false;
+	f.attachments
+		.set_result(Ok(attachment(now() + 86_400, "new", 100)));
+	let result = f
+		.resolver
+		.resolve_attachment(&attachment_key(), false)
+		.await;
+	assert_eq!(code_of(result), ResolveErrorCode::NoHistoryPermission);
+	assert_eq!(f.attachments.fetches(), 0);
+}
+
+#[tokio::test]
+async fn size_change_is_internal_failure() {
+	let f = resolver();
+	put_row(&f, attachment(now() + 100, "old", 100)).await;
+	f.attachments
+		.set_result(Ok(attachment(now() + 86_400, "new", 200)));
+	let result = f
+		.resolver
+		.resolve_attachment(&attachment_key(), false)
+		.await;
+	assert_eq!(code_of(result), ResolveErrorCode::Internal);
+	// 前の行は置き換えない
+	assert_eq!(read_row(&f).await.unwrap().filesize, 100);
+}
+
+#[tokio::test]
+async fn refetched_url_must_pass_the_guard() {
+	let f = build(AddressFilter::production(), DirectConfig::default());
+	let mut blocked = attachment(now() + 86_400, "new", 100);
+	blocked.url = "https://127.0.0.1/a.mp3?ex=7fffffff".to_owned();
+	f.attachments.set_result(Ok(blocked));
+	let result = f
+		.resolver
+		.resolve_attachment(&attachment_key(), false)
+		.await;
+	assert_eq!(code_of(result), ResolveErrorCode::Blocked);
+	assert!(read_row(&f).await.is_none());
+
+	let mut plain = attachment(now() + 86_400, "new", 100);
+	plain.url = "ftp://cdn.discordapp.com/a.mp3".to_owned();
+	f.attachments.set_result(Ok(plain));
+	let result = f
+		.resolver
+		.resolve_attachment(&attachment_key(), false)
+		.await;
+	assert_eq!(code_of(result), ResolveErrorCode::UnsupportedUrl);
+}
+
+#[tokio::test]
+async fn disabled_config_refuses_attachments() {
+	let config = DirectConfig {
+		enabled: false,
+		..DirectConfig::default()
+	};
+	let f = build(loopback_only(), config);
+	let result = f
+		.resolver
+		.resolve_attachment(&attachment_key(), false)
+		.await;
+	assert_eq!(code_of(result), ResolveErrorCode::DirectDisabled);
+	assert_eq!(f.attachments.fetches(), 0);
+}
+
+#[tokio::test]
+async fn non_attachment_key_is_unsupported() {
+	let f = resolver();
+	let result = f
+		.resolver
+		.resolve_attachment(&key("https://a.test/a.mp3"), false)
+		.await;
+	assert_eq!(code_of(result), ResolveErrorCode::UnsupportedUrl);
+	assert_eq!(f.attachments.fetches(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_fetch_times_out() {
+	let config = DirectConfig {
+		discord_fetch_timeout_secs: 1,
+		..DirectConfig::default()
+	};
+	let f = build(loopback_only(), config);
+	*f.attachments.delay.lock().unwrap() = Duration::from_secs(5);
+	f.attachments
+		.set_result(Ok(attachment(now() + 86_400, "new", 100)));
+	let result = f
+		.resolver
+		.resolve_attachment(&attachment_key(), false)
+		.await;
+	assert_eq!(result.unwrap_err(), ResolveError::Timeout);
 }
