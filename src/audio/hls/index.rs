@@ -6,6 +6,7 @@
 //! - 組み直した見出し (`ftyp` + `moov` + `mdat` の見出し) と、各断片の中身の位置を持つ
 //! - 全体を `index_timeout_secs` で包む
 
+use std::fmt;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -16,17 +17,22 @@ use url::Url;
 
 use super::playlist::{read_body_limited, HlsPlaylist, PlaylistSegment};
 use super::remux::{parse_fragment, parse_init, remux_head, FragmentError, FragmentInfo, InitInfo};
-use super::HlsError;
+use super::{HlsError, RedactedUrl};
 use crate::config::SoundCloudConfig;
 
 /// 初期化の断片の大きさの上限 (バイト)。
 /// - 実物は 1KiB 前後。外から来るため、大きな応答を読み切らないよう抑える
 const MAX_INIT_BYTES: usize = 1024 * 1024;
+/// 断片の `mdat` の見出しまでとして読む大きさの上限 (バイト)。
+/// - 実物は最大 1,900 バイト。配信元の言う全長によらず、これを超える見出しは読まずに断る
+const MAX_FRAGMENT_HEADER_BYTES: u64 = 1024 * 1024;
 /// 断片の URL の問い合わせのうち、署名の期限 (UNIX 時刻の秒) を持つ名前。
 const EXPIRES_QUERY: &str = "expires";
 
 /// 目録の断片 1 件。
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// - `Debug` は URL の問い合わせ (署名) を伏せる
+#[derive(Clone, PartialEq, Eq)]
 pub struct IndexedSegment {
 	/// 断片の URL (署名を含む。ログに出さない)
 	pub url: Url,
@@ -45,7 +51,8 @@ pub struct IndexedSegment {
 /// 断片の目録。1 つの断片化していない MP4 を見せるための情報。
 ///
 /// - 仮想のファイルの並びは `head`、断片 0 の中身、断片 1 の中身、…
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// - `Debug` は見出しを大きさだけにし、URL の問い合わせ (署名) を伏せる
+#[derive(Clone, PartialEq, Eq)]
 pub struct HlsIndex {
 	/// 組み直した `ftyp` + `moov` + `mdat` の見出し (16 バイト)
 	pub head: Bytes,
@@ -57,6 +64,32 @@ pub struct HlsIndex {
 	pub expires_at: Option<i64>,
 }
 
+impl fmt::Debug for IndexedSegment {
+	/// URL を問い合わせの無い形にして書く。
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("IndexedSegment")
+			.field("url", &RedactedUrl(&self.url))
+			.field("file_len", &self.file_len)
+			.field("payload_start", &self.payload_start)
+			.field("payload_len", &self.payload_len)
+			.field("virtual_offset", &self.virtual_offset)
+			.field("duration", &self.duration)
+			.finish()
+	}
+}
+
+impl fmt::Debug for HlsIndex {
+	/// 見出しは大きさだけを書き、断片は URL を伏せて書く。
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("HlsIndex")
+			.field("head_len", &self.head.len())
+			.field("segments", &self.segments)
+			.field("total_len", &self.total_len)
+			.field("expires_at", &self.expires_at)
+			.finish()
+	}
+}
+
 /// 断片 1 つの先頭を取った結果。
 struct FetchedFragment {
 	info: FragmentInfo,
@@ -65,8 +98,8 @@ struct FetchedFragment {
 
 /// 一覧から目録を作る。
 ///
-/// - `playlist` は `parse_playlist` か `fetch_playlist` で許可のホストを確かめたものを渡す
-///   (ここでは URL のホストを確かめ直さない)
+/// - `HlsPlaylist` は `parse_playlist` (と `fetch_playlist`) でしか作れず、中の URL は許可のホストのものに限られる。
+///   そのためここでは URL のホストを確かめ直さない
 /// - 渡す `client` は転送をたどらない設定 (`redirect::Policy::none()`) にする。3xx は `HlsError::Http` になる。
 ///   転送をたどる client で応答の URL が変わったときも `HostNotAllowed` で断る
 /// - 初期化の断片を取った後、各断片の先頭を `index_concurrency` 並列で取る。1 つでも失敗したら全体を失敗にする
@@ -115,17 +148,17 @@ async fn build_index_inner(
 	playlist: HlsPlaylist,
 	config: &SoundCloudConfig,
 ) -> Result<HlsIndex, HlsError> {
-	let init_bytes = fetch_init(client, &playlist.init_url).await?;
+	let init_bytes = fetch_init(client, playlist.init_url()).await?;
 	let init = parse_init(&init_bytes)?;
 	let header_bytes = config.header_bytes as usize;
 	let concurrency = config.index_concurrency.max(1) as usize;
 	let mut fetched: Vec<Option<FetchedFragment>> = Vec::new();
-	fetched.resize_with(playlist.segments.len(), || None);
-	let mut results = stream::iter(playlist.segments.iter().enumerate())
+	fetched.resize_with(playlist.segments().len(), || None);
+	let mut results = stream::iter(playlist.segments().iter().enumerate())
 		.map(|(index, segment)| {
 			let init = &init;
 			async move {
-				fetch_fragment(client, &segment.url, init, header_bytes)
+				fetch_fragment(client, segment.url(), init, header_bytes)
 					.await
 					.map(|fragment| (index, fragment))
 			}
@@ -145,7 +178,7 @@ async fn build_index_inner(
 		.ok_or(HlsError::UnexpectedShape("fragment missing"))?
 		.into_iter()
 		.unzip();
-	assemble(&init, playlist.segments, &infos, &file_lens)
+	assemble(&init, playlist.into_segments(), &infos, &file_lens)
 }
 
 /// 取った断片から見出しを組み、目録にまとめる。
@@ -163,7 +196,7 @@ async fn build_index_inner(
 /// 見出しを組めないとき `UnexpectedShape`。
 ///
 /// # 呼び出し例
-/// `let index = assemble(&init, playlist.segments, &infos, &file_lens)?;`
+/// `let index = assemble(&init, playlist.into_segments(), &infos, &file_lens)?;`
 fn assemble(
 	init: &InitInfo,
 	segments: Vec<PlaylistSegment>,
@@ -175,16 +208,17 @@ fn assemble(
 	let mut indexed = Vec::with_capacity(segments.len());
 	let mut expires_at: Option<i64> = None;
 	for ((segment, info), &file_len) in segments.into_iter().zip(infos).zip(file_lens) {
-		if let Some(expires) = expires_of(&segment.url) {
+		let (url, duration) = segment.into_parts();
+		if let Some(expires) = expires_of(&url) {
 			expires_at = Some(expires_at.map_or(expires, |current| current.min(expires)));
 		}
 		indexed.push(IndexedSegment {
-			url: segment.url,
+			url,
 			file_len,
 			payload_start: info.payload_start,
 			payload_len: info.payload_len,
 			virtual_offset: offset,
-			duration: segment.duration,
+			duration,
 		});
 		offset = offset
 			.checked_add(info.payload_len)
@@ -227,7 +261,7 @@ fn expires_of(url: &Url) -> Option<i64> {
 /// `Http` (200 以外)、`Transport`、`HostNotAllowed` (転送された)、`UnexpectedShape` (大きすぎる)。
 ///
 /// # 呼び出し例
-/// `let init = fetch_init(client, &playlist.init_url).await?;`
+/// `let init = fetch_init(client, playlist.init_url()).await?;`
 async fn fetch_init(client: &reqwest::Client, url: &Url) -> Result<Vec<u8>, HlsError> {
 	let response = client
 		.get(url.clone())
@@ -243,7 +277,10 @@ async fn fetch_init(client: &reqwest::Client, url: &Url) -> Result<Vec<u8>, HlsE
 
 /// 断片の先頭を取り、`mdat` の見出しまで読めるまで足りない分を取り直す。
 ///
-/// - 取り直しは、要るバイト数と今の大きさの 2 倍の大きい方まで (取り直しの回数を抑えるため)。上限は断片の全長
+/// - 取り直しは、要るバイト数と今の大きさの 2 倍の大きい方まで (取り直しの回数を抑えるため)。
+///   上限は断片の全長と `MAX_FRAGMENT_HEADER_BYTES` の小さい方
+/// - 中身 (`mdat` の中身) は断片のファイルの終わりまでちょうど続くものだけを受ける。
+///   後ろに別の `moof`・`mdat` などがあると、その分の音が目録から落ちるため断る
 ///
 /// # 引数
 /// - `client`: HTTP のクライアント
@@ -255,7 +292,8 @@ async fn fetch_init(client: &reqwest::Client, url: &Url) -> Result<Vec<u8>, HlsE
 /// 断片の情報と全長
 ///
 /// # エラー
-/// `fetch_range` の失敗、断片が想定の形から外れた、見出しが断片の全長を超える、中身が断片の外に出るとき。
+/// `fetch_range` の失敗。断片が想定の形から外れた、見出しが断片の全長か上限を超える、
+/// 中身が断片の外に出る、中身の後ろにデータがあるときは `UnexpectedShape`。
 ///
 /// # 呼び出し例
 /// `let fragment = fetch_fragment(client, &url, &init, 4096).await?;`
@@ -277,6 +315,9 @@ async fn fetch_fragment(
 				if payload_end > file_len {
 					return Err(HlsError::UnexpectedShape("payload beyond fragment"));
 				}
+				if payload_end != file_len {
+					return Err(HlsError::UnexpectedShape("trailing data after mdat"));
+				}
 				return Ok(FetchedFragment { info, file_len });
 			}
 			Err(FragmentError::Unexpected(reason)) => {
@@ -288,7 +329,13 @@ async fn fetch_fragment(
 				if need > file_len || have >= file_len {
 					return Err(HlsError::UnexpectedShape("fragment header beyond file"));
 				}
-				let target = need.max(have.saturating_mul(2)).min(file_len);
+				if need > MAX_FRAGMENT_HEADER_BYTES {
+					return Err(HlsError::UnexpectedShape("fragment header too large"));
+				}
+				let target = need
+					.max(have.saturating_mul(2))
+					.min(file_len)
+					.min(MAX_FRAGMENT_HEADER_BYTES);
 				let (more, _) =
 					fetch_range(client, url, have, target - have, Some(file_len)).await?;
 				head.extend_from_slice(&more);

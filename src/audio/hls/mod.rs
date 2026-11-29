@@ -13,9 +13,43 @@ pub use index::{build_index, HlsIndex, IndexedSegment};
 pub use playlist::{fetch_playlist, parse_playlist, HlsPlaylist, HostPolicy, PlaylistSegment};
 pub use remux::{parse_fragment, parse_init, remux_head, FragmentError, FragmentInfo, InitInfo};
 
+use std::fmt;
+
 use reqwest::StatusCode;
+use url::Url;
 
 use crate::domain::{ResolveError, ResolveErrorCode};
+
+/// URL を `Debug` で書くとき、問い合わせ (署名) と利用者情報を伏せる包み。
+///
+/// - 書くのは方式・ホスト・ポート・パスだけ。問い合わせと断片識別子は `?…` とだけ書く
+///
+/// # 呼び出し例
+/// ```ignore
+/// f.debug_struct("X").field("url", &RedactedUrl(&self.url)).finish()
+/// ```
+pub(crate) struct RedactedUrl<'a>(pub(crate) &'a Url);
+
+impl fmt::Debug for RedactedUrl<'_> {
+	/// `https://host/path` の形で書き、問い合わせがあれば `?…` を足す。
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let url = self.0;
+		write!(
+			f,
+			"\"{}://{}",
+			url.scheme(),
+			url.host_str().unwrap_or_default()
+		)?;
+		if let Some(port) = url.port() {
+			write!(f, ":{port}")?;
+		}
+		write!(f, "{}", url.path())?;
+		if url.query().is_some() || url.fragment().is_some() {
+			write!(f, "?…")?;
+		}
+		write!(f, "\"")
+	}
+}
 
 /// 一覧の読み取りと目録の組み立ての失敗。
 ///

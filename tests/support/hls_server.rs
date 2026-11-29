@@ -3,7 +3,7 @@
 //! - ディレクトリの中のファイルをパス (`/<ファイル名>`) ごとに返す。Range に応じ (206 と `Content-Range`)、
 //!   Range が無ければ 200 で全体を返す
 //! - 一覧 (`.m3u8`) は、断片の行 (印でない行) に `?expires=<値>` を付けて返せる
-//! - 失敗の注入: 断片ごとの転送 (302)、全応答の遅れ
+//! - 失敗の注入: 断片ごとの転送 (302)、全応答の遅れ、ファイルの中身の差し替え
 //! - 受けた要求のパス・問い合わせ・Range を記録する
 //!
 //! 呼び出し方:
@@ -59,8 +59,8 @@ struct Faults {
 
 /// サーバーの共有状態。
 struct Shared {
-	/// パス (`/<ファイル名>`) ごとの中身。一覧は問い合わせを足した後のもの
-	files: HashMap<String, Bytes>,
+	/// パス (`/<ファイル名>`) ごとの中身。一覧は問い合わせを足した後のもの。`replace_file` で差し替えられる
+	files: Mutex<HashMap<String, Bytes>>,
 	faults: Mutex<Faults>,
 }
 
@@ -109,7 +109,7 @@ fn with_expires(text: &str, expires: Option<i64>) -> String {
 /// すべてのパスを受ける処理。
 async fn handle(State(shared): State<Arc<Shared>>, uri: Uri, headers: HeaderMap) -> Response {
 	let path = uri.path().to_owned();
-	let data = shared.files.get(&path).cloned();
+	let data = shared.files.lock().unwrap().get(&path).cloned();
 	let len = data.as_ref().map_or(0, |d| d.len() as u64);
 	let range = headers
 		.get(header::RANGE)
@@ -197,7 +197,7 @@ impl HlsServer {
 			.map(|line| format!("/{}", line.split('?').next().unwrap()))
 			.collect();
 		let shared = Arc::new(Shared {
-			files,
+			files: Mutex::new(files),
 			faults: Mutex::new(Faults::default()),
 		});
 		let app = Router::new()
@@ -234,8 +234,8 @@ impl HlsServer {
 
 	/// 配信する一覧を、この配信の URL に直して読む。
 	pub fn playlist(&self) -> HlsPlaylist {
-		let text = self.shared.files.get(&self.playlist_path).unwrap();
-		let text = std::str::from_utf8(text).unwrap();
+		let text = self.file(&self.playlist_path);
+		let text = std::str::from_utf8(&text).unwrap();
 		parse_playlist(
 			text,
 			&self.playlist_url(),
@@ -257,7 +257,22 @@ impl HlsServer {
 
 	/// パスのファイルの中身。
 	pub fn file(&self, path: &str) -> Bytes {
-		self.shared.files.get(path).cloned().unwrap()
+		self.shared
+			.files
+			.lock()
+			.unwrap()
+			.get(path)
+			.cloned()
+			.unwrap()
+	}
+
+	/// パスのファイルの中身を `data` に差し替える (形の崩れた断片の試験に使う)。
+	pub fn replace_file(&self, path: &str, data: Vec<u8>) {
+		self.shared
+			.files
+			.lock()
+			.unwrap()
+			.insert(path.to_owned(), Bytes::from(data));
 	}
 
 	/// 断片 `index` への要求に、`location` への 302 を返す。

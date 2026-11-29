@@ -83,17 +83,17 @@ fn rejects_unsafe_or_unsupported_playlists() {
 	let ok = include_str!("fixtures/hls/playlist.m3u8");
 	let n = ok.matches("#EXTINF").count() as u32;
 	let parsed = parse_playlist(ok, &base, &policy, 2000).unwrap();
-	assert_eq!(parsed.segments.len() as u32, n);
+	assert_eq!(parsed.segments().len() as u32, n);
 	assert_eq!(
-		parsed.init_url.as_str(),
+		parsed.init_url().as_str(),
 		"https://playback.media-streaming.soundcloud.cloud/a/init.mp4"
 	);
 	assert_eq!(
-		parsed.segments[0].url.as_str(),
+		parsed.segments()[0].url().as_str(),
 		"https://playback.media-streaming.soundcloud.cloud/a/seg000.m4s"
 	);
 	assert_eq!(
-		parsed.segments[0].duration,
+		parsed.segments()[0].duration(),
 		Duration::from_secs_f64(2.020136)
 	);
 	let cases = [
@@ -227,7 +227,10 @@ async fn fetches_playlist_and_refuses_disallowed_hosts_without_request() {
 	.await
 	.unwrap();
 	assert_eq!(playlist, server.playlist());
-	assert_eq!(playlist.segments[0].url.query(), Some("expires=1900000000"));
+	assert_eq!(
+		playlist.segments()[0].url().query(),
+		Some("expires=1900000000")
+	);
 	let strict = HostPolicy::new(vec![TEST_HOST.to_owned()], true);
 	assert_eq!(
 		fetch_playlist(
@@ -320,16 +323,16 @@ fn fixture_both_layouts() -> (Vec<u8>, Vec<u8>, f64) {
 	let text = String::from_utf8(fixture_file("playlist.m3u8")).unwrap();
 	let playlist = parse_playlist(&text, &base, &policy, 2000).unwrap();
 	let extinf_total: f64 = playlist
-		.segments
+		.segments()
 		.iter()
-		.map(|s| s.duration.as_secs_f64())
+		.map(|s| s.duration().as_secs_f64())
 		.sum();
 	let init_bytes = fixture_file("init.mp4");
 	let init = parse_init(&init_bytes).unwrap();
 	let files: Vec<Vec<u8>> = playlist
-		.segments
+		.segments()
 		.iter()
-		.map(|s| fixture_file(s.url.path_segments().unwrap().next_back().unwrap()))
+		.map(|s| fixture_file(s.url().path_segments().unwrap().next_back().unwrap()))
 		.collect();
 	let infos: Vec<_> = files
 		.iter()
@@ -664,4 +667,220 @@ async fn index_build_respects_timeout_and_never_follows_redirects() {
 			.unwrap_err(),
 		HlsError::Timeout
 	);
+}
+
+/// 箱の中の 32 ビットの値を `at` に書き込む。
+fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
+	bytes[at..at + 4].copy_from_slice(&value.to_be_bytes());
+}
+
+/// 箱の中の 32 ビットの値を `at` から読む。
+fn get_u32(bytes: &[u8], at: usize) -> u32 {
+	u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap())
+}
+
+/// 木の上の段の `kind` の箱の位置。
+fn top_position(nodes: &[Node], kind: &[u8; 4]) -> usize {
+	nodes
+		.iter()
+		.position(|node| match node {
+			Node::Leaf(bytes) => &bytes[4..8] == kind,
+			Node::Container(k, _) => k == kind,
+		})
+		.unwrap()
+}
+
+#[test]
+fn oversized_sample_count_is_rejected_before_allocating() {
+	// 最後の断片は trun にサンプルごとの欄が無く (旗 0x1)、表の大きさで数を抑えられない形
+	let init = fixture_init();
+	let original = fixture_file("seg015.m4s");
+	assert!(parse_fragment(&original, &init).is_ok());
+	let with_count = |count: u32| {
+		let mut nodes = parse_nodes(&original);
+		edit_leaves(&mut nodes, b"trun", &|bytes| put_u32(bytes, 12, count));
+		serialize(&nodes)
+	};
+	for (count, reason) in [
+		(0xFFFF_FFFF, "too many samples in fragment"),
+		(1_000, "more samples than mdat bytes"),
+		(2, "samples do not match mdat"),
+	] {
+		assert_eq!(
+			parse_fragment(&with_count(count), &init),
+			Err(FragmentError::Unexpected(reason)),
+			"sample_count = {count}"
+		);
+	}
+}
+
+#[test]
+fn trex_defaults_are_used_when_tfhd_has_none() {
+	// 最後の断片 (長さも大きさも tfhd の既定値から取る) の tfhd から既定の長さと大きさを外し、
+	// 同じ値を初期化の trex に書くと、元と同じに読める
+	let original = fixture_file("seg015.m4s");
+	let expected = parse_fragment(&original, &fixture_init()).unwrap();
+	let mut nodes = parse_nodes(&original);
+	edit_leaves(&mut nodes, b"tfhd", &|bytes| {
+		let flags = flags_of(bytes);
+		set_flags(bytes, flags & !0x18);
+		bytes.drain(16..24);
+		fix_size(bytes);
+	});
+	// moof が 8 バイト縮むので、moof からの data_offset も 8 減らす
+	edit_leaves(&mut nodes, b"trun", &|bytes| {
+		let offset = get_u32(bytes, 16);
+		put_u32(bytes, 16, offset - 8);
+	});
+	let stripped = serialize(&nodes);
+	// 初期化の trex の既定値は 0 のままなので、tfhd に無ければ読めない
+	assert!(matches!(
+		parse_fragment(&stripped, &fixture_init()),
+		Err(FragmentError::Unexpected(_))
+	));
+	let mut init_bytes = fixture_file("init.mp4");
+	let trex = init_bytes.windows(4).position(|w| w == b"trex").unwrap() - 4;
+	// trex: 見出し (8)、版と旗 (4)、track_id (4)、既定の説明 (4)、既定の長さ (4)、既定の大きさ (4)
+	put_u32(&mut init_bytes, trex + 20, expected.sample_durations[0]);
+	put_u32(&mut init_bytes, trex + 24, expected.sample_sizes[0]);
+	let init = parse_init(&init_bytes).unwrap();
+	let info = parse_fragment(&stripped, &init).unwrap();
+	assert_eq!(info.sample_durations, expected.sample_durations);
+	assert_eq!(info.sample_sizes, expected.sample_sizes);
+	assert_eq!(info.payload_start, expected.payload_start - 8);
+}
+
+#[test]
+fn top_level_box_variants_have_expected_outcomes() {
+	let init = fixture_init();
+	let original = fixture_file("seg000.m4s");
+	let expected = parse_fragment(&original, &init).unwrap();
+	let variant = |change: &dyn Fn(&mut Vec<Node>)| {
+		let mut nodes = parse_nodes(&original);
+		change(&mut nodes);
+		serialize(&nodes)
+	};
+	// styp を 64 ビットの大きさの見出しで書く: 中身が 8 バイト後ろへずれて読める
+	let large_styp = variant(&|nodes| {
+		let at = top_position(nodes, b"styp");
+		let Node::Leaf(bytes) = &nodes[at] else {
+			unreachable!()
+		};
+		let mut large = vec![0, 0, 0, 1];
+		large.extend_from_slice(b"styp");
+		large.extend_from_slice(&((bytes.len() + 8) as u64).to_be_bytes());
+		large.extend_from_slice(&bytes[8..]);
+		nodes[at] = Node::Leaf(large);
+	});
+	let info = parse_fragment(&large_styp, &init).unwrap();
+	assert_eq!(info.payload_start, expected.payload_start + 8);
+	assert_eq!(info.sample_sizes, expected.sample_sizes);
+	// mdat を 64 ビットの大きさの見出しで書き、data_offset を 8 足す: 同じく読める
+	let large_mdat = variant(&|nodes| {
+		let at = top_position(nodes, b"mdat");
+		let Node::Leaf(bytes) = &nodes[at] else {
+			unreachable!()
+		};
+		let mut large = vec![0, 0, 0, 1];
+		large.extend_from_slice(b"mdat");
+		large.extend_from_slice(&((bytes.len() + 8) as u64).to_be_bytes());
+		large.extend_from_slice(&bytes[8..]);
+		nodes[at] = Node::Leaf(large);
+		edit_leaves(nodes, b"trun", &|bytes| {
+			let offset = get_u32(bytes, 16);
+			put_u32(bytes, 16, offset + 8);
+		});
+	});
+	let info = parse_fragment(&large_mdat, &init).unwrap();
+	assert_eq!(info.payload_start, expected.payload_start + 8);
+	assert_eq!(info.payload_len, expected.payload_len);
+	// 大きさ 0 (ファイルの終わりまで) の箱は扱わない
+	let zero_sidx = variant(&|nodes| {
+		edit_leaves(nodes, b"sidx", &|bytes| put_u32(bytes, 0, 0));
+	});
+	assert_eq!(
+		parse_fragment(&zero_sidx, &init),
+		Err(FragmentError::Unexpected("box size 0 is not supported"))
+	);
+	// moof が 2 つ
+	let two_moofs = variant(&|nodes| {
+		let at = top_position(nodes, b"moof");
+		let copy = parse_nodes(&serialize(&nodes[at..=at])).remove(0);
+		nodes.insert(at + 1, copy);
+	});
+	assert_eq!(
+		parse_fragment(&two_moofs, &init),
+		Err(FragmentError::Unexpected("multiple moof"))
+	);
+	// mdat が moof より前
+	let mdat_first = variant(&|nodes| {
+		let at = top_position(nodes, b"mdat");
+		let mdat = nodes.remove(at);
+		nodes.insert(top_position(nodes, b"moof"), mdat);
+	});
+	assert_eq!(
+		parse_fragment(&mdat_first, &init),
+		Err(FragmentError::Unexpected("mdat before moof"))
+	);
+}
+
+#[tokio::test]
+async fn rejects_trailing_data_after_mdat() {
+	// 2 つ目の moof と mdat を後ろに足した断片は、先頭の組だけを目録に入れると音が落ちるため断る
+	let server = HlsServer::start_fixture(&fixture_path(), None).await;
+	let path = server.segment_path(2).to_owned();
+	let mut doubled = server.file(&path).to_vec();
+	let nodes = parse_nodes(&doubled);
+	let moof = top_position(&nodes, b"moof");
+	let second_pair = serialize(&nodes[moof..]);
+	doubled.extend_from_slice(&second_pair);
+	server.replace_file(&path, doubled);
+	assert_eq!(
+		build_index(&client(), server.playlist(), &config(4096, 16))
+			.await
+			.unwrap_err(),
+		HlsError::UnexpectedShape("trailing data after mdat")
+	);
+}
+
+#[tokio::test]
+async fn refuses_fragment_header_beyond_cap() {
+	// moof の前に 1.5MiB の free を置いた断片 (形としては正しい) は、見出しを上限まで読んで断る
+	let server = HlsServer::start_fixture(&fixture_path(), None).await;
+	let path = server.segment_path(1).to_owned();
+	let mut nodes = parse_nodes(&server.file(&path));
+	let filler_len = 3 * 512 * 1024;
+	let mut free = ((filler_len + 8) as u32).to_be_bytes().to_vec();
+	free.extend_from_slice(b"free");
+	free.resize(filler_len + 8, 0);
+	nodes.insert(top_position(&nodes, b"moof"), Node::Leaf(free));
+	let padded = serialize(&nodes);
+	assert!(parse_fragment(&padded, &fixture_init()).is_ok());
+	server.replace_file(&path, padded);
+	assert_eq!(
+		build_index(&client(), server.playlist(), &config(4096, 16))
+			.await
+			.unwrap_err(),
+		HlsError::UnexpectedShape("fragment header too large")
+	);
+	// 上限を超える範囲は要求しない
+	assert!(server
+		.requests()
+		.iter()
+		.filter_map(|r| r.range)
+		.all(|(_, end)| end < 1024 * 1024));
+}
+
+#[tokio::test]
+async fn debug_output_hides_signed_queries() {
+	let server = HlsServer::start_fixture(&fixture_path(), Some(1_900_000_000)).await;
+	let playlist = server.playlist();
+	let index = build_index(&client(), playlist.clone(), &config(4096, 16))
+		.await
+		.unwrap();
+	for text in [format!("{playlist:?}"), format!("{index:?}")] {
+		assert!(!text.contains("expires="), "{text}");
+		assert!(text.contains("/seg000.m4s?…"), "{text}");
+	}
+	assert!(format!("{index:?}").contains("head_len"));
 }

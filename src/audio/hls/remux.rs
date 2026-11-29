@@ -58,6 +58,11 @@ const FLAGS_MASK: u32 = 0x00FF_FFFF;
 const VERSION_SHIFT: u32 = 24;
 /// 組み直した箱の `stsc` のサンプルの説明の番号 (`stsd` の最初の項目)
 const SAMPLE_DESCRIPTION_INDEX: u32 = 1;
+/// 1 つの断片で受け付けるサンプルの数の上限。
+/// - 実物の断片 (AAC、約 10 秒) は 1 断片あたり約 430 サンプル。48kHz で 1 分の断片でも約 2,800
+/// - 100,000 は AAC 44.1kHz で約 38 分に当たり、実物から大きく離した上で、
+///   壊れた `sample_count` による大きな領域の確保と長い同期の繰り返しを防ぐ (2 つの表で約 800KB まで)
+const MAX_SAMPLES_PER_FRAGMENT: usize = 100_000;
 
 /// `tfhd` の旗: base_data_offset がある
 const TFHD_BASE_DATA_OFFSET: u32 = 0x00_0001;
@@ -630,7 +635,8 @@ pub fn parse_fragment(head: &[u8], init: &InitInfo) -> Result<FragmentInfo, Frag
 		offset = end;
 	};
 	let (moof_offset, moof) = moof.ok_or(FragmentError::Unexpected("mdat before moof"))?;
-	let info = read_moof(moof, moof_offset as u64, init).map_err(FragmentError::Unexpected)?;
+	let info = read_moof(moof, moof_offset as u64, mdat_body_len, init)
+		.map_err(FragmentError::Unexpected)?;
 	if info.payload_start != mdat_body_start || info.payload_len != mdat_body_len {
 		return Err(FragmentError::Unexpected("samples do not match mdat"));
 	}
@@ -648,19 +654,21 @@ struct TrackFragmentDefaults {
 /// # 引数
 /// - `moof`: `moof` の箱
 /// - `moof_offset`: 断片のファイルの中の `moof` の位置
+/// - `mdat_body_len`: 直後の `mdat` の中身の大きさ (サンプルの数の確かめに使う)
 /// - `init`: 初期化の断片から読んだ情報
 ///
 /// # 戻り値
-/// サンプルの表と中身の位置 (`mdat` との照合はしない)
+/// サンプルの表と中身の位置 (中身の位置と `mdat` の照合は呼び出し側がする)
 ///
 /// # エラー
 /// 想定の形から外れた理由。
 ///
 /// # 呼び出し例
-/// `let info = read_moof(moof, 76, &init)?;`
+/// `let info = read_moof(moof, 76, 16410, &init)?;`
 fn read_moof(
 	moof: RawBox<'_>,
 	moof_offset: u64,
+	mdat_body_len: u64,
 	init: &InitInfo,
 ) -> Result<FragmentInfo, &'static str> {
 	let moof_children = read_boxes(moof.body())?;
@@ -674,7 +682,7 @@ fn read_moof(
 	}
 	let defaults = read_tfhd(only(&traf_children, TFHD, "expected one tfhd")?, init)?;
 	let trun = only(&traf_children, TRUN, "expected one trun")?;
-	read_trun(trun, moof_offset, &defaults)
+	read_trun(trun, moof_offset, mdat_body_len, &defaults)
 }
 
 /// `tfhd` を読み、トラックの番号を確かめて既定値を返す。
@@ -727,20 +735,26 @@ fn read_tfhd(raw: RawBox<'_>, init: &InitInfo) -> Result<TrackFragmentDefaults, 
 /// # 引数
 /// - `raw`: `trun` の箱
 /// - `moof_offset`: 断片のファイルの中の `moof` の位置 (`data_offset` の起点)
+/// - `mdat_body_len`: 直後の `mdat` の中身の大きさ
 /// - `defaults`: `tfhd` (または `trex`) の既定値
+///
+/// - サンプルの数は、領域を取る前に上限 (`MAX_SAMPLES_PER_FRAGMENT`)、`mdat` の中身の大きさ
+///   (サンプルは 1 バイト以上)、表の大きさで確かめる。大きさが既定値だけなら、数 × 既定の大きさが
+///   `mdat` の中身と一致することも先に確かめる (表が無いと箱の大きさで数を抑えられないため)
 ///
 /// # 戻り値
 /// サンプルの表と中身の位置
 ///
 /// # エラー
-/// `data_offset` が無い、サンプルが 0 個、サンプルの数が中身に収まらない、長さか大きさが 0、
-/// 中身の位置が負のとき。
+/// `data_offset` が無い、サンプルが 0 個か上限を超える、サンプルの数が中身や `mdat` に収まらない、
+/// 長さか大きさが 0、中身の位置が負のとき。
 ///
 /// # 呼び出し例
-/// `let info = read_trun(trun, 76, &defaults)?;`
+/// `let info = read_trun(trun, 76, 16410, &defaults)?;`
 fn read_trun(
 	raw: RawBox<'_>,
 	moof_offset: u64,
+	mdat_body_len: u64,
 	defaults: &TrackFragmentDefaults,
 ) -> Result<FragmentInfo, &'static str> {
 	let mut reader = ByteReader::new(raw.body());
@@ -748,6 +762,17 @@ fn read_trun(
 	let count = reader.u32()? as usize;
 	if count == 0 {
 		return Err("trun has no samples");
+	}
+	if count > MAX_SAMPLES_PER_FRAGMENT {
+		return Err("too many samples in fragment");
+	}
+	if count as u64 > mdat_body_len {
+		return Err("more samples than mdat bytes");
+	}
+	if flags & TRUN_SAMPLE_SIZE == 0
+		&& (count as u64).checked_mul(u64::from(defaults.size)) != Some(mdat_body_len)
+	{
+		return Err("samples do not match mdat");
 	}
 	if flags & TRUN_DATA_OFFSET == 0 {
 		return Err("data_offset missing");
@@ -800,7 +825,10 @@ fn read_trun(
 		i64::try_from(moof_offset).map_err(|_| "moof offset too large")? + data_offset,
 	)
 	.map_err(|_| "negative data_offset")?;
-	let payload_len = sample_sizes.iter().map(|&s| u64::from(s)).sum();
+	let payload_len = sample_sizes
+		.iter()
+		.try_fold(0u64, |total, &size| total.checked_add(u64::from(size)))
+		.ok_or("payload too large")?;
 	Ok(FragmentInfo {
 		payload_start,
 		payload_len,
@@ -924,11 +952,12 @@ pub fn remux_head(init: &InitInfo, fragments: &[FragmentInfo]) -> Result<Bytes, 
 	if fragments.is_empty() {
 		return Err(HlsError::UnexpectedShape("no fragments"));
 	}
-	let media_duration: u64 = fragments
+	let too_large = || HlsError::UnexpectedShape("fragments too large");
+	let media_duration = fragments
 		.iter()
 		.flat_map(|f| f.sample_durations.iter())
-		.map(|&d| u64::from(d))
-		.sum();
+		.try_fold(0u64, |total, &d| total.checked_add(u64::from(d)))
+		.ok_or_else(too_large)?;
 	let movie_duration = u64::try_from(
 		u128::from(media_duration) * u128::from(init.movie_timescale)
 			/ u128::from(init.media_timescale),
@@ -938,16 +967,24 @@ pub fn remux_head(init: &InitInfo, fragments: &[FragmentInfo]) -> Result<Bytes, 
 		media_duration,
 		movie_duration,
 	};
-	let sample_count: usize = fragments.iter().map(|f| f.sample_sizes.len()).sum();
-	// 主に stsz (サンプルごとに 4 バイト) と co64 (断片ごとに 8 バイト) の分
-	let capacity = init.ftyp.len() + init.moov.len() + sample_count * 4 + fragments.len() * 8;
+	let sample_count = fragments
+		.iter()
+		.try_fold(0usize, |total, f| total.checked_add(f.sample_sizes.len()))
+		.ok_or_else(too_large)?;
+	// 主に stsz (サンプルごとに 4 バイト) と co64 (断片ごとに 8 バイト) の分。見積もりなので飽和でよい
+	let capacity = (init.ftyp.len() + init.moov.len())
+		.saturating_add(sample_count.saturating_mul(4))
+		.saturating_add(fragments.len().saturating_mul(8));
 	let mut writer = BoxWriter::with_capacity(capacity);
 	writer.bytes(&init.ftyp);
 	let co64_entries = write_moov(&mut writer, init, fragments, &totals).map_err(|e| match e {
 		RemuxError::Shape(reason) => HlsError::UnexpectedShape(reason),
 		RemuxError::Hls(error) => error,
 	})?;
-	let payload_total: u64 = fragments.iter().map(|f| f.payload_len).sum();
+	let payload_total = fragments
+		.iter()
+		.try_fold(0u64, |total, f| total.checked_add(f.payload_len))
+		.ok_or_else(too_large)?;
 	let mdat_size = (LARGE_HEADER_LEN as u64)
 		.checked_add(payload_total)
 		.ok_or(HlsError::UnexpectedShape("payload too large"))?;
@@ -1156,7 +1193,11 @@ fn write_stbl(
 	let mut runs: Vec<(u32, u32)> = Vec::new();
 	for &duration in fragments.iter().flat_map(|f| f.sample_durations.iter()) {
 		match runs.last_mut() {
-			Some((count, last)) if *last == duration => *count += 1,
+			Some((count, last)) if *last == duration => {
+				*count = count
+					.checked_add(1)
+					.ok_or(RemuxError::Shape("too many samples"))?;
+			}
 			_ => runs.push((1, duration)),
 		}
 	}
@@ -1186,7 +1227,10 @@ fn write_stbl(
 	writer.end()?;
 
 	// stsz: 大きさはサンプルごと (sample_size = 0)
-	let sample_count: usize = fragments.iter().map(|f| f.sample_sizes.len()).sum();
+	let sample_count = fragments
+		.iter()
+		.try_fold(0usize, |total, f| total.checked_add(f.sample_sizes.len()))
+		.ok_or(RemuxError::Shape("too many samples"))?;
 	writer.begin_full(STSZ, 0, 0);
 	writer.u32(0);
 	writer.u32(count32(sample_count)?);

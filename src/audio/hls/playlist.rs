@@ -4,12 +4,13 @@
 //! - 一覧の中の URL (初期化の断片と各断片) も `HostPolicy` で確かめ、外れたら要求を送らずに断る
 //! - 一覧は外から来るため、断片の数を上限で抑え、本文の大きさも抑える
 
+use std::fmt;
 use std::time::Duration;
 
 use reqwest::StatusCode;
 use url::Url;
 
-use super::HlsError;
+use super::{HlsError, RedactedUrl};
 
 /// 一覧の本文の大きさの上限 (バイト)。
 /// - 断片の数の上限 (10000) と署名付きの URL の長さ (1 件 1KiB 未満) から余裕を見た値
@@ -106,21 +107,102 @@ impl HostPolicy {
 }
 
 /// 一覧の中の断片 1 件。
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// - 作れるのは `parse_playlist` (と `fetch_playlist`) だけ。URL は許可のホストのものに限られる
+/// - `Debug` は URL の問い合わせ (署名) を伏せる
+#[derive(Clone, PartialEq, Eq)]
 pub struct PlaylistSegment {
 	/// 断片の URL (署名を含む。ログに出さない)
-	pub url: Url,
+	url: Url,
 	/// `EXTINF` の長さ
-	pub duration: Duration,
+	duration: Duration,
+}
+
+impl PlaylistSegment {
+	/// 断片の URL (署名を含む。ログに出さない)。
+	///
+	/// # 呼び出し例
+	/// `let url = segment.url();`
+	pub fn url(&self) -> &Url {
+		&self.url
+	}
+
+	/// `EXTINF` の長さ。
+	///
+	/// # 呼び出し例
+	/// `let secs = segment.duration().as_secs_f64();`
+	pub fn duration(&self) -> Duration {
+		self.duration
+	}
+
+	/// URL と長さに分ける (URL を写さずに移すため)。
+	///
+	/// # 戻り値
+	/// (URL, `EXTINF` の長さ)
+	///
+	/// # 呼び出し例
+	/// `let (url, duration) = segment.into_parts();`
+	pub fn into_parts(self) -> (Url, Duration) {
+		(self.url, self.duration)
+	}
+}
+
+impl fmt::Debug for PlaylistSegment {
+	/// URL を問い合わせの無い形にして書く。
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("PlaylistSegment")
+			.field("url", &RedactedUrl(&self.url))
+			.field("duration", &self.duration)
+			.finish()
+	}
 }
 
 /// 読み取った一覧。
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// - 作れるのは `parse_playlist` (と `fetch_playlist`) だけ。中の URL はすべて許可のホストのもの
+/// - `Debug` は URL の問い合わせ (署名) を伏せる
+#[derive(Clone, PartialEq, Eq)]
 pub struct HlsPlaylist {
 	/// 初期化の断片 (`EXT-X-MAP`) の URL
-	pub init_url: Url,
+	init_url: Url,
 	/// 断片 (一覧の順)
-	pub segments: Vec<PlaylistSegment>,
+	segments: Vec<PlaylistSegment>,
+}
+
+impl HlsPlaylist {
+	/// 初期化の断片 (`EXT-X-MAP`) の URL。
+	///
+	/// # 呼び出し例
+	/// `let init = playlist.init_url();`
+	pub fn init_url(&self) -> &Url {
+		&self.init_url
+	}
+
+	/// 断片 (一覧の順)。
+	///
+	/// # 呼び出し例
+	/// `let count = playlist.segments().len();`
+	pub fn segments(&self) -> &[PlaylistSegment] {
+		&self.segments
+	}
+
+	/// 断片の一覧を取り出す (URL を写さずに移すため)。
+	///
+	/// # 呼び出し例
+	/// `let segments = playlist.into_segments();`
+	pub fn into_segments(self) -> Vec<PlaylistSegment> {
+		self.segments
+	}
+}
+
+impl fmt::Debug for HlsPlaylist {
+	/// URL を問い合わせの無い形にして書く。
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("HlsPlaylist")
+			.field("init_url", &RedactedUrl(&self.init_url))
+			.field("segments", &self.segments)
+			.finish()
+	}
 }
 
 /// 一覧の本文を読み、受け付ける形か確かめる。
