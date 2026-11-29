@@ -20,6 +20,8 @@ use crate::audio::chunked::ChunkFailure;
 /// - `mark_stopped`: 止めた曲の印。以後の終わりは、Songbird が失敗を報告しても入力の失敗の記録だけで決める
 ///   (止めるときの取得の取り消しで入力が読めなくなり、Songbird が失敗として報告しうるため)
 /// - 曲の終わりの位置を覚え、終わった後の `position` に使う
+/// - `observe_done`: 位置の問い合わせで曲が終わっているのを 2 回続けて見たのに終わりを通していなければ、
+///   終わりを通す (Songbird のイベントのタスクが作り直されて曲のハンドラが消え、終わりのイベントが届かないとき)
 /// - 頼んだだけでまだ終わっていない開始位置のシーク (`start_at`) を覚え、`observe_position` で
 ///   位置を補う (シークが終わるまで Songbird の位置は 0 付近のため)
 ///
@@ -36,6 +38,8 @@ pub struct TrackGate {
 	finished: AtomicBool,
 	/// こちらから止めた曲か
 	stopped: AtomicBool,
+	/// 位置の問い合わせで、曲が終わっているのを見たか (`observe_done`)
+	done_seen: AtomicBool,
 	/// 終わったときの位置 (ミリ秒)。`NO_POSITION` は未記録
 	last_position_ms: AtomicU64,
 	/// まだ終わっていない開始位置のシークの位置 (ミリ秒)。`NO_POSITION` は無し
@@ -92,6 +96,7 @@ impl TrackGate {
 			started: AtomicBool::new(false),
 			finished: AtomicBool::new(false),
 			stopped: AtomicBool::new(false),
+			done_seen: AtomicBool::new(false),
 			last_position_ms: AtomicU64::new(NO_POSITION),
 			pending_start_ms: AtomicU64::new(NO_POSITION),
 		}
@@ -131,6 +136,27 @@ impl TrackGate {
 			},
 			None => ended_event(self.track, self.failure.as_ref()),
 		})
+	}
+
+	/// 位置の問い合わせで、曲が終わっている (Songbird の状態が `Stop`・`End`・`Errored`、または曲がもう無い) のを見た。
+	///
+	/// - 1 回目は覚えるだけで None (終わりのイベントがハンドラへ向かっている途中のことがあるため)
+	/// - 2 回目 (次の問い合わせ) でもまだ終わりを通していなければ、`finish` と同じ終わりのイベントを返す。
+	///   ハンドラが後から終わりを受けても、門が 2 回目を捨てる
+	///
+	/// # 引数
+	/// - `play_error`: Songbird の状態が示す再生の失敗の文言。分からなければ None
+	///
+	/// # 戻り値
+	/// 終わりとして送るイベント。まだ送らない、または終わりを通した後なら None
+	///
+	/// # 例
+	/// `if let Some(event) = gate.observe_done(None) { sink.emit(event); }`
+	pub fn observe_done(&self, play_error: Option<&str>) -> Option<AudioEvent> {
+		if self.finished.load(Ordering::SeqCst) || !self.done_seen.swap(true, Ordering::SeqCst) {
+			return None;
+		}
+		self.finish(play_error)
 	}
 
 	/// 以後のイベントを通さない。

@@ -14,10 +14,12 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::actor;
-use super::message::GuildMessage;
+use super::message::{GuildMessage, VoiceLink};
 use super::notifier::Notifier;
+use super::voice_call;
 use crate::audio::access::VoiceAccess;
 use crate::audio::backend::AudioBackend;
+use crate::audio::limits::VoiceLimits;
 use crate::config::Config;
 use crate::db::DbHandles;
 use crate::domain::GuildId;
@@ -337,6 +339,8 @@ impl RegistryInner {
 	/// - 閉じる前に届いていたメッセージは、終了処理中でなければ新しいアクターへ引き継ぐ
 	/// - 閉じた後に送られたメッセージは、送信側が `try_send` の中で作り直したアクターへ送る
 	///   (表のロックを持って閉じるため、引き継ぎより先に届くことはない)
+	/// - 引き継げずに捨てるメッセージ (終了処理中、新しいアクターのメールボックスが満杯) が成功した接続なら、
+	///   切断を別タスクで行う (Bot をボイスチャンネルに残さない)
 	///
 	/// # 引数
 	/// - `guild`: 対象のギルド
@@ -362,8 +366,14 @@ impl RegistryInner {
 		while let Ok(message) = rx.try_recv() {
 			left.push(message);
 		}
-		if left.is_empty() || self.shutting_down.load(Ordering::SeqCst) {
+		if left.is_empty() {
+			return;
+		}
+		if self.shutting_down.load(Ordering::SeqCst) {
 			// 終了処理中は捨てる。`Shutdown` の応答口も捨てられ、待つ側はそれで解ける
+			for message in left {
+				self.release_dropped(guild, message);
+			}
 			return;
 		}
 		let tx = match actors.get(&guild) {
@@ -371,12 +381,38 @@ impl RegistryInner {
 			_ => self.spawn_locked(&mut actors, guild),
 		};
 		for message in left {
-			if tx.try_send(message).is_err() {
+			if let Err(error) = tx.try_send(message) {
 				tracing::warn!(
 					guild = guild.get(),
 					"終了したアクターのメッセージを引き継げませんでした"
 				);
+				self.release_dropped(guild, error.into_inner());
 			}
+		}
+	}
+
+	/// 捨てるメッセージが成功した接続なら、その接続を別タスクで切断する。それ以外は何もしない。
+	///
+	/// - 切断の上限は `VoiceLimits::disconnect`。失敗はログに残すだけ
+	/// - tokio のランタイムの中で呼ぶ (アクターの終了処理から呼ばれる)
+	///
+	/// # 引数
+	/// - `guild`: 対象のギルド
+	/// - `message`: 捨てるメッセージ
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// self.release_dropped(guild, error.into_inner());
+	/// ```
+	fn release_dropped(&self, guild: GuildId, message: GuildMessage) {
+		if let GuildMessage::Connected {
+			result: Ok(VoiceLink(voice)),
+			..
+		} = message
+		{
+			tracing::warn!(guild = guild.get(), "引き継げなかった接続を切断します");
+			let limit = VoiceLimits::new(&self.deps.config.voice).disconnect();
+			tokio::spawn(voice_call::disconnect_within(guild, limit, voice));
 		}
 	}
 }

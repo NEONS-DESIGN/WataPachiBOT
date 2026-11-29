@@ -17,11 +17,13 @@ use std::time::{Duration, Instant};
 use actor_env::*;
 use fake_audio::{AudioCall, AudioOp, FakeAudio};
 use fake_notifier::Logged::{Edited, Sent};
-use watapachi_bot::audio::backend::{AudioError, AudioEvent};
+use watapachi_bot::audio::backend::{AudioError, AudioEvent, PlayRequest};
 use watapachi_bot::db::queue::NewQueueItem;
 use watapachi_bot::db::settings;
-use watapachi_bot::domain::{GuildId, Priority, ResolveError, UserId, VideoId};
-use watapachi_bot::guild::message::{GuildMessage, LookupKind, QueryResult, TickKind};
+use watapachi_bot::domain::{ChannelId, GuildId, Priority, ResolveError, UserId, VideoId};
+use watapachi_bot::guild::message::{
+	GuildCommand, GuildMessage, LookupKind, QueryResult, TickKind,
+};
 use watapachi_bot::guild::notifier::{Card, Notice};
 use watapachi_bot::guild::registry::GuildBusy;
 
@@ -465,6 +467,42 @@ async fn next_track_is_preloaded() {
 	assert_eq!(env.playback()[0].item.video_id, b);
 }
 
+/// PipeInput で再生する次の曲 (https 以外の配信) は準備 (`preload`) せず、解決の結果だけを持って再生に使うこと。
+///
+/// - 準備すると yt-dlp を起動し、今の曲が終わるまでプロセスと接続を持ち続けるため
+#[tokio::test]
+async fn pipe_track_is_not_preloaded_but_reuses_resolve() {
+	let env = Env::new();
+	let (a, b) = (vid('a'), vid('b'));
+	env.set_playlist(&[&a, &b]);
+	let mut hls = stream(&b);
+	hls.protocol = "m3u8_native".to_string();
+	env.resolver.set_result(&b, Ok(hls.clone()));
+
+	env.play(PLAYLIST_URL);
+	wait_until("次の曲の先読み", || {
+		env.resolver.resolve_count(&b) == 1
+	})
+	.await;
+	env.barrier().await;
+	assert!(
+		preloads(&env.audio).is_empty(),
+		"PipeInput の曲は準備しない"
+	);
+
+	end_track(&env, &a).await;
+	wait_until("2 曲目の再生", || started(&env.audio, &b)).await;
+	env.barrier().await;
+	let expected = PlayRequest {
+		video_id: b.clone(),
+		stream: Some(hls),
+		use_pipe: true,
+		..expected_request(&env, &b)
+	};
+	assert_eq!(plays(&env.audio).last(), Some(&expected));
+	assert_eq!(env.resolver.resolve_count(&b), 1, "解決し直さない");
+}
+
 #[tokio::test]
 async fn stale_resolve_result_is_ignored() {
 	let env = Env::new();
@@ -510,6 +548,66 @@ async fn stale_resolve_result_is_ignored() {
 	}
 	env.barrier().await;
 	assert_eq!(plays(&env.audio), vec![expected_request(&env, &a)]);
+}
+
+/// 接続を待つ間に検索で入った曲は、接続の完了を待たずに解決を始め、接続の後にその結果で再生すること。
+#[tokio::test]
+async fn search_resolves_while_connecting() {
+	let env = Env::new();
+	let a = vid('a');
+	env.set_videos(&[&a]);
+	env.resolver.set_search("song", Ok(meta(&a)));
+	env.audio.hold_connect();
+
+	env.play("song");
+	wait_until("接続を待つ間の解決", || {
+		env.resolver
+			.resolve_calls()
+			.contains(&(a.clone(), Priority::Interactive))
+	})
+	.await;
+	env.barrier().await;
+	assert!(plays(&env.audio).is_empty(), "接続の前には再生しない");
+
+	env.audio.release_connect();
+	wait_until("再生の開始", || started(&env.audio, &a)).await;
+	env.barrier().await;
+	assert_eq!(plays(&env.audio), vec![expected_request(&env, &a)]);
+	assert_eq!(
+		env.resolver.resolve_count(&a),
+		1,
+		"接続の後に解決し直さない"
+	);
+}
+
+/// 接続を待つ間に始めた解決が接続の後も終わっていなければ、解決を重ねずにその結果を待って再生すること。
+#[tokio::test]
+async fn playlist_first_track_waits_for_resolve_started_while_connecting() {
+	let env = Env::new();
+	let (a, b) = (vid('a'), vid('b'));
+	env.set_playlist(&[&a, &b]);
+	env.resolver.hold(&a);
+	env.audio.hold_connect();
+
+	env.play(PLAYLIST_URL);
+	wait_until("接続を待つ間の解決", || {
+		env.resolver
+			.resolve_calls()
+			.contains(&(a.clone(), Priority::Interactive))
+	})
+	.await;
+	env.audio.release_connect();
+	// 接続の後に 1 曲目を今の曲にした (再生状態を書いた)
+	wait_until("1 曲目の取り出し", || !env.playback().is_empty()).await;
+	env.barrier().await;
+	assert!(plays(&env.audio).is_empty());
+	assert_eq!(env.resolver.resolve_count(&a), 1, "解決を重ねない");
+
+	env.resolver.release(&a);
+	wait_until("1 曲目の再生", || started(&env.audio, &a)).await;
+	env.barrier().await;
+	assert_eq!(plays(&env.audio), vec![expected_request(&env, &a)]);
+	assert_eq!(env.resolver.resolve_count(&a), 1);
 }
 
 #[tokio::test]
@@ -771,6 +869,50 @@ async fn preparing_message_is_replaced_by_now_playing() {
 	assert_eq!(card.video_id, a);
 	assert_eq!(card.title, title(&a));
 	assert_eq!(card.requester, UserId::new(USER));
+}
+
+/// 準備中の間の、別の人のコマンドへの応答 (`?vol`、別のチャンネルからの操作) は準備中のメッセージを置き換えず、
+/// 再生の開始だけが置き換えること。
+#[tokio::test(start_paused = true)]
+async fn replies_during_preparing_do_not_replace_preparing_message() {
+	let env = Env::new();
+	let a = vid('a');
+	env.set_videos(&[&a]);
+	env.resolver.hold(&a);
+
+	env.play(&watch_url(&a));
+	wait_until("解決の開始", || env.resolver.resolve_count(&a) > 0).await;
+	env.send(GuildCommand::SetVolume { percent: 50 });
+	wait_until("音量の応答", || env.has_notice("control.volume")).await;
+	env.send_from(GuildCommand::Pause, Some(ChannelId::new(VOICE + 1)));
+	wait_until("別のチャンネルの応答", || {
+		env.has_notice("error.not_same_channel")
+	})
+	.await;
+	env.resolver.release(&a);
+	wait_until("再生中の通知", || env.has_notice("play.now_playing")).await;
+
+	assert_eq!(
+		env.notifier.log(),
+		vec![
+			Sent {
+				id: 1,
+				key: "play.preparing"
+			},
+			Sent {
+				id: 2,
+				key: "control.volume"
+			},
+			Sent {
+				id: 3,
+				key: "error.not_same_channel"
+			},
+			Edited {
+				target: 1,
+				key: "play.now_playing"
+			}
+		]
+	);
 }
 
 #[tokio::test(start_paused = true)]

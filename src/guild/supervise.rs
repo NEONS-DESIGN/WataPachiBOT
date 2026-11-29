@@ -168,6 +168,8 @@ impl GuildActor {
 
 	/// 新しい音声セッションを持つ。健全性の監視を最初から始める。
 	///
+	/// - 持った直後にセッションへ知らせ (`VoiceSession::activate`)、接続からここまでのイベントを届けさせる
+	///
 	/// # 引数
 	/// - `voice`: 接続済みのセッション
 	///
@@ -178,6 +180,9 @@ impl GuildActor {
 	pub(super) fn attach_voice(&mut self, voice: Box<dyn VoiceSession>) {
 		let now = Instant::now();
 		self.voice = Some(voice);
+		if let Some(voice) = self.voice.as_mut() {
+			voice.activate();
+		}
 		self.sup.timed_out = false;
 		self.sup.broken = false;
 		self.sup.judge.reset();
@@ -317,7 +322,7 @@ impl GuildActor {
 			return;
 		};
 		let notice = self.resume_notice(key, &saved);
-		self.notify(channels.text, notice);
+		self.notify_outcome(channels.text, notice);
 	}
 
 	/// `rate_limited` の待ちが明けた。今の曲が同じで、まだ再生を始めていなければ解決をやり直す。
@@ -397,7 +402,7 @@ impl GuildActor {
 
 	/// 今の曲を、取り直してから指定の位置で再生し直す (曲の失敗の後)。
 	///
-	/// - 一時停止中だった曲は、再生を始めてすぐ一時停止に戻す。前の作り直しの一時停止の予定も残す
+	/// - 一時停止中だった曲は、一時停止のまま載せる (`pause_on_start`)。前の作り直しの一時停止の予定も残す
 	///   (作り直した曲が始まる前に再び失敗しても、一時停止に戻すため)
 	///
 	/// # 引数
@@ -487,7 +492,7 @@ impl GuildActor {
 					Ok(()) => keys::KICKED,
 					Err(_) => keys::SAVE_FAILED,
 				};
-				self.notify(channels.text, plain(key));
+				self.notify_outcome(channels.text, plain(key));
 			}
 		}
 	}
@@ -701,26 +706,8 @@ impl GuildActor {
 		}
 	}
 
-	/// 一時停止中だった曲を作り直して (または一時停止の状態で復元して) 再生を始めた直後に、一時停止に戻す。
-	///
-	/// - 成功したら Paused にし、位置の見積もりを止め、一時停止に戻す予定を消す。通知はしない
-	/// - 失敗したら再生中のまま (ログのみ)。予定は残し、次の作り直しや回復の後に改めて一時停止に戻す。
-	///   時間切れなら次のループで回復に入る
-	///
-	/// # 呼び出し例
-	/// ```ignore
-	/// if pause { self.pause_after_restart().await; }
-	/// ```
-	pub(super) async fn pause_after_restart(&mut self) {
-		match self.call_voice(|voice| voice.pause()).await {
-			Ok(()) => self.mark_paused_after_restart(),
-			Err(error) => {
-				tracing::warn!(guild = self.guild.get(), %error, "作り直した曲を一時停止に戻せません");
-			}
-		}
-	}
-
-	/// 一時停止に戻した (または一時停止のまま載せた) 曲を Paused として記録する。音声は呼ばない。
+	/// 一時停止のまま載せた曲 (一時停止中だった曲の作り直し、一時停止の状態での復元) を Paused として記録する。
+	/// 音声は呼ばない。
 	///
 	/// - Paused にし、位置の見積もりを止め、一時停止に戻す予定を消す。通知はしない
 	///

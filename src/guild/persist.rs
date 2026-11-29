@@ -129,13 +129,15 @@ impl GuildActor {
 	/// 起動時の復元の要求を受ける。
 	///
 	/// - Idle 以外なら復元しない (セッションを二重に始めない)。`playback_state` は今のセッションの行なので消さない。
-	///   曲が今のセッションの曲 (読み込みが今のセッションの書き込みの後だった) でなければ、キューの先頭へ戻す
+	///   曲が今のセッションの曲 (読み込みが今のセッションの書き込みの後だった) でなければ、キューの先頭へ戻す。
+	///   聴者の数も今のセッションのチャンネルのものを残す (復元の聴者の数で上書きしない)
 	/// - Idle で聞き手が 0 人 (チャンネルが無い場合を含む) なら再参加しない。
 	///   行が読み込んだときと同じなら、曲をキューの先頭へ戻して `playback_state` を消す (1 トランザクション)
 	/// - Idle で聞き手が居れば、保存されていたボイスチャンネルとテキストチャンネルでセッションを始め、
 	///   接続を別タスクで始める。接続の結果は `Connected` で届き、成功なら `start_restored` で再生する。
 	///   失敗なら `on_restore_connect_failed` がキューを残して案内する
 	/// - 準備中の通知は送らない (復元の通知は再生を始めたときに送る)
+	/// - 接続を待つ間に、保存されていた曲の解決を始める (`spawn_early_resolve`。接続の後の再生を待たせない)
 	///
 	/// # 引数
 	/// - `request`: 読み込んだときの再生状態と、聞き手の人数 (チャンネルが無ければ 0)
@@ -149,7 +151,6 @@ impl GuildActor {
 			state: saved,
 			listeners,
 		} = request;
-		self.listeners = listeners;
 		if self.state != PlayerState::Idle {
 			if self.is_session_state(&saved) {
 				tracing::info!(
@@ -166,6 +167,8 @@ impl GuildActor {
 			self.requeue_restored(saved.item).await;
 			return;
 		}
+		// 聴者の数は復元するチャンネルのもの。セッション中 (別のチャンネルの再生中もある) には上書きしない
+		self.listeners = listeners;
 		if listeners == 0 {
 			tracing::info!(guild = self.guild.get(), "聞き手が居ないため再参加しません");
 			let _ = self.requeue_saved_state(saved).await;
@@ -182,6 +185,7 @@ impl GuildActor {
 			voice: saved.voice_channel_id,
 			text: saved.text_channel_id,
 		});
+		self.spawn_early_resolve(saved.item.video_id.clone());
 		self.pending_restore = Some(saved);
 	}
 
@@ -281,8 +285,10 @@ impl GuildActor {
 		self.notify(channels.text, notice);
 	}
 
-	/// 復元の接続ができた。保存されていた曲を今の曲にし、解決を別タスクで始める。
+	/// 復元の接続ができた。保存されていた曲を今の曲にし、解決が済んでいれば再生を始める。
 	///
+	/// - 接続を待つ間に始めた解決 (`spawn_early_resolve`) が済んでいればその結果で再生し、最中ならその結果を待つ。
+	///   どちらでもなければ (先行の解決が失敗した) 解決を別タスクで始める
 	/// - 解決が終わると、保存した位置から再生する (`PlayRequest::start_at`。バックエンドが開いた後にシークする)
 	/// - 一時停止していた曲は、一時停止のまま載せる (`pause_on_start` を立て、`play_stream` が `PlayRequest::paused` にする)
 	/// - 解決の失敗は通常の曲と同じく、エラーコードごとにやり直すか飛ばして次の曲へ進む
@@ -292,9 +298,9 @@ impl GuildActor {
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// self.start_restored(saved);
+	/// self.start_restored(saved).await;
 	/// ```
-	pub(super) fn start_restored(&mut self, saved: PlaybackState) {
+	pub(super) async fn start_restored(&mut self, saved: PlaybackState) {
 		let position = Duration::from_millis(saved.position_ms);
 		let video_id = saved.item.video_id.clone();
 		self.set_current(Some(saved.item));
@@ -305,7 +311,13 @@ impl GuildActor {
 			current.restored = true;
 		}
 		self.state = PlayerState::Preparing;
-		self.spawn_resolve(video_id);
+		if let Some(stream) = self.prefetch.take_stream(&video_id) {
+			self.play_resolved(stream).await;
+			return;
+		}
+		if !self.prefetch.is_early(&video_id) {
+			self.spawn_resolve(video_id);
+		}
 	}
 
 	/// 再生を始めた曲を通知する (曲ごとに最初の再生で 1 回)。
@@ -348,7 +360,7 @@ impl GuildActor {
 			),
 			(true, _) => titled_text(keys::RESTORED, title),
 		};
-		self.notify(channels.text, notice);
+		self.notify_outcome(channels.text, notice);
 	}
 
 	/// 復元しない曲をキューの先頭へ戻す (セッション中に、今のセッションの曲でない復元が届いたとき)。

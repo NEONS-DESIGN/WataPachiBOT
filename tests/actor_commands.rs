@@ -17,7 +17,7 @@ use std::time::Duration;
 use actor_env::*;
 use fake_audio::{AudioCall, AudioOp, FakeAudio};
 use watapachi_bot::audio::access::{AccessVerdict, Denial, VoicePermission};
-use watapachi_bot::audio::backend::{AudioError, AudioEvent, TrackId};
+use watapachi_bot::audio::backend::{AudioError, AudioEvent, DisconnectKind, TrackId};
 use watapachi_bot::db::settings::{self, GuildSettings};
 use watapachi_bot::domain::{ChannelId, Priority, ResolveError, ResolveErrorCode, VideoId};
 use watapachi_bot::guild::message::{ClearRange, GuildCommand, GuildMessage};
@@ -760,6 +760,55 @@ async fn move_keeps_playing() {
 	wait_until("2 曲目の再生", || started(&env.audio, &b)).await;
 	env.barrier().await;
 	assert_eq!(env.playback()[0].item.video_id, b);
+	assert_eq!(env.playback()[0].voice_channel_id, other_voice());
+}
+
+/// 利用者が Discord の画面で Bot を別のチャンネルへ移したら (`AudioEvent::Moved`)、
+/// セッションの宛先 (同じチャンネルの確かめ、`playback_state`、回復の宛先) を移動先にすること。
+#[tokio::test]
+async fn moved_by_user_follows_new_channel() {
+	let env = Env::new();
+	let a = vid('a');
+	play_one(&env, &a).await;
+
+	env.audio
+		.emit(AudioEvent::Moved {
+			channel: other_voice(),
+		})
+		.await;
+	env.barrier().await;
+	assert_eq!(env.playback()[0].voice_channel_id, other_voice());
+	assert!(!env.has_notice("control.moved"), "利用者の移動は通知しない");
+	assert_eq!(
+		count_calls(&env.audio, |c| matches!(c, AudioCall::MoveTo(_))),
+		0,
+		"Bot からは移動しない"
+	);
+
+	// 前のチャンネルの人は操作できず、移動先の人は操作できる
+	env.send_from(GuildCommand::Pause, Some(voice()));
+	wait_until("別のチャンネルの通知", || {
+		env.has_notice("error.not_same_channel")
+	})
+	.await;
+	env.send_from(GuildCommand::Pause, Some(other_voice()));
+	wait_until("一時停止の通知", || env.has_notice("control.paused")).await;
+
+	// 回復は移動先へ接続し直す
+	env.audio
+		.emit(AudioEvent::Disconnected {
+			reason: DisconnectKind::Lost,
+		})
+		.await;
+	wait_until("移動先への再接続", || {
+		env.audio.calls().contains(&AudioCall::Connect {
+			guild: guild(),
+			channel: other_voice(),
+		})
+	})
+	.await;
+	env.barrier().await;
+	assert!(!env.has_notice("control.kicked"));
 	assert_eq!(env.playback()[0].voice_channel_id, other_voice());
 }
 

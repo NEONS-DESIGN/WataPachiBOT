@@ -11,31 +11,34 @@
 //! - `?p` 以外の操作コマンドと自動退出は `commands.rs` (この下のモジュール) が処理する
 //! - 解決と再生の失敗、音声接続の監視と回復は `supervise.rs` (この下のモジュール) が処理する
 //! - 再生位置の保存、起動時の復元、終了は `persist.rs` (この下のモジュール) が処理する
+//! - 起動した処理 (問い合わせ、接続、解決、先読み) の管理は `tasks.rs` (この下のモジュール) が行う
+//! - 音声の呼び出しの上限時間での打ち切り、切断、参加の前の確認は `voice_call.rs` (隣のモジュール) にある
+//! - 通知を順に送るタスクは `notices.rs` (隣のモジュール) にある
 //! - 音声の呼び出しが時間切れになったら、そのセッションは壊れたとみなし、ループの先頭で回復を始める
 //! - 呼び出し: 登録簿 (`registry.rs`) が `actor::spawn` で起動する
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
+use tokio::task::{AbortHandle, Id, JoinSet};
 use tokio::time::Instant;
 
 use super::message::{CommandContext, GuildMessage, LookupKind, QueryResult, TickKind, VoiceLink};
 use super::notices::{
-	counted, denial_notice, keys, lookup_failure_key, plain, titled, titled_code, with_args,
+	counted, denial_notice, keys, lookup_failure_key, plain, spawn_notice_task, titled,
+	titled_code, with_args, QueuedNotice,
 };
-use super::notifier::{Card, MessageRef, Notice, Notifier, PlaylistCard, TrackCard};
+use super::notifier::{Card, Notice, PlaylistCard, TrackCard};
 use super::prefetch::Prefetcher;
 use super::query::{self, Query};
 use super::registry::{ActorDeps, RegistryInner};
 use super::state::{CurrentTrack, PlayerState, SessionChannels};
 use super::store::{self, item_from_meta, item_from_stream};
-use crate::audio::access::{AccessVerdict, Denial, VoiceAccess};
+use super::voice_call::{check_access, disconnect_within, with_timeout, AccessPurpose, VoiceCall};
 use crate::audio::backend::{AudioError, AudioEvent, PlayRequest, TrackId, VoiceSession};
 use crate::audio::limits::VoiceLimits;
 use crate::config::DefaultsConfig;
@@ -47,6 +50,7 @@ use crate::domain::{
 	ChannelId, GuildId, Priority, ResolveError, ResolveErrorCode, ResolvedStream, VideoId,
 };
 use supervise::Supervision;
+use tasks::TaskKind;
 
 /// ChunkedRequest で再生できるストリームの `protocol` の値 (yt-dlp の表記)。他は PipeInput で再生する。
 const CHUNKED_PROTOCOL: &str = "https";
@@ -60,6 +64,9 @@ mod supervise;
 // 再生位置の保存、起動時の復元、終了。同じ理由で子のモジュールとして持つ
 #[path = "persist.rs"]
 mod persist;
+// 起動した処理の管理。同じ理由で子のモジュールとして持つ
+#[path = "tasks.rs"]
+mod tasks;
 
 /// アクターを起動し、メールボックスの送信口を返す。
 ///
@@ -122,55 +129,6 @@ pub(crate) fn spawn(
 	tx
 }
 
-/// 通知を順に送る専用のタスクを起動する。アクターが送信口を捨てると、残りを送り切って終わる。
-///
-/// - `play.preparing` は送り、その場所を準備中のメッセージとして覚える
-/// - `play.slow` は準備中のメッセージを編集する。無いか編集に失敗したら新しく送り、それを準備中のメッセージにする
-/// - それ以外は、同じチャンネルの準備中のメッセージがあれば編集して置き換え、覚えを消す。編集に失敗したら新しく送る
-///
-/// # 引数
-/// - `notifier`: 通知の送り先
-///
-/// # 戻り値
-/// 通知を渡す送信口 (待たずに渡せる)
-///
-/// # 呼び出し例
-/// ```ignore
-/// let notices = spawn_notice_task(deps.notifier.clone());
-/// notices.send((channel, notice))?;
-/// ```
-fn spawn_notice_task(notifier: Arc<dyn Notifier>) -> mpsc::UnboundedSender<(ChannelId, Notice)> {
-	let (tx, mut rx) = mpsc::unbounded_channel::<(ChannelId, Notice)>();
-	tokio::spawn(async move {
-		let mut preparing: Option<MessageRef> = None;
-		while let Some((channel, notice)) = rx.recv().await {
-			match notice.key {
-				keys::PREPARING => {
-					preparing = notifier.send(channel, notice).await;
-				}
-				keys::SLOW => {
-					if let Some(target) = preparing.filter(|t| t.channel == channel) {
-						if notifier.edit(target, notice.clone()).await {
-							continue;
-						}
-					}
-					preparing = notifier.send(channel, notice).await;
-				}
-				_ => {
-					if let Some(target) = preparing.filter(|t| t.channel == channel) {
-						preparing = None;
-						if notifier.edit(target, notice.clone()).await {
-							continue;
-						}
-					}
-					notifier.send(channel, notice).await;
-				}
-			}
-		}
-	});
-	tx
-}
-
 /// メッセージの処理の後に続けるか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Flow {
@@ -188,6 +146,16 @@ enum Next {
 	Stay,
 }
 
+/// 終えた曲の記録 (履歴、ループのときのキューの末尾への追加) に要る値。
+struct FinishedRecord {
+	/// 終えた曲
+	item: NewQueueItem,
+	/// 再生を始めた UNIX 秒。再生を始めていなければ None (履歴に記録しない)
+	played_at: Option<i64>,
+	/// ループ中ならキューの上限。ループしていなければ None
+	loop_limit: Option<u32>,
+}
+
 /// 世代を進めるときの、`rate_limited` の解決のやり直しの待ち (`retry_at`) の扱い。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RetryWait {
@@ -195,72 +163,6 @@ enum RetryWait {
 	Discard,
 	/// 待ちの時刻を残し、新しい世代の待ちにする (同じ曲のまま再接続する回復)
 	Carry,
-}
-
-/// 起動した処理の種類。処理が panic したとき、代わりに失敗のメッセージを作るために持つ。
-/// - `session` は処理を起動したときのセッションの番号
-enum TaskKind {
-	Lookup {
-		session: u64,
-		context: CommandContext,
-		kind: LookupKind,
-	},
-	Connect(u64),
-	Resolve {
-		generation: u64,
-		video_id: VideoId,
-	},
-	Prefetch {
-		session: u64,
-		video_id: VideoId,
-	},
-}
-
-impl TaskKind {
-	/// 処理が結果を返さずに終わったときの、失敗のメッセージを作る。
-	///
-	/// - 解決の失敗は `Unavailable`、接続の失敗は `Failed` として扱う
-	///
-	/// # 戻り値
-	/// 処理が送るはずだったメッセージの、失敗の形
-	///
-	/// # 呼び出し例
-	/// ```ignore
-	/// let message = kind.into_failure();
-	/// ```
-	fn into_failure(self) -> GuildMessage {
-		match self {
-			Self::Lookup {
-				session,
-				context,
-				kind,
-			} => GuildMessage::QueryResolved {
-				session,
-				context,
-				kind,
-				result: Err(ResolveError::Unavailable),
-			},
-			Self::Connect(session) => GuildMessage::Connected {
-				session,
-				result: Err(AudioError::Failed(
-					"接続の処理が異常終了しました".to_owned(),
-				)),
-			},
-			Self::Resolve {
-				generation,
-				video_id,
-			} => GuildMessage::Resolved {
-				generation,
-				video_id,
-				result: Err(ResolveError::Unavailable),
-			},
-			Self::Prefetch { session, video_id } => GuildMessage::Prefetched {
-				session,
-				video_id,
-				result: Err(ResolveError::Unavailable),
-			},
-		}
-	}
 }
 
 /// 1 ギルドのアクター。
@@ -273,7 +175,7 @@ struct GuildActor {
 	/// 自分のメールボックスへの送信口。起動した処理と音声バックエンドへ渡す。
 	tx: mpsc::Sender<GuildMessage>,
 	rx: mpsc::Receiver<GuildMessage>,
-	notices: mpsc::UnboundedSender<(ChannelId, Notice)>,
+	notices: mpsc::UnboundedSender<QueuedNotice>,
 	state: PlayerState,
 	voice: Option<Box<dyn VoiceSession>>,
 	/// 再生のセッションの宛先。Idle 以外のときに持つ。
@@ -422,6 +324,7 @@ impl GuildActor {
 			GuildMessage::Audio(AudioEvent::Reconnected) => {
 				tracing::info!(guild = self.guild.get(), "音声の接続が自動で回復しました");
 			}
+			GuildMessage::Audio(AudioEvent::Moved { channel }) => self.on_moved(channel).await,
 			GuildMessage::SettingsChanged => self.on_settings_changed().await,
 			GuildMessage::Tick(TickKind::Health) => self.check_health().await,
 			GuildMessage::Tick(TickKind::Position) => self.on_save_due().await,
@@ -698,7 +601,7 @@ impl GuildActor {
 			Ok(found) => self.enqueue_found(found, &context).await,
 			Err(error) => {
 				tracing::warn!(guild = self.guild.get(), %error, "?p の問い合わせに失敗しました");
-				self.notify(
+				self.notify_lookup(
 					context.text_channel,
 					plain(lookup_failure_key(&error, kind)),
 				);
@@ -717,6 +620,8 @@ impl GuildActor {
 	/// - プレイリストは追加数と断った数を通知する。1 曲ならすぐ再生しない場合だけ追加を通知する。
 	///   復元の接続を待つ間 (`pending_restore`) は、保存されていた曲を先に再生するため、すぐ再生しない扱いにする
 	/// - 動画 URL の解決結果は先読みの状態へ預け、再生時に解決し直さない
+	/// - 接続を待つ間 (音声セッションが無い間) にすぐ再生する曲 (検索、プレイリストの 1 曲目) は、
+	///   接続の完了を待たずに解決を始める (`spawn_early_resolve`)
 	/// - 動画 URL がライブ配信なら、キューに入れずに `error.live_unsupported` を通知する
 	///
 	/// # 引数
@@ -732,7 +637,7 @@ impl GuildActor {
 		// ライブ配信には対応しない (PipeInput の出力を Songbird が読めないため)。キューに入れずに断る
 		if let QueryResult::Video(stream) = &found {
 			if stream.is_live {
-				self.notify(context.text_channel, plain(keys::LIVE_UNSUPPORTED));
+				self.notify_lookup(context.text_channel, plain(keys::LIVE_UNSUPPORTED));
 				return;
 			}
 		}
@@ -755,7 +660,7 @@ impl GuildActor {
 		};
 		let first_item = items.first().cloned();
 		let Some(title) = items.first().map(|item| item.title.clone()) else {
-			self.notify(context.text_channel, plain(keys::PLAYLIST_EMPTY));
+			self.notify_lookup(context.text_channel, plain(keys::PLAYLIST_EMPTY));
 			return;
 		};
 		let limit = self.settings().await.queue_limit;
@@ -767,18 +672,31 @@ impl GuildActor {
 			Ok(result) => result,
 			Err(error) => {
 				tracing::error!(guild = guild.get(), %error, "キューに追加できません");
-				self.notify(context.text_channel, plain(keys::LOOKUP_FAILED));
+				self.notify_lookup(context.text_channel, plain(keys::LOOKUP_FAILED));
 				return;
 			}
 		};
 		let before = appended.before;
+		let stashed = stash.is_some();
 		if let (Some(stream), true) = (stash, appended.added > 0) {
 			self.prefetch.stash(stream);
 		}
 		// 復元の接続を待つ間は、接続の後に保存されていた曲を先に再生するため、すぐには再生しない
 		let starts_now = self.current.is_none() && before == 0 && self.pending_restore.is_none();
+		// 接続を待つ間は、すぐ再生する曲の解決を先に始める (接続の後の最初の音を早める)
+		if let (true, true, false, None, Some(item)) = (
+			starts_now,
+			appended.added > 0,
+			stashed,
+			self.voice.as_ref(),
+			first_item.as_ref(),
+		) {
+			self.spawn_early_resolve(item.video_id.clone());
+		}
 		let notice = if appended.added == 0 {
-			with_args(keys::QUEUE_FULL, [(keys::ARG_LIMIT, limit.to_string())])
+			let notice = with_args(keys::QUEUE_FULL, [(keys::ARG_LIMIT, limit.to_string())]);
+			self.notify_lookup(context.text_channel, notice);
+			return;
 		} else if is_playlist {
 			let (url, name) = playlist.unwrap_or_default();
 			counted(PlaylistCard {
@@ -851,7 +769,7 @@ impl GuildActor {
 				} else {
 					self.state = PlayerState::Preparing;
 					match self.pending_restore.take() {
-						Some(saved) => self.start_restored(saved),
+						Some(saved) => self.start_restored(saved).await,
 						None => self.start_next().await,
 					}
 				}
@@ -868,7 +786,7 @@ impl GuildActor {
 						AudioError::Denied(denial) => denial_notice(denial, channels.voice),
 						_ => plain(keys::CONNECT_FAILED),
 					};
-					self.notify(channels.text, notice);
+					self.notify_outcome(channels.text, notice);
 				}
 				// 削除の失敗は leave_and_clear がログに残す。接続の失敗はすでに通知した
 				let _ = self.leave_and_clear().await;
@@ -928,11 +846,54 @@ impl GuildActor {
 		let Some(channels) = self.channels else {
 			return;
 		};
-		let guild = self.guild;
-		let popped = self
-			.write(move |c| store::pop_next(c, guild, channels))
-			.await;
+		let popped = self.pop_next(channels).await;
 		self.start_popped(popped).await;
+	}
+
+	/// キューの先頭を取り出し、`playback_state` を書く (1 トランザクション。`store::pop_next`)。
+	///
+	/// - アクターを借りない future を返す (`write` が返すもの)
+	///
+	/// # 引数
+	/// - `channels`: `playback_state` に書くセッションの宛先
+	///
+	/// # 戻り値
+	/// 取り出した曲。キューが空なら None
+	///
+	/// # エラー
+	/// 書き込みの失敗 (やり直しても失敗したとき)
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// let popped = self.pop_next(channels).await;
+	/// ```
+	fn pop_next(
+		&self,
+		channels: SessionChannels,
+	) -> impl Future<Output = Result<Option<NewQueueItem>, DbError>> + Send + 'static {
+		let guild = self.guild;
+		self.write(move |c| store::pop_next(c, guild, channels))
+	}
+
+	/// 終えた曲の記録に要る値を集める (ギルドの設定のループの上限を読む)。
+	///
+	/// # 引数
+	/// - `finished`: 今の曲から外した曲
+	///
+	/// # 戻り値
+	/// 記録に要る値
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// let record = self.finished_record(finished).await;
+	/// ```
+	async fn finished_record(&mut self, finished: CurrentTrack) -> FinishedRecord {
+		let loop_limit = self.settings().await.loop_limit();
+		FinishedRecord {
+			item: finished.item,
+			played_at: finished.started_at,
+			loop_limit,
+		}
 	}
 
 	/// 終えた曲 (終了、または `?skip` で飛ばした曲) を記録し、次の曲を始める。
@@ -954,11 +915,12 @@ impl GuildActor {
 			self.record_finished(finished).await;
 			return;
 		};
-		let settings = self.settings().await;
+		let FinishedRecord {
+			item,
+			played_at,
+			loop_limit,
+		} = self.finished_record(finished).await;
 		let guild = self.guild;
-		let played_at = finished.started_at;
-		let loop_limit = settings.loop_limit();
-		let item = finished.item;
 		let popped = self
 			.write(move |c| {
 				store::finish_and_pop_next(c, guild, &item, played_at, loop_limit, channels)
@@ -1000,16 +962,14 @@ impl GuildActor {
 			let Some(channels) = self.channels else {
 				return;
 			};
-			let guild = self.guild;
-			popped = self
-				.write(move |c| store::pop_next(c, guild, channels))
-				.await;
+			popped = self.pop_next(channels).await;
 		}
 	}
 
 	/// 曲を今の曲にして再生を始める。世代を 1 つ進める。
 	///
-	/// - 準備済み (`preload`) の曲、解決済みの曲の順に使う。どちらも無ければ解決を別タスクで始める
+	/// - 準備済み (`preload`) の曲、解決済みの曲の順に使う。どちらも無ければ解決を別タスクで始める。
+	///   接続を待つ間に始めた解決 (`spawn_early_resolve`) の最中なら、解決を重ねずにその結果を待つ
 	/// - 準備済みの曲を始められなければ、バックエンドから捨ててから解決済みのストリームで作り直す
 	/// - `playback_state` は呼び出し側が書いておく
 	///
@@ -1036,7 +996,10 @@ impl GuildActor {
 		if let Some(stream) = self.prefetch.take_stream(&video_id) {
 			return self.play_stream(stream).await;
 		}
-		self.spawn_resolve(video_id);
+		// 接続を待つ間に始めた解決の最中なら、重ねて解決せずにその結果を待つ (`on_prefetched`)
+		if !self.prefetch.is_early(&video_id) {
+			self.spawn_resolve(video_id);
+		}
 		if self.slow.is_none() {
 			self.slow = Some(Instant::now() + self.slow_threshold());
 		}
@@ -1155,8 +1118,9 @@ impl GuildActor {
 	/// 再生の開始を記録し、通知して先読みを進める。
 	///
 	/// - 再生中の通知は曲ごとに 1 回。失敗や回復の後の再開では通知しない。復元の曲は復元の通知を送る
-	/// - 一時停止に戻す予定 (`pause_on_start`) があれば Paused にする (通知の前に)。
-	///   一時停止のまま載せた曲はそのまま記録し、そうでない曲 (準備済みの曲) は始めてすぐ一時停止に戻す
+	/// - 一時停止に戻す予定 (`pause_on_start`) のある曲は一時停止のまま載せてある (`play_stream`) ため、
+	///   音声は呼ばずに Paused として記録する (通知の前に)。
+	///   準備済みの曲 (`start_preloaded`) は、キューから取り出したばかりで予定を持たないため一時停止にならない
 	/// - 作り直した曲 (2 回目以降の再生) は、始めた位置と一時停止の状態をすぐ保存する
 	///   (`?rejoin` の前に一時停止中として保存した状態を、再開した状態に直すため)
 	/// - 取得の不調による飛ばしの連続 (`skip_streak`) を数え直す
@@ -1164,7 +1128,7 @@ impl GuildActor {
 	/// # 引数
 	/// - `track`: 再生を始めた曲の識別子
 	/// - `format_id`: 再生した形式 (曲の失敗の後の取り直しで同じ形式に固定するため)
-	/// - `loaded_paused`: 一時停止のまま載せたか (`PlayRequest::paused`)
+	/// - `loaded_paused`: 一時停止のまま載せたか (`PlayRequest::paused`。今の曲の `pause_on_start` と同じ)
 	///
 	/// # 呼び出し例
 	/// ```ignore
@@ -1177,7 +1141,6 @@ impl GuildActor {
 		let first_start = current.started_at.is_none();
 		current.mark_started(track, now_secs());
 		current.format_id = Some(format_id);
-		let pause = current.pause_on_start;
 		let restored = current.restored;
 		let start_at = current.start_at;
 		let item = current.item.clone();
@@ -1186,10 +1149,8 @@ impl GuildActor {
 		self.sup.skip_streak = 0;
 		// 健全性の猶予は、この曲の開始 (`TrackStarted`) が届いてから数える
 		self.sup.started_at = None;
-		if pause && loaded_paused {
+		if loaded_paused {
 			self.mark_paused_after_restart();
-		} else if pause {
-			self.pause_after_restart().await;
 		}
 		if first_start && !restored {
 			// 再生中のカードの待機数と先読みの対象を、1 回の読み取りでまとめて読む
@@ -1259,7 +1220,7 @@ impl GuildActor {
 	/// ```
 	pub(super) fn skip_current(&mut self, key: &'static str, skipped: Option<&CurrentTrack>) {
 		if let (Some(current), Some(channels)) = (skipped, self.channels) {
-			self.notify(channels.text, titled_code(key, &current.item.title));
+			self.notify_outcome(channels.text, titled_code(key, &current.item.title));
 		}
 		self.set_current(None);
 	}
@@ -1347,6 +1308,8 @@ impl GuildActor {
 	///
 	/// - 前のセッションの結果なら捨てる (今のセッションの解決中の記録を消したり、失敗の記録を残したりしない)
 	/// - 失敗した曲は再生するときに通常の優先度で解決し直す
+	/// - 先行の解決 (`spawn_early_resolve`) の結果で、今の曲がその結果を待っていれば、今の曲の解決の結果として
+	///   扱う (`on_resolved`。失敗もエラーコードごとの手順に乗る)。待っていなければ先読みの結果として預ける
 	///
 	/// # 引数
 	/// - `session`: 先読みを起動したときのセッションの番号
@@ -1370,6 +1333,13 @@ impl GuildActor {
 				"前のセッションの先読みの結果を捨てます"
 			);
 			return;
+		}
+		let early = self.prefetch.take_early(&video_id);
+		if early && self.waiting_for(&video_id) {
+			if let Some(generation) = self.current.as_ref().map(|current| current.generation) {
+				self.on_resolved(generation, video_id, result).await;
+				return;
+			}
 		}
 		if let Err(error) = &result {
 			tracing::warn!(guild = self.guild.get(), video_id = %video_id.0, %error, "先読みに失敗しました");
@@ -1495,9 +1465,45 @@ impl GuildActor {
 		}
 	}
 
+	/// 接続を待つ間に、すぐ再生する曲の解決を別タスクで始める (先行の解決)。結果は `Prefetched` で届く。
+	///
+	/// - 優先度は `Priority::Interactive` (利用者が最初の音を待っているため)
+	/// - 同じ曲の先行の解決の最中、または解決済みなら始めない (`Prefetcher::begin_early`)
+	/// - 結果は今のセッションの番号で照合する。退出やセッションの終わりの後の結果は捨てる
+	///
+	/// # 引数
+	/// - `video_id`: すぐ再生する曲 (キューの先頭、または復元の曲)
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// self.spawn_early_resolve(item.video_id.clone());
+	/// ```
+	fn spawn_early_resolve(&mut self, video_id: VideoId) {
+		if !self.prefetch.begin_early(&video_id) {
+			return;
+		}
+		tracing::debug!(guild = self.guild.get(), video_id = %video_id.0, "接続を待つ間に解決を始めます");
+		let resolver = self.deps.resolver.clone();
+		let session = self.session;
+		let kind = TaskKind::Prefetch {
+			session,
+			video_id: video_id.clone(),
+		};
+		self.spawn_task(kind, async move {
+			let result = resolver.resolve(&video_id, Priority::Interactive).await;
+			GuildMessage::Prefetched {
+				session,
+				video_id,
+				result,
+			}
+		});
+	}
+
 	/// 次の曲を `preload` で準備する。失敗したらその曲では繰り返さない。
 	///
 	/// - ライブ配信は準備しない (準備の失敗として扱う)。再生の直前に解決し直され、`play_stream` で飛ばす
+	/// - PipeInput で再生する曲 (https 以外の配信) は準備しない。準備の時点で yt-dlp を起動し、今の曲が終わるまで
+	///   プロセスと接続を持ち続けるため。解決の結果は先読みの状態に残し、再生を始めるときに使う
 	///
 	/// # 引数
 	/// - `stream`: 次の曲のストリーム
@@ -1508,8 +1514,8 @@ impl GuildActor {
 	/// ```
 	async fn preload(&mut self, stream: ResolvedStream) {
 		let video_id = stream.video_id.clone();
-		// ライブ配信は準備しない。再生の直前に解決し直し、play_stream で飛ばす
-		if stream.is_live {
+		// ライブ配信と PipeInput の曲は準備しない (ライブ配信は play_stream で飛ばす)
+		if uses_pipe(&stream) {
 			self.prefetch.mark_preload_failed(video_id);
 			return;
 		}
@@ -1598,11 +1604,12 @@ impl GuildActor {
 	/// self.record_finished(finished).await;
 	/// ```
 	pub(super) async fn record_finished(&mut self, finished: CurrentTrack) {
-		let settings = self.settings().await;
+		let FinishedRecord {
+			item,
+			played_at,
+			loop_limit,
+		} = self.finished_record(finished).await;
 		let guild = self.guild;
-		let played_at = finished.started_at;
-		let loop_limit = settings.loop_limit();
-		let item = finished.item;
 		if let Err(error) = self
 			.write(move |c| store::finish(c, guild, &item, played_at, loop_limit))
 			.await
@@ -1808,25 +1815,6 @@ impl GuildActor {
 		self.abort_session_tasks();
 	}
 
-	/// 起動中の処理のうち、接続以外を止める。
-	///
-	/// - 接続は止めない。Songbird の参加は future を捨てても続くため、止めると Bot がチャンネルに残る。
-	///   遅れて届いた接続は `on_connected` が古い接続として切断する
-	/// - 代わりに接続の取り消しの印を立て、まだ参加を始めていない接続 (回復の切断の途中など) は始めさせない
-	///
-	/// # 呼び出し例
-	/// ```ignore
-	/// self.abort_session_tasks();
-	/// ```
-	fn abort_session_tasks(&mut self) {
-		self.connect_cancel.store(true, Ordering::Release);
-		for (kind, handle) in self.task_kinds.values() {
-			if !matches!(kind, TaskKind::Connect(_)) {
-				handle.abort();
-			}
-		}
-	}
-
 	/// 登録簿から自分を消し、メールボックスを閉じる。
 	///
 	/// # 呼び出し例
@@ -1838,76 +1826,6 @@ impl GuildActor {
 			Some(registry) => registry.retire(self.guild, self.id, &mut self.rx),
 			None => self.rx.close(),
 		}
-	}
-
-	/// 起動した処理の終了を受ける。panic したなら、送るはずだった失敗のメッセージを代わりに処理する。
-	///
-	/// # 引数
-	/// - `joined`: `JoinSet` から受け取った結果
-	///
-	/// # 呼び出し例
-	/// ```ignore
-	/// self.on_task_joined(joined).await;
-	/// ```
-	async fn on_task_joined(&mut self, joined: Result<(Id, ()), JoinError>) {
-		let error = match joined {
-			Ok((id, ())) => {
-				self.task_kinds.remove(&id);
-				return;
-			}
-			Err(error) => error,
-		};
-		let kind = self.task_kinds.remove(&error.id()).map(|(kind, _)| kind);
-		if error.is_cancelled() {
-			return;
-		}
-		tracing::error!(guild = self.guild.get(), %error, "アクターが起動した処理が異常終了しました");
-		if let Some(kind) = kind {
-			// 失敗のメッセージは Shutdown ではないので、常に処理を続ける
-			let _ = self.handle(kind.into_failure()).await;
-		}
-	}
-
-	/// 処理を別タスクで起動する。処理の戻り値のメッセージを自分のメールボックスへ送る。
-	///
-	/// - アクターが終了していて送れず、それが成功した接続なら、その場で切断する (Bot をチャンネルに残さない)
-	///
-	/// # 引数
-	/// - `kind`: 処理の種類 (panic したときの代わりのメッセージを作るため)
-	/// - `work`: 処理の本体
-	///
-	/// # 呼び出し例
-	/// ```ignore
-	/// self.spawn_task(TaskKind::Connect(session), async move { ... });
-	/// ```
-	fn spawn_task(
-		&mut self,
-		kind: TaskKind,
-		work: impl Future<Output = GuildMessage> + Send + 'static,
-	) {
-		let tx = self.tx.clone();
-		let guild = self.guild;
-		let disconnect_limit = self.voice_limits().disconnect();
-		let handle = self.tasks.spawn(async move {
-			let message = work.await;
-			let Err(mpsc::error::SendError(message)) = tx.send(message).await else {
-				return;
-			};
-			tracing::debug!(
-				guild = guild.get(),
-				"アクターが終了していたため結果を捨てます"
-			);
-			if let GuildMessage::Connected {
-				result: Ok(VoiceLink(voice)),
-				..
-			} = message
-			{
-				if let Err(error) = with_timeout(disconnect_limit, voice.disconnect()).await {
-					tracing::warn!(guild = guild.get(), %error, "捨てた接続を切断できません");
-				}
-			}
-		});
-		self.task_kinds.insert(handle.id(), (kind, handle));
 	}
 
 	/// 今の曲を差し替え、世代を 1 つ進める。
@@ -1925,29 +1843,6 @@ impl GuildActor {
 		self.abort_stale_resolves(item.as_ref().map(|item| &item.video_id));
 		self.played_in_session |= item.is_some();
 		self.current = item.map(|item| CurrentTrack::new(item, generation));
-	}
-
-	/// 前の曲の解決のタスクを止める。新しい今の曲と同じ動画のものは残す。
-	///
-	/// - 結果は世代の照合で捨てられるが、プールの待ち行列に残ると新しい今の曲の解決がその後ろに並ぶ。
-	///   止めると待ち行列から外れる (ワーカーが処理を始めていれば、その処理は続く)
-	/// - 同じ動画 (`?replay` や曲の作り直し) の解決は、結果がキャッシュに入り新しい解決に使えるため止めない
-	///
-	/// # 引数
-	/// - `keep`: 新しい今の曲の動画。None なら今の曲が無くなる
-	///
-	/// # 呼び出し例
-	/// ```ignore
-	/// self.abort_stale_resolves(Some(&item.video_id));
-	/// ```
-	fn abort_stale_resolves(&mut self, keep: Option<&VideoId>) {
-		for (kind, handle) in self.task_kinds.values() {
-			if let TaskKind::Resolve { video_id, .. } = kind {
-				if Some(video_id) != keep {
-					handle.abort();
-				}
-			}
-		}
 	}
 
 	/// 曲の世代を 1 つ進める。世代を進める処理はすべてここを通す。
@@ -2068,7 +1963,41 @@ impl GuildActor {
 	/// self.notify(channel, plain(keys::SLOW));
 	/// ```
 	fn notify(&self, channel: ChannelId, notice: Notice) {
-		self.send_notice(channel, notice);
+		self.send_notice(channel, notice, false);
+	}
+
+	/// セッションの準備の結果 (再生の開始、準備の失敗、セッションの終わり) を通知のタスクへ渡す。待たない。
+	///
+	/// - 同じチャンネルに準備中のメッセージがあれば、それを編集してこの通知に置き換える
+	///   (`notify` の通知は置き換えない。別の人のコマンドへの応答で準備中のメッセージを書き換えないため)
+	///
+	/// # 引数
+	/// - `channel`: 送り先のテキストチャンネル
+	/// - `notice`: 通知
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// self.notify_outcome(channels.text, notice);
+	/// ```
+	pub(super) fn notify_outcome(&self, channel: ChannelId, notice: Notice) {
+		self.send_notice(channel, notice, true);
+	}
+
+	/// `?p` の問い合わせの失敗 (キューへ入らなかった) を通知する。
+	///
+	/// - 今の曲が無ければ (セッションの最初の曲の準備の失敗)、準備の結果として準備中のメッセージを置き換える
+	/// - 今の曲があれば (再生中や準備中に別の `?p` が失敗した)、置き換えずに新しく送る
+	///
+	/// # 引数
+	/// - `channel`: 送り先のテキストチャンネル
+	/// - `notice`: 通知
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// self.notify_lookup(context.text_channel, plain(keys::LOOKUP_FAILED));
+	/// ```
+	fn notify_lookup(&self, channel: ChannelId, notice: Notice) {
+		self.send_notice(channel, notice, self.current.is_none());
 	}
 
 	/// 接頭辞を差し込んだ案内を作る。保存 (`saved`) に失敗していれば代わりに `error.save_failed`。
@@ -2096,18 +2025,24 @@ impl GuildActor {
 		}
 	}
 
-	/// 通知を通知のタスクへ渡す。`notify` の本体。
+	/// 通知を通知のタスクへ渡す。`notify` と `notify_outcome` の本体。
 	///
 	/// # 引数
 	/// - `channel`: 送り先のテキストチャンネル
 	/// - `notice`: 通知
+	/// - `replaces_preparing`: 同じチャンネルの準備中のメッセージを置き換えるか
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// self.send_notice(channel, notice);
+	/// self.send_notice(channel, notice, false);
 	/// ```
-	fn send_notice(&self, channel: ChannelId, notice: Notice) {
-		if self.notices.send((channel, notice)).is_err() {
+	fn send_notice(&self, channel: ChannelId, notice: Notice, replaces_preparing: bool) {
+		let queued = QueuedNotice {
+			channel,
+			notice,
+			replaces_preparing,
+		};
+		if self.notices.send(queued).is_err() {
 			tracing::warn!(
 				guild = self.guild.get(),
 				"通知のタスクが終了しているため通知を捨てます"
@@ -2228,137 +2163,6 @@ impl GuildActor {
 	}
 }
 
-/// `VoiceSession` のメソッドが返す future (async_trait の形)。
-type VoiceCall<'a, T> = Pin<Box<dyn Future<Output = Result<T, AudioError>> + Send + 'a>>;
-
-/// 音声の呼び出しを上限時間で打ち切る。
-///
-/// # 引数
-/// - `limit`: 上限時間
-/// - `call`: 呼び出し
-///
-/// # 戻り値
-/// 呼び出しの結果
-///
-/// # エラー
-/// 呼び出しのエラー。時間切れなら `AudioError::Timeout`
-///
-/// # 呼び出し例
-/// ```ignore
-/// let track = with_timeout(limit, voice.play(request)).await?;
-/// ```
-async fn with_timeout<T>(
-	limit: Duration,
-	call: impl Future<Output = Result<T, AudioError>>,
-) -> Result<T, AudioError> {
-	tokio::time::timeout(limit, call)
-		.await
-		.unwrap_or(Err(AudioError::Timeout))
-}
-
-/// 音声セッションを上限時間で打ち切って切断する。失敗とタイムアウトはログに残すだけ。
-///
-/// - アクターの外 (別タスク) でも使えるよう、アクターを借りない
-///
-/// # 引数
-/// - `guild`: ログに出すギルド
-/// - `limit`: 上限時間 (`VoiceLimits::disconnect`)
-/// - `session`: 切断するセッション
-///
-/// # 呼び出し例
-/// ```ignore
-/// tokio::spawn(disconnect_within(guild, limit, session));
-/// ```
-async fn disconnect_within(guild: GuildId, limit: Duration, session: Box<dyn VoiceSession>) {
-	if let Err(error) = with_timeout(limit, session.disconnect()).await {
-		tracing::warn!(guild = guild.get(), %error, "切断に失敗しました");
-	}
-}
-
-/// ボイスチャンネルの確認の目的。ログの文言を分けるために使う。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AccessPurpose {
-	/// 参加 (`?p`、復元、回復の再接続)
-	Join,
-	/// 移動 (`?move`)
-	Move,
-}
-
-impl AccessPurpose {
-	/// 断るときのログの文言。
-	///
-	/// # 呼び出し例
-	/// `tracing::warn!("{}", purpose.denied_log());`
-	fn denied_log(self) -> &'static str {
-		match self {
-			Self::Join => "ボイスチャンネルに入れないため、参加しません",
-			Self::Move => "移動先のボイスチャンネルに入れないため、移動しません",
-		}
-	}
-
-	/// 確認が上限時間を過ぎたときのログの文言。
-	///
-	/// # 呼び出し例
-	/// `tracing::warn!("{}", purpose.timed_out_log());`
-	fn timed_out_log(self) -> &'static str {
-		match self {
-			Self::Join => "参加の前の確認が上限時間を過ぎたため、確かめずに参加します",
-			Self::Move => "移動の前の確認が上限時間を過ぎたため、確かめずに移動します",
-		}
-	}
-}
-
-/// 参加と移動の前に、Bot がボイスチャンネルに入れるかを確かめる。
-///
-/// - 上限時間 (`VoiceLimits::access`) を過ぎたら、確かめられなかったものとして許す
-/// - 断るときは WARN に理由を残す
-/// - アクターの外 (別タスク) でも使えるよう、アクターを借りない
-///
-/// # 引数
-/// - `access`: 確認役
-/// - `limit`: 上限時間
-/// - `guild`: ギルド
-/// - `channel`: 入ろうとするボイスチャンネル
-/// - `purpose`: 参加か移動か (ログの文言に使う)
-///
-/// # 戻り値
-/// 断る理由。入ってよい、または確かめられなければ None
-///
-/// # 呼び出し例
-/// ```ignore
-/// if let Some(denial) = check_access(access.as_ref(), limit, guild, channel, AccessPurpose::Join).await { /* 断る */ }
-/// ```
-pub(super) async fn check_access(
-	access: &dyn VoiceAccess,
-	limit: Duration,
-	guild: GuildId,
-	channel: ChannelId,
-	purpose: AccessPurpose,
-) -> Option<Denial> {
-	match tokio::time::timeout(limit, access.check(guild, channel)).await {
-		Ok(AccessVerdict::Denied(denial)) => {
-			tracing::warn!(
-				guild = guild.get(),
-				channel = channel.get(),
-				%denial,
-				"{}",
-				purpose.denied_log()
-			);
-			Some(denial)
-		}
-		Ok(AccessVerdict::Allowed | AccessVerdict::Unknown) => None,
-		Err(_) => {
-			tracing::warn!(
-				guild = guild.get(),
-				channel = channel.get(),
-				"{}",
-				purpose.timed_out_log()
-			);
-			None
-		}
-	}
-}
-
 /// 時刻まで待つ。None なら永遠に待つ (`select!` の枝を止めるため)。
 ///
 /// # 引数
@@ -2398,7 +2202,7 @@ fn play_request(
 	force_pipe: bool,
 	paused: bool,
 ) -> PlayRequest {
-	let use_pipe = force_pipe || stream.is_live || stream.protocol != CHUNKED_PROTOCOL;
+	let use_pipe = force_pipe || uses_pipe(&stream);
 	PlayRequest {
 		video_id: stream.video_id.clone(),
 		stream: Some(stream),
@@ -2407,6 +2211,22 @@ fn play_request(
 		use_pipe,
 		paused,
 	}
+}
+
+/// 配信の種類から、PipeInput で再生するか (ライブ配信と https 以外の配信)。
+///
+/// # 引数
+/// - `stream`: 解決済みのストリーム
+///
+/// # 戻り値
+/// PipeInput で再生するなら true
+///
+/// # 呼び出し例
+/// ```ignore
+/// if uses_pipe(&stream) { /* 準備しない */ }
+/// ```
+fn uses_pipe(stream: &ResolvedStream) -> bool {
+	stream.is_live || stream.protocol != CHUNKED_PROTOCOL
 }
 
 /// 設定を読めないときの既定値。ループは無効。

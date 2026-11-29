@@ -18,10 +18,10 @@ use crate::domain::ChannelId;
 ///                             ↑            │
 ///                             └── 次の曲 ──┘
 /// Playing/Paused ─異常検知・?rejoin→ Recovering ─→ Preparing
-/// どの状態からも ─?leave・自動退出→ Leaving ─→ Idle
+/// どの状態からも ─?leave・自動退出→ Idle
 /// ```
 ///
-/// - `Paused` は一時停止、`Recovering` は接続の回復 (切断から再接続まで) が使う。`Leaving` は未使用
+/// - `Paused` は一時停止、`Recovering` は接続の回復 (切断から再接続まで) が使う
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayerState {
 	/// ボイスチャンネルに居ない。
@@ -36,8 +36,6 @@ pub enum PlayerState {
 	Paused,
 	/// 接続の回復中。
 	Recovering,
-	/// 退出中。
-	Leaving,
 }
 
 /// 再生中、または準備中の曲。

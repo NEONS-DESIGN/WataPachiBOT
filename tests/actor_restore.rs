@@ -19,7 +19,9 @@ use actor_env::*;
 use fake_audio::{AudioCall, AudioOp, FakeAudio};
 use tokio::time::Instant;
 use watapachi_bot::audio::access::{AccessVerdict, Denial, VoicePermission};
-use watapachi_bot::audio::backend::{AudioError, AudioEvent, DisconnectKind, PlayRequest};
+use watapachi_bot::audio::backend::{
+	AudioError, AudioEvent, DisconnectKind, PlayRequest, VoiceHealth,
+};
 use watapachi_bot::db::playback::{self, PlaybackState};
 use watapachi_bot::db::queue::{self, NewQueueItem};
 use watapachi_bot::domain::{
@@ -278,6 +280,41 @@ async fn restore_seeks_to_saved_position() {
 	wait_until("一時停止の通知", || env.has_notice("control.paused")).await;
 }
 
+/// 復元は、接続を待つ間に保存されていた曲の解決を始め、接続の後にその結果で保存した位置から再生すること。
+#[tokio::test]
+async fn restore_resolves_while_connecting() {
+	let env = Env::new();
+	let a = vid('a');
+	env.set_videos(&[&a]);
+	save_state(&env, saved_state(guild(), &a, SAVED_AT, false)).await;
+	env.audio.hold_connect();
+
+	restore(&env, Some(1)).await;
+	wait_until("接続を待つ間の解決", || {
+		env.resolver
+			.resolve_calls()
+			.contains(&(a.clone(), Priority::Interactive))
+	})
+	.await;
+	env.barrier().await;
+	assert!(plays(&env.audio).is_empty());
+
+	env.audio.release_connect();
+	wait_until("復元の再生", || started(&env.audio, &a)).await;
+	env.barrier().await;
+	let expected = PlayRequest {
+		start_at: SAVED_AT,
+		..expected_request(&env, &a)
+	};
+	assert_eq!(plays(&env.audio), vec![expected]);
+	assert_eq!(
+		env.resolver.resolve_count(&a),
+		1,
+		"接続の後に解決し直さない"
+	);
+	assert!(env.has_notice("play.restored"));
+}
+
 #[tokio::test]
 async fn restore_keeps_paused_state() {
 	let env = Env::new();
@@ -519,6 +556,47 @@ async fn restore_while_session_active_requeues_track() {
 	assert_eq!(connects(&env.audio), 1);
 	assert_eq!(plays(&env.audio).len(), 1);
 	assert_eq!(env.playback()[0].item.video_id, b);
+}
+
+/// 再生中に届いた復元 (別のチャンネル、聞き手 0 人) の聴者の数で、今のセッションの聴者の数を上書きしないこと。
+///
+/// - 上書きすると、聴者がいるのに鍵が無く送らない異常を、一人の間の正常な状態と取り違えて回復しない
+#[tokio::test(start_paused = true)]
+async fn restore_during_session_keeps_listener_count() {
+	let env = Env::new();
+	let (a, b) = (vid('a'), vid('b'));
+	env.set_videos(&[&a]);
+	play_one(&env, &b).await;
+	env.listeners(1);
+	let track = track_for(&env.audio, &b).unwrap();
+	env.audio.emit(AudioEvent::TrackStarted { track }).await;
+	env.barrier().await;
+
+	env.handle()
+		.try_send(GuildMessage::Restore(RestoreRequest {
+			state: saved_state(guild(), &a, SAVED_AT, false),
+			listeners: 0,
+		}))
+		.unwrap();
+	env.barrier().await;
+
+	// 聴者がいるのに、送らなかったフレームだけが増える
+	env.audio.set_health_step(VoiceHealth {
+		dave_version: Some(1),
+		encrypted_frames: 0,
+		plaintext_frames: 0,
+		withheld_frames: 50,
+	});
+	let health = &env.config.health;
+	let interval = Duration::from_secs(health.check_interval_secs);
+	let ticks = health.dave_grace_secs / health.check_interval_secs
+		+ u64::from(health.unhealthy_checks)
+		+ 2;
+	for _ in 0..ticks {
+		tokio::time::advance(interval).await;
+		settle().await;
+	}
+	wait_until("回復の再接続", || connects(&env.audio) == 2).await;
 }
 
 #[tokio::test]

@@ -87,6 +87,10 @@ pub enum AudioEvent {
 	Disconnected { reason: DisconnectKind },
 	/// 実装の内部で接続が自動で戻った。アクターはログに残すだけ。
 	Reconnected,
+	/// Bot が外から (利用者が Discord の画面で) 別のボイスチャンネルへ移され、移動先で接続した。
+	/// `VoiceSession::move_to` による移動では送らない。
+	/// アクターはセッションの宛先 (同じチャンネルの確かめ、回復の宛先、`playback_state`) を移動先にする。
+	Moved { channel: ChannelId },
 }
 
 /// 再生の要求。
@@ -212,4 +216,17 @@ pub trait VoiceSession: Send {
 
 	/// 接続の健全性を同期的に返す。
 	fn health(&self) -> VoiceHealth;
+
+	/// アクターがセッションを受け取った (接続の結果を処理し始めた) ことを知らせる。
+	///
+	/// - 実装は、接続からここまでに起きたイベントをここから送り始めてよい (アクターがセッションを
+	///   持たない間に切断などを届けると、アクターが取りこぼすため)
+	/// - 既定は何もしない (イベントをすぐ送る実装)
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// self.voice = Some(voice);
+	/// if let Some(voice) = self.voice.as_mut() { voice.activate(); }
+	/// ```
+	fn activate(&mut self) {}
 }

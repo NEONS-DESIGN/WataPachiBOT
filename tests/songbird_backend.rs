@@ -35,8 +35,9 @@ use watapachi_bot::audio::chunked::{
 use watapachi_bot::audio::limits::{VoiceLimits, OUTER_MARGIN};
 use watapachi_bot::audio::pipe::PipeSpec;
 use watapachi_bot::audio::songbird_backend::{
-	disconnect_kind, effective_position, ended_event, is_left_channel, session_from_call,
-	track_start_ready, CallOwners, EventSink, InputCancel, InputFactory, TrackGate,
+	disconnect_is_left, disconnect_kind, effective_position, ended_event, is_left_channel,
+	moved_channel, must_deliver, session_from_call, track_start_ready, CallChannel, CallOwners,
+	EventSink, InputCancel, InputFactory, TrackGate,
 };
 use watapachi_bot::config::VoiceConfig;
 use watapachi_bot::domain::{GuildId, ResolveError, ResolvedStream, VideoId};
@@ -364,6 +365,34 @@ fn disconnect_of_left_channel_is_recognized() {
 	assert!(!is_left_channel(0, 10));
 }
 
+/// 利用者が Bot を別のチャンネルへ移したとき、Songbird の Call がもう移動先に居れば、
+/// セッションの今のチャンネルが古いままでも、前のチャンネルの終わりとみなすこと。
+#[test]
+fn disconnect_after_user_move_is_left_channel() {
+	// Call は移動先 (30) に居て、切断の報告は前のチャンネル (20)。セッションはまだ 20 のまま
+	assert!(disconnect_is_left(20, CallChannel::In(30), 20));
+	// Call と同じチャンネルの切断は、今の接続の本当の切断 (移動先への接続の失敗を含む)
+	assert!(!disconnect_is_left(20, CallChannel::In(30), 30));
+	assert!(!disconnect_is_left(30, CallChannel::In(30), 30));
+	// Call がどこにも居なければ (追い出された) 本当の切断
+	assert!(!disconnect_is_left(30, CallChannel::Left, 20));
+	// Call を確かめられなければ、セッションの今のチャンネルで決める
+	assert!(disconnect_is_left(30, CallChannel::Unknown, 20));
+	assert!(!disconnect_is_left(20, CallChannel::Unknown, 20));
+}
+
+/// 新しい接続のチャンネルがセッションの今のチャンネルと違えば、外からの移動とみなすこと。
+#[test]
+fn connect_to_other_channel_is_moved() {
+	assert_eq!(moved_channel(20, 30), Some(30));
+	assert_eq!(
+		moved_channel(30, 30),
+		None,
+		"?move の後と、同じチャンネルの接続"
+	);
+	assert_eq!(moved_channel(0, 30), None, "今のチャンネルが分からない");
+}
+
 /// 送り口は今のチャンネルと、送らなかった切断の記録を持つこと。記録は 1 回だけ取り出せること。
 #[test]
 fn event_sink_tracks_channel_and_held_disconnect() {
@@ -376,6 +405,45 @@ fn event_sink_tracks_channel_and_held_disconnect() {
 	sink.hold_disconnect();
 	assert!(sink.take_held_disconnect());
 	assert!(!sink.take_held_disconnect(), "取り出した後は消える");
+}
+
+/// 接続の送り口 (`deferred`) は、アクターがセッションを受け取る (`arm`) まで送らず、受け取った後に順に送ること。
+///
+/// - 接続のタスクがセッションを渡すより先に届いた切断を、アクターがセッションを持たずに取りこぼさないように
+#[tokio::test(flavor = "multi_thread")]
+async fn deferred_sink_sends_after_arm_in_order() {
+	let (tx, mut rx) = mpsc::channel(4);
+	let sink = EventSink::deferred(guild(1), tx, SEND_TIMEOUT);
+	sink.emit(AudioEvent::Disconnected {
+		reason: DisconnectKind::Lost,
+	});
+	sink.emit(AudioEvent::Reconnected);
+	assert!(
+		tokio::time::timeout(QUIET, rx.recv()).await.is_err(),
+		"受け取る前は送らない"
+	);
+	sink.arm();
+	sink.emit(AudioEvent::TrackEnded { track: TrackId(3) });
+	assert_eq!(
+		next_event(&mut rx).await,
+		Some(AudioEvent::Disconnected {
+			reason: DisconnectKind::Lost,
+		})
+	);
+	assert_eq!(next_event(&mut rx).await, Some(AudioEvent::Reconnected));
+	assert_eq!(
+		next_event(&mut rx).await,
+		Some(AudioEvent::TrackEnded { track: TrackId(3) }),
+		"受け取った後のイベントも順に届く"
+	);
+
+	// 受け取らなかった (古い接続の) 送り口は、閉じた後も送らない
+	let (tx, mut rx) = mpsc::channel(4);
+	let stale = EventSink::deferred(guild(1), tx, SEND_TIMEOUT);
+	stale.emit(AudioEvent::Reconnected);
+	stale.close();
+	stale.arm();
+	assert!(tokio::time::timeout(QUIET, rx.recv()).await.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -419,6 +487,49 @@ async fn event_sink_waits_when_mailbox_full() {
 	);
 }
 
+/// メールボックスが上限の時間を過ぎても空かないとき、曲の終わりは捨てずに待って送り、開始は捨てること。
+///
+/// - アクターは 1 つの音声の呼び出しを、送り口の上限より長く待つことがある
+/// - 曲の終わりを捨てると、アクターが再生中のまま止まる
+#[tokio::test(start_paused = true)]
+async fn event_sink_keeps_critical_events_past_timeout() {
+	let (tx, mut rx) = mpsc::channel(1);
+	tx.try_send(GuildMessage::Audio(AudioEvent::Reconnected))
+		.unwrap();
+	let sink = EventSink::new(guild(1), tx, SEND_TIMEOUT);
+	sink.emit(AudioEvent::TrackStarted { track: TrackId(1) });
+	sink.emit(AudioEvent::TrackEnded { track: TrackId(1) });
+	// 上限を何度も過ぎるまで受け取らない (止めた時計はこの間に進む)
+	tokio::time::sleep(SEND_TIMEOUT * 4).await;
+
+	assert_eq!(next_event(&mut rx).await, Some(AudioEvent::Reconnected));
+	assert_eq!(
+		next_event(&mut rx).await,
+		Some(AudioEvent::TrackEnded { track: TrackId(1) }),
+		"曲の終わりは上限を過ぎても捨てない"
+	);
+	assert!(
+		tokio::time::timeout(QUIET, rx.recv()).await.is_err(),
+		"開始は上限を過ぎたら捨てる"
+	);
+}
+
+#[test]
+fn critical_events_are_kept() {
+	assert!(must_deliver(&AudioEvent::TrackEnded { track: TrackId(1) }));
+	assert!(must_deliver(&AudioEvent::TrackFailed {
+		track: TrackId(1),
+		error: AudioError::Failed("x".to_string()),
+	}));
+	assert!(must_deliver(&AudioEvent::Disconnected {
+		reason: DisconnectKind::Lost,
+	}));
+	assert!(!must_deliver(&AudioEvent::TrackStarted {
+		track: TrackId(1)
+	}));
+	assert!(!must_deliver(&AudioEvent::Reconnected));
+}
+
 /// メールボックスが満杯になった後も、イベントが `emit` の順に届くこと。
 ///
 /// - 満杯の間のイベントを別々のタスクで送ると、タスクの実行順で追い越しが起きる
@@ -447,6 +558,40 @@ async fn event_sink_keeps_order_when_mailbox_full() {
 		tokio::time::timeout(QUIET, rx.recv()).await.is_err(),
 		"余分なイベントが届いた"
 	);
+}
+
+/// 位置の問い合わせで曲が終わっているのを 2 回続けて見たら、終わりのイベントを 1 回だけ通すこと。
+///
+/// - 曲のハンドラが消えて終わりのイベントが届かないとき、アクターが再生中のまま止まらないように
+/// - 1 回目は終わりのイベントが向かっている途中のことがあるため通さない
+/// - ハンドラが後から終わりを受けても、2 回目は通さない
+#[test]
+fn observed_done_finishes_once_when_end_event_missing() {
+	let gate = TrackGate::new(TrackId(21), Some(ChunkFailure::default()));
+	assert_eq!(gate.observe_done(None), None, "1 回目は覚えるだけ");
+	assert_eq!(
+		gate.observe_done(None),
+		Some(AudioEvent::TrackEnded { track: TrackId(21) })
+	);
+	assert_eq!(gate.observe_done(None), None);
+	assert_eq!(gate.finish(None), None, "ハンドラの終わりは通さない");
+
+	// 状態が失敗なら TrackFailed
+	let gate = TrackGate::new(TrackId(22), None);
+	gate.observe_done(Some("parsing failed"));
+	assert!(matches!(
+		gate.observe_done(Some("parsing failed")),
+		Some(AudioEvent::TrackFailed {
+			track: TrackId(22),
+			..
+		})
+	));
+
+	// 終わりのイベントが先に届いていれば、何も通さない
+	let gate = TrackGate::new(TrackId(23), None);
+	assert!(gate.finish(None).is_some());
+	assert_eq!(gate.observe_done(None), None);
+	assert_eq!(gate.observe_done(None), None);
 }
 
 /// 止めた曲は、Songbird が失敗を報告しても `TrackEnded` で終わること。
