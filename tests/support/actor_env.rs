@@ -82,6 +82,7 @@ pub fn stream(id: &TrackKey) -> ResolvedStream {
 		available_at: None,
 		is_live: false,
 		protocol: "https".to_string(),
+		thumbnail: None,
 	}
 }
 

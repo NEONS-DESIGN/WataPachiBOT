@@ -83,6 +83,7 @@ fn stream(n: u32, expires_at: i64) -> ResolvedStream {
 		available_at: None,
 		is_live: false,
 		protocol: "https".to_string(),
+		thumbnail: None,
 	}
 }
 
@@ -656,5 +657,26 @@ fn unknown_lang_in_db_is_skipped() {
 	assert_eq!(
 		settings::load_langs(&c).unwrap(),
 		vec![(guild(2), Lang::En)]
+	);
+}
+
+#[test]
+fn put_stream_keeps_the_thumbnail() {
+	let c = conn();
+	let mut s = stream(7, 1000);
+	s.thumbnail = Some("https://f4.bcbits.com/img/a.jpg".to_string());
+	cache::put_stream(&c, &s).unwrap();
+	let got = cache::get_stream(&c, &s.key, 500, 0).unwrap().unwrap();
+	assert_eq!(
+		got.thumbnail.as_deref(),
+		Some("https://f4.bcbits.com/img/a.jpg")
+	);
+	// None で書き直しても前の値を残す
+	s.thumbnail = None;
+	cache::put_stream(&c, &s).unwrap();
+	let got = cache::get_stream(&c, &s.key, 500, 0).unwrap().unwrap();
+	assert_eq!(
+		got.thumbnail.as_deref(),
+		Some("https://f4.bcbits.com/img/a.jpg")
 	);
 }

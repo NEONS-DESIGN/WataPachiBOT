@@ -118,6 +118,12 @@ ALLOWED_HOSTS: frozenset[str] = frozenset(
 	("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be")
 )
 
+# Bandcamp のホストの接尾辞 (アーティストごとのサブドメインを受け付ける)
+BANDCAMP_HOST_SUFFIX = ".bandcamp.com"
+
+# Bandcamp で受け付けるパスの接頭辞 (曲とアルバムのみ)
+BANDCAMP_PATH_PREFIXES: tuple[str, ...] = ("/track/", "/album/")
+
 # 受け付ける URL のスキーム
 ALLOWED_SCHEMES: frozenset[str] = frozenset(("http", "https"))
 
@@ -128,7 +134,7 @@ class UnsupportedUrlError(ValueError):
 
 def validate_url(url: object) -> str:
 	"""
-	URL が YouTube のものか検査する。SSRF の防止が目的 (URL は利用者の入力で、ワーカーは Cookie を持つ)。
+	URL が YouTube か Bandcamp の曲・アルバムのものか検査する。SSRF の防止が目的 (URL は利用者の入力で、ワーカーは Cookie を持つ)。
 
 	Args:
 		url: 要求に入っていた URL
@@ -136,7 +142,7 @@ def validate_url(url: object) -> str:
 		検査を通った URL (そのまま)
 	Raises:
 		UnsupportedUrlError: 文字列でない、スキームが http / https でない、
-			ユーザー情報やポートを含む、ホストが ALLOWED_HOSTS に完全一致しない場合
+			ユーザー情報やポートを含む、ホストが ALLOWED_HOSTS に完全一致せず、Bandcamp の曲・アルバムでもない場合
 	Example:
 		validate_url("https://youtu.be/abc") -> "https://youtu.be/abc"
 	"""
@@ -150,6 +156,29 @@ def validate_url(url: object) -> str:
 		raise UnsupportedUrlError("unsupported url") from error
 	if parsed.scheme.lower() not in ALLOWED_SCHEMES or parsed.username is not None or parsed.password is not None:
 		raise UnsupportedUrlError("unsupported url")
-	if port is not None or host is None or host not in ALLOWED_HOSTS:
+	if port is not None or host is None:
 		raise UnsupportedUrlError("unsupported url")
-	return url
+	if host in ALLOWED_HOSTS or is_bandcamp_page(host, parsed.path):
+		return url
+	raise UnsupportedUrlError("unsupported url")
+
+
+def is_bandcamp_page(host: str, path: str) -> bool:
+	"""
+	Bandcamp の曲またはアルバムのページか判定する。
+	- ホストが <サブドメイン>.bandcamp.com で、パスが /track/ か /album/ で始まるときだけ真
+	- bandcamp.com 自体と、末尾が一致するだけの別ドメイン (evilbandcamp.com) は偽
+
+	Args:
+		host: URL のホスト (urlparse の hostname。小文字)
+		path: URL のパス
+	Returns:
+		Bandcamp の曲かアルバムのページなら True
+	Raises:
+		なし
+	Example:
+		is_bandcamp_page("artist.bandcamp.com", "/track/song") -> True
+	"""
+	if not host.endswith(BANDCAMP_HOST_SUFFIX) or host == BANDCAMP_HOST_SUFFIX.lstrip("."):
+		return False
+	return path.startswith(BANDCAMP_PATH_PREFIXES)

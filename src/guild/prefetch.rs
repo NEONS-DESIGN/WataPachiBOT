@@ -368,6 +368,7 @@ mod tests {
 			available_at: None,
 			is_live: false,
 			protocol: "https".to_string(),
+			thumbnail: None,
 		}
 	}
 

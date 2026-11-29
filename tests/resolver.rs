@@ -983,3 +983,65 @@ async fn routing_sends_each_kind_to_its_resolver() {
 	assert_eq!(worker.requests().len(), 4);
 	assert_eq!(server.requests().len(), 2);
 }
+
+const BANDCAMP_TRACK: &str = "https://jst.bandcamp.com/track/entropy";
+
+#[tokio::test]
+async fn bandcamp_is_resolved_with_its_own_url() {
+	let mut reply = resolve_reply(3600, Some(1000)).unwrap();
+	reply["thumbnail"] = json!("https://f4.bcbits.com/img/a.jpg");
+	let f = fixture(vec![
+		Ok(reply),
+		Err(ResolveError::Worker {
+			code: ResolveErrorCode::NotFound,
+			message: "gone".to_string(),
+		}),
+	]);
+	let key = TrackKey(BANDCAMP_TRACK.to_string());
+	let stream = f
+		.resolver
+		.resolve(&key, Priority::Interactive)
+		.await
+		.unwrap();
+	assert_eq!(
+		stream.thumbnail.as_deref(),
+		Some("https://f4.bcbits.com/img/a.jpg")
+	);
+	let err = f.resolver.refresh(&key, None).await.unwrap_err();
+	assert!(matches!(
+		err,
+		ResolveError::Worker {
+			code: ResolveErrorCode::NotFound,
+			..
+		}
+	));
+	for request in f.client.requests() {
+		match request {
+			WorkerRequest::Resolve { url, .. } => assert_eq!(url, BANDCAMP_TRACK),
+			other => panic!("想定外の要求: {other:?}"),
+		}
+	}
+}
+
+#[tokio::test]
+async fn bandcamp_album_entries_become_track_keys() {
+	let f = fixture(vec![Ok(json!({
+		"title": "EP",
+		"entries": [
+			{"id": "1317106790", "url": BANDCAMP_TRACK, "title": "Entropy", "duration": null},
+			{"id": "1", "url": "https://jst.bandcamp.com/album/ep", "title": "album"},
+			{"id": "2", "url": "discord:1/2/3", "title": "attachment"},
+			{"id": "3", "url": "https://example.com/a.mp3", "title": "direct"},
+			{"id": "4", "title": "no url"},
+			{"id": "bbbbbbbbbbb", "url": "https://example.com/a.mp3", "title": "B"}
+		]
+	}))]);
+	let list = f
+		.resolver
+		.flat_playlist("https://jst.bandcamp.com/album/ep", 10)
+		.await
+		.unwrap();
+	let keys: Vec<&str> = list.entries.iter().map(|e| e.key.0.as_str()).collect();
+	assert_eq!(keys, [BANDCAMP_TRACK, "bbbbbbbbbbb"]);
+	assert_eq!(list.entries[0].title, "Entropy");
+}

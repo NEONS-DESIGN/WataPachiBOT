@@ -83,7 +83,7 @@ pub fn get_stream(
 ) -> Result<Option<ResolvedStream>, DbError> {
 	let found = c
 		.prepare_cached(
-			"SELECT r.url, r.http_headers, r.filesize, r.format_id, r.expires_at, t.title, t.duration_s, r.available_at
+			"SELECT r.url, r.http_headers, r.filesize, r.format_id, r.expires_at, t.title, t.duration_s, r.available_at, t.thumbnail
 			 FROM resolve_cache r JOIN track_meta t ON t.video_id = r.video_id
 			 WHERE r.video_id = ?1 AND r.expires_at > ?2",
 		)?
@@ -105,6 +105,7 @@ pub fn get_stream(
 					available_at: r.get(7)?,
 					is_live: false,
 					protocol: CACHEABLE_PROTOCOL.to_string(),
+					thumbnail: r.get(8)?,
 				})
 			},
 		)
@@ -135,7 +136,7 @@ pub fn put_stream(c: &Connection, stream: &ResolvedStream) -> Result<(), DbError
 		&stream.key,
 		&stream.title,
 		stream.duration_s,
-		None,
+		stream.thumbnail.as_deref(),
 		now_secs(),
 	)?;
 	// 書き込みは切り離して行うため、届く順は解決の順と限らない。期限の古い結果で新しい結果を上書きしない

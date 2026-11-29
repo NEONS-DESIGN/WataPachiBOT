@@ -148,6 +148,7 @@ fn resolved(url: &str) -> ResolvedStream {
 		available_at: None,
 		is_live: false,
 		protocol: "https".to_owned(),
+		thumbnail: None,
 	}
 }
 

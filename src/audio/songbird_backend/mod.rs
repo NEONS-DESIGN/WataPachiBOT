@@ -64,7 +64,7 @@ use crate::audio::limits::VoiceLimits;
 use crate::audio::pipe::{PipeCancel, PipeInput, PipeSpec};
 use crate::audio::watch::ReadActivity;
 use crate::config::VoiceConfig;
-use crate::domain::{ChannelId, GuildId};
+use crate::domain::{ChannelId, GuildId, TrackKind};
 use crate::guild::message::GuildMessage;
 use crate::net::guard::GuardedClient;
 use crate::platform::job::Job;
@@ -187,7 +187,11 @@ impl InputFactory {
 			if guarded {
 				return Err(AudioError::Failed(MSG_NO_PIPE_FOR_DIRECT.to_owned()));
 			}
-			let url = self.watch_url.replace(VIDEO_ID_PLACEHOLDER, &request.key.0);
+			// YouTube は watch_url の {id} を置き換え、Bandcamp は曲のページの URL そのもの
+			let url = match request.key.kind() {
+				TrackKind::YouTube => self.watch_url.replace(VIDEO_ID_PLACEHOLDER, &request.key.0),
+				_ => request.key.0.clone(),
+			};
 			let pipe = PipeInput::spawn(&self.pipe.load(), &url, &self.job)?;
 			let failure = pipe.failure();
 			let cancel = InputCancel::Pipe(pipe.cancel_handle());

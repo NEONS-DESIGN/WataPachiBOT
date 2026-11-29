@@ -350,6 +350,7 @@ impl DirectResolver {
 			available_at: None,
 			is_live: false,
 			protocol: PROTOCOL.to_owned(),
+			thumbnail: None,
 		})
 	}
 }

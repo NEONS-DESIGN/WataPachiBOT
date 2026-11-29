@@ -29,14 +29,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use serde_json::{Map, Value};
 use unicode_normalization::UnicodeNormalization;
+use url::Url;
 
 use crate::config::{CacheConfig, PlaybackConfig};
 use crate::db::cache::SECS_PER_DAY;
 use crate::db::{cache, now_secs, Connection, DbError, DbHandles, DbWriter};
 use crate::domain::{
 	is_video_id, PlaylistMeta, Priority, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey,
-	TrackMeta,
+	TrackKind, TrackMeta,
 };
+use crate::guild::query::normalize_bandcamp_track;
 use crate::resolver::pool::WorkerClient;
 use crate::resolver::protocol::WorkerRequest;
 use crate::resolver::Resolver;
@@ -238,6 +240,7 @@ struct ParsedStream {
 	available_at: Option<i64>,
 	is_live: bool,
 	protocol: String,
+	thumbnail: Option<String>,
 }
 
 /// 応答の形が不正なときのエラー。ワーカーの `internal` と同じ扱い。
@@ -424,7 +427,33 @@ fn parse_stream(value: &Value) -> Result<ParsedStream, ResolveError> {
 		available_at: opt_integer(map, "available_at")?,
 		is_live,
 		protocol,
+		thumbnail: opt_string(map, "thumbnail")?,
 	})
+}
+
+/// 一覧の要素の `url` から Bandcamp の曲の鍵を作る。
+///
+/// - 鍵にできるのは Bandcamp の曲の URL だけ。添付や直リンクの鍵は、ワーカーの応答から作らない
+///
+/// # 引数
+/// - `map`: 一覧の要素
+///
+/// # 戻り値
+/// 曲の鍵。`url` が無い、または Bandcamp の曲の URL でなければ None
+///
+/// # エラー
+/// `url` が文字列でないとき `malformed` (`Internal`)
+///
+/// # 例
+/// `let key = bandcamp_entry_key(&map)?;`
+fn bandcamp_entry_key(map: &Map<String, Value>) -> Result<Option<TrackKey>, ResolveError> {
+	let Some(text) = opt_string(map, "url")? else {
+		return Ok(None);
+	};
+	let Ok(url) = Url::parse(&text) else {
+		return Ok(None);
+	};
+	Ok(normalize_bandcamp_track(&url))
 }
 
 /// 一覧の要素を `TrackMeta` にする。
@@ -433,10 +462,11 @@ fn parse_stream(value: &Value) -> Result<ParsedStream, ResolveError> {
 /// - `value`: 一覧応答の `entries` の要素
 ///
 /// # 戻り値
-/// 曲の情報。`title` が無ければ動画 ID を題名にする。サムネイルは持たない
+/// 曲の情報。`title` が無ければ `id` を題名にする。サムネイルは持たない。
+/// 鍵は動画 ID、または `url` が Bandcamp の曲のときその正規化した URL
 ///
 /// # エラー
-/// 連想配列でない、`id` が無い、`id` が動画 ID の形でない、型が違う項目は `malformed` (`Internal`)
+/// 連想配列でない、`id` が無い、`id` が動画 ID の形でなく `url` も Bandcamp の曲でない、型が違う項目は `malformed` (`Internal`)
 ///
 /// # 例
 /// `let track = parse_entry(&json!({"id": "abcdefghijk", "title": "A", "duration": 1}))?;`
@@ -445,12 +475,15 @@ fn parse_entry(value: &Value) -> Result<TrackMeta, ResolveError> {
 		.as_object()
 		.ok_or_else(|| malformed("要素が連想配列ではありません"))?;
 	let id = required_string(map, "id")?;
-	if !is_video_id(&id) {
-		return Err(malformed(format!("id が動画 ID の形ではありません: {id}")));
-	}
+	let key = if is_video_id(&id) {
+		TrackKey(id.clone())
+	} else {
+		bandcamp_entry_key(map)?
+			.ok_or_else(|| malformed(format!("id が動画 ID の形ではありません: {id}")))?
+	};
 	Ok(TrackMeta {
 		title: opt_string(map, "title")?.unwrap_or_else(|| id.clone()),
-		key: TrackKey(id),
+		key,
 		duration_s: opt_secs(map, "duration")?,
 		thumbnail: None,
 	})
@@ -630,14 +663,21 @@ impl CachedResolver {
 		format_id: Option<&str>,
 		priority: Priority,
 	) -> Result<ResolvedStream, ResolveError> {
+		let is_youtube = key.kind() == TrackKind::YouTube;
+		// YouTube 以外 (Bandcamp) の鍵は URL そのもの
+		let url = if is_youtube {
+			format!("{WATCH_URL_PREFIX}{}", key.0)
+		} else {
+			key.0.clone()
+		};
 		let request = WorkerRequest::Resolve {
-			url: format!("{WATCH_URL_PREFIX}{}", key.0),
+			url,
 			format_id: format_id.map(str::to_string),
 		};
 		let value = match self.client.submit(request, priority).await {
 			Ok(value) => value,
 			Err(error) => {
-				if is_unavailable(&error) {
+				if is_youtube && is_unavailable(&error) {
 					self.forget_searches_for(key);
 				}
 				return Err(error);
@@ -677,6 +717,7 @@ impl CachedResolver {
 			available_at: parsed.available_at,
 			is_live: parsed.is_live,
 			protocol: parsed.protocol,
+			thumbnail: parsed.thumbnail,
 		};
 		let to_store = stream.clone();
 		store_detached(&self.db.writer, "ストリーム", move |c| {

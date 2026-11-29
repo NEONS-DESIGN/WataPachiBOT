@@ -498,6 +498,7 @@ impl AttachmentRef {
 			available_at: None,
 			is_live: false,
 			protocol: ATTACHMENT_PROTOCOL.to_owned(),
+			thumbnail: None,
 		}
 	}
 }
@@ -526,6 +527,7 @@ pub struct PlaylistMeta {
 /// - `available_at` は UNIX 秒。YouTube は再生前の広告の秒数が過ぎるまで URL を 403 で拒むため、
 ///   この時刻までは取得を始めない。None は待たない
 /// - `http_headers` はチャンク取得時にそのまま付ける
+/// - `thumbnail` はワーカーが返した画像の URL。無ければ None (以前に保存した値を `track_meta` が残す)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedStream {
 	#[serde(rename = "video_id")]
@@ -540,6 +542,8 @@ pub struct ResolvedStream {
 	pub available_at: Option<i64>,
 	pub is_live: bool,
 	pub protocol: String,
+	#[serde(default)]
+	pub thumbnail: Option<String>,
 }
 
 /// ワーカーが返す解決エラーの分類。

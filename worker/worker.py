@@ -163,9 +163,13 @@ def reset_connections(instances: list[Any]) -> None:
 		except Exception as error:  # 接続を閉じられなくても要求は続ける (古い接続で遅くなるだけ)
 			speedups.log(f"connection_reset: {type(error).__name__}: {error}")
 
-# yt-dlp に許可する extractor 名の正規表現。YouTube 系のみで generic を含めない (任意ホストへの接続を防ぐ)
-# yt-dlp は名前全体に fullmatch で当てる (IE_NAME は youtube、youtube:search、youtube:tab、YoutubeYtBe など)
-ALLOWED_EXTRACTORS = (r"(?i)youtube(:.*)?", r"(?i)youtubeytbe")
+# yt-dlp に許可する extractor 名の正規表現。YouTube 系と Bandcamp の曲・アルバムのみで generic を含めない (任意ホストへの接続を防ぐ)
+# yt-dlp は名前全体に fullmatch で当てる (IE_NAME は youtube、youtube:search、youtube:tab、YoutubeYtBe、Bandcamp、Bandcamp:album など)
+ALLOWED_EXTRACTORS = (r"(?i)youtube(:.*)?", r"(?i)youtubeytbe", r"(?i)bandcamp", r"(?i)bandcamp:album")
+
+# Bandcamp の再生用 URL のホストの接尾辞と、期限 (unix 秒) を持つ問い合わせの鍵
+BANDCAMP_STREAM_HOST_SUFFIX = "bcbits.com"
+BANDCAMP_EXPIRY_PATTERN = re.compile(r"[?&]ts=(\d+)")
 
 # 応答のエラーメッセージの最大文字数
 MAX_ERROR_MESSAGE_CHARS = 500
@@ -445,9 +449,36 @@ def first_mix_video_id(response: Any) -> str | None:
 	return None
 
 
+def bandcamp_expiry(stream_url: object) -> int | None:
+	"""
+	Bandcamp の再生用 URL (bcbits.com) の ts= を期限 (unix 秒) として読む。
+	- ホストが bcbits.com かそのサブドメインのときだけ読む。ほかのホストの ts= は期限にしない
+
+	Args:
+		stream_url: yt-dlp が返した再生用の URL
+	Returns:
+		期限の unix 秒。読めなければ None
+	Raises:
+		なし
+	Example:
+		bandcamp_expiry("https://t4.bcbits.com/stream/x?ts=1796035927&t=a") -> 1796035927
+	"""
+	if not isinstance(stream_url, str):
+		return None
+	try:
+		host = urllib.parse.urlparse(stream_url).hostname or ""
+	except ValueError:
+		return None
+	if host != BANDCAMP_STREAM_HOST_SUFFIX and not host.endswith("." + BANDCAMP_STREAM_HOST_SUFFIX):
+		return None
+	match = BANDCAMP_EXPIRY_PATTERN.search(stream_url)
+	return int(match.group(1)) if match else None
+
+
 def collect_entries(raw: Any, limit: int) -> tuple[list[dict[str, Any]], bool]:
 	"""
 	yt-dlp の一覧の要素を 1 件ずつ読み、id、title、duration だけの辞書にする。
+	- YouTube の動画 ID が取れない URL を持つ要素 (Bandcamp の曲など) だけ url も付ける
 	- 2 件目からは、要素を読む (次のページの取得を含みうる) 前に、このスレッドの持ち時間の残りを見る。
 		FLAT_LIST_RESERVE_SECONDS 未満なら読むのをやめる。持ち時間が無ければ打ち切らない
 	- 1 件目までは残りを見ずに読む。再生リストとミックスの最初のページは extract_info が取得済みで、
@@ -478,7 +509,12 @@ def collect_entries(raw: Any, limit: int) -> tuple[list[dict[str, Any]], bool]:
 		except StopIteration:
 			break
 		if isinstance(entry, dict):
-			entries.append({"id": entry.get("id"), "title": entry.get("title"), "duration": entry.get("duration")})
+			item = {"id": entry.get("id"), "title": entry.get("title"), "duration": entry.get("duration")}
+			# YouTube の動画 ID が取れない要素 (Bandcamp の曲など) は、Rust 側が鍵にできるよう url を付ける
+			url = entry.get("url")
+			if isinstance(url, str) and video_id_from_url(url) is None:
+				item["url"] = url
+			entries.append(item)
 	return entries, False
 
 
@@ -842,7 +878,7 @@ class Worker:
 		# 正確な値が無ければ None を返し、Rust 側が Range 要求で全長を得る
 		result["filesize"] = info.get("filesize") or None
 		match = re.search(r"[?&/]expire[=/](\d+)", info.get("url") or "")
-		result["expires_at"] = int(match.group(1)) if match else None
+		result["expires_at"] = int(match.group(1)) if match else bandcamp_expiry(info.get("url"))
 		result["is_live"] = bool(info.get("is_live"))
 		result["available_at"] = selected_available_at(info)
 		result["fallback"] = used_fallback

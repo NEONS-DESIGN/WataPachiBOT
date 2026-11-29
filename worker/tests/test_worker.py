@@ -973,3 +973,93 @@ def test_encode_response_logs_the_type_and_id_of_the_failure(capsys):
 	response = json.loads(line)
 	assert response == {"id": 7, "ok": False, "error": {"code": "internal", "message": "response could not be encoded"}}
 	assert "encode_response: ValueError: id=7" in capsys.readouterr().err
+
+
+def test_validate_url_accepts_bandcamp_tracks_and_albums() -> None:
+	"""Bandcamp の曲とアルバムの URL を通し、ほかのパスと独自ドメインと偽装は断る"""
+	assert validate_url("https://artist.bandcamp.com/track/song") == "https://artist.bandcamp.com/track/song"
+	assert validate_url("https://artist.bandcamp.com/album/ep")
+	bad_urls = (
+		"https://artist.bandcamp.com/music",
+		"https://bandcamp.com/radio?show=1",
+		"https://evilbandcamp.com/track/x",
+		"https://artist.bandcamp.com.evil.example/track/x",
+		"https://artist.bandcamp.com@evil.example/track/x",
+		"https://user:pw@artist.bandcamp.com/track/x",
+		"https://artist.bandcamp.com:8443/track/x",
+		"https://artist.bandcamp.com/tracks/x",
+	)
+	for bad in bad_urls:
+		with pytest.raises(UnsupportedUrlError):
+			validate_url(bad)
+
+
+def test_allowed_extractors_fullmatch_bandcamp_only() -> None:
+	"""Bandcamp の曲とアルバムの抽出器だけを通し、weekly などは通さない"""
+	import re
+
+	from worker import ALLOWED_EXTRACTORS
+
+	for name in ("Bandcamp", "Bandcamp:album"):
+		assert any(re.fullmatch(p, name) for p in ALLOWED_EXTRACTORS), name
+	for name in ("Bandcamp:weekly", "Bandcamp:user", "BandcampExtra"):
+		assert not any(re.fullmatch(p, name) for p in ALLOWED_EXTRACTORS), name
+
+
+BANDCAMP_TRACK_URL = "https://jst.bandcamp.com/track/entropy"
+BANDCAMP_STREAM_URL = "https://t4.bcbits.com/stream/x/mp3-128/1?p=0&ts=1796035927&t=a&token=1796035927_b"
+
+
+def resolve_with_stream_url(monkeypatch: pytest.MonkeyPatch, page_url: str, stream_url: str) -> dict[str, Any]:
+	"""
+	extract_info が stream_url を返す Worker で page_url を解決する。
+
+	Args:
+		monkeypatch: pytest の monkeypatch
+		page_url: 解決する URL
+		stream_url: 偽の extract_info が返す再生用の URL
+	Returns:
+		Worker.resolve の戻り値
+	Example:
+		resolve_with_stream_url(monkeypatch, BANDCAMP_TRACK_URL, BANDCAMP_STREAM_URL)["expires_at"]
+	"""
+	fake = install_fake_yt_dlp(monkeypatch)
+
+	def extract(self: Any, url: str, download: bool = False) -> dict[str, Any]:
+		"""Returns: 固定の動画情報"""
+		return {"id": "1", "title": "t", "url": stream_url, "format_id": "mp3-128", "thumbnail": "https://f4.bcbits.com/img/a.jpg"}
+
+	monkeypatch.setattr(fake.YoutubeDL, "extract_info", extract)
+	import worker as worker_module
+
+	worker = worker_module.Worker(worker_module.build_options("cache", None, None))
+	return worker.resolve(page_url, None)
+
+
+def test_bandcamp_expiry_is_read_from_ts(monkeypatch, deno_on_path) -> None:
+	"""bcbits.com の URL は ts= を期限として返し、thumbnail も返す"""
+	result = resolve_with_stream_url(monkeypatch, BANDCAMP_TRACK_URL, BANDCAMP_STREAM_URL)
+	assert result["expires_at"] == 1796035927
+	assert result["thumbnail"] == "https://f4.bcbits.com/img/a.jpg"
+
+
+def test_ts_is_ignored_outside_bcbits(monkeypatch, deno_on_path) -> None:
+	"""bcbits.com 以外のホストの ts= は期限にしない。YouTube の expire= は今のまま"""
+	other = resolve_with_stream_url(monkeypatch, BANDCAMP_TRACK_URL, "https://example.invalid/a?ts=123")
+	assert other["expires_at"] is None
+	youtube = resolve_with_stream_url(monkeypatch, "https://www.youtube.com/watch?v=jNQXAC9IVRw", "https://x.invalid/a?expire=99&ts=5")
+	assert youtube["expires_at"] == 99
+
+
+def test_flat_entries_carry_url_for_non_youtube(monkeypatch, deno_on_path) -> None:
+	"""YouTube 以外の要素には url を付け、YouTube の要素は今と同じ鍵だけ"""
+	album = "https://jst.bandcamp.com/album/ep"
+	worker, _ = list_worker(monkeypatch, {
+		album: {"_type": "playlist", "title": "EP", "entries": [
+			{"id": "1317106790", "url": BANDCAMP_TRACK_URL, "title": "Entropy", "duration": None, "ie_key": "Bandcamp"},
+			{"id": "jNQXAC9IVRw", "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw", "title": "Y", "duration": 1},
+		]},
+	})
+	result = worker.flat_playlist(album, 10)
+	assert result["entries"][0] == {"id": "1317106790", "title": "Entropy", "duration": None, "url": BANDCAMP_TRACK_URL}
+	assert result["entries"][1] == {"id": "jNQXAC9IVRw", "title": "Y", "duration": 1}
