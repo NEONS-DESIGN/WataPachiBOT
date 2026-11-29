@@ -1,8 +1,10 @@
 //! `?p` の引数の分類。
-//! - URL なら YouTube の動画かプレイリストかを見分ける。他のサイトや知らない形の URL は受け付けない
+//! - URL なら YouTube の動画かプレイリストか、Bandcamp の曲かアルバムか、それ以外の直リンクかを見分ける
+//! - YouTube と Bandcamp の知らない形の URL、認証情報つきの URL、長すぎる URL は受け付けない
+//! - 上の 2 つのサイト以外の http(s) の URL は、音声ファイルの直リンクの曲として扱う
 //! - `watch?v=X&list=Y` は動画 X だけを再生する (プレイリストとして扱わない)
 //! - URL でない文字列は検索語として扱う。囲みと空白を除いて何も残らなければ `Empty` (検索しない)
-//! - 呼び出し: `match query::classify(text) { Query::Video(id) => ..., ... }`
+//! - 呼び出し: `match query::classify(text) { Query::Track(key) => ..., ... }`
 
 use url::Url;
 
@@ -27,6 +29,16 @@ const PLAYLIST_BASE: &str = "https://www.youtube.com/playlist";
 const VIDEO_PARAM: &str = "v";
 /// プレイリスト ID を持つクエリ引数の名前。
 const LIST_PARAM: &str = "list";
+/// Bandcamp のドメイン。この名前そのものか、`.` を前置きした名前で終わるホストが対象。
+const BANDCAMP_DOMAIN: &str = "bandcamp.com";
+/// Bandcamp の曲のパスの接頭辞。後ろが 1 区間の識別名。
+const BANDCAMP_TRACK_PREFIX: &str = "/track/";
+/// Bandcamp のアルバムのパスの接頭辞。後ろが 1 区間の識別名。
+const BANDCAMP_ALBUM_PREFIX: &str = "/album/";
+/// Bandcamp の URL を組み立て直すときのスキーム。
+const BANDCAMP_SCHEME: &str = "https";
+/// 直リンクの URL の長さの上限 (バイト)。`#` 以降を除いた文字列に適用する。Embed の URL の上限に合わせる。
+pub const MAX_DIRECT_URL_LEN: usize = 2048;
 /// 動画のパス。
 const WATCH_PATH: &str = "/watch";
 /// プレイリストのパス。
@@ -37,8 +49,8 @@ const SHORTS_PREFIX: &str = "/shorts/";
 /// `?p` の引数の種類。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Query {
-	/// 動画 1 件。
-	Video(TrackKey),
+	/// 曲 1 件 (YouTube の動画、Bandcamp の曲、音声ファイルの直リンク)。
+	Track(TrackKey),
 	/// プレイリスト。`https://www.youtube.com/playlist?list=...` に組み立て直した URL を持つ。
 	Playlist(String),
 	/// 検索語 (前後の空白を除いたもの)。
@@ -110,17 +122,20 @@ fn starts_with_known_host(lower: &str) -> bool {
 /// - `url`: http または https の URL
 ///
 /// # 戻り値
-/// 動画、プレイリスト、または `Unsupported`
+/// 曲、プレイリスト、または `Unsupported`。判定は YouTube、Bandcamp、直リンクの順
 fn classify_url(url: &Url) -> Query {
 	let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
 		return Query::Unsupported;
 	};
+	if !is_youtube_host(&host) {
+		if is_bandcamp_host(&host) {
+			return classify_bandcamp(url);
+		}
+		return classify_direct(url);
+	}
 	if host == SHORT_HOST {
 		let id = url.path_segments().and_then(|mut s| s.next()).unwrap_or("");
 		return video(id);
-	}
-	if !YOUTUBE_HOSTS.contains(&host.as_str()) {
-		return Query::Unsupported;
 	}
 	let path = url.path().trim_end_matches('/');
 	if path == WATCH_PATH {
@@ -138,6 +153,107 @@ fn classify_url(url: &Url) -> Query {
 		return video(id);
 	}
 	Query::Unsupported
+}
+
+/// YouTube のホストか (短縮 URL のホストを含む)。
+///
+/// # 引数
+/// - `host`: 小文字にしたホスト名
+///
+/// # 戻り値
+/// YouTube のホストなら true
+fn is_youtube_host(host: &str) -> bool {
+	host == SHORT_HOST || YOUTUBE_HOSTS.contains(&host)
+}
+
+/// Bandcamp のホストか。
+///
+/// # 引数
+/// - `host`: 小文字にしたホスト名
+///
+/// # 戻り値
+/// `bandcamp.com` か、`.bandcamp.com` で終わるなら true
+fn is_bandcamp_host(host: &str) -> bool {
+	host == BANDCAMP_DOMAIN
+		|| host
+			.strip_suffix(BANDCAMP_DOMAIN)
+			.is_some_and(|rest| rest.ends_with('.'))
+}
+
+/// Bandcamp の URL のうち `<prefix><識別名>` の形のものを、正規の形の文字列にする。
+///
+/// # 引数
+/// - `url`: Bandcamp のホストの URL
+/// - `prefix`: パスの接頭辞 (`/track/` か `/album/`)
+///
+/// # 戻り値
+/// `https`、小文字のホスト、パスだけの文字列 (クエリと `#` 以降を除く)。形が違えば None
+fn normalize_bandcamp(url: &Url, prefix: &str) -> Option<String> {
+	let host = url.host_str()?.to_ascii_lowercase();
+	if !is_bandcamp_host(&host) {
+		return None;
+	}
+	let slug = url.path().trim_end_matches('/').strip_prefix(prefix)?;
+	if slug.is_empty() || slug.contains('/') {
+		return None;
+	}
+	Some(format!("{BANDCAMP_SCHEME}://{host}{prefix}{slug}"))
+}
+
+/// Bandcamp の曲の URL を、キャッシュの鍵にできる形にそろえる。
+///
+/// - `https` にし、ホストを小文字にし、クエリと `#` 以降を除く
+/// - `/track/<識別名>` の形でなければ None
+///
+/// # 引数
+/// - `url`: 解釈済みの URL
+///
+/// # 戻り値
+/// 曲の鍵。Bandcamp の曲の URL でなければ None
+///
+/// # 呼び出し例
+/// ```
+/// use url::Url;
+/// use watapachi_bot::guild::query::normalize_bandcamp_track;
+/// let url = Url::parse("http://A.bandcamp.com/track/x?y=1").unwrap();
+/// let key = normalize_bandcamp_track(&url).map(|k| k.0);
+/// assert_eq!(key.as_deref(), Some("https://a.bandcamp.com/track/x"));
+/// ```
+pub fn normalize_bandcamp_track(url: &Url) -> Option<TrackKey> {
+	normalize_bandcamp(url, BANDCAMP_TRACK_PREFIX).map(TrackKey)
+}
+
+/// Bandcamp の URL を分類する。
+///
+/// # 引数
+/// - `url`: Bandcamp のホストの URL
+///
+/// # 戻り値
+/// 曲なら `Track`、アルバムなら `Playlist`、それ以外は `Unsupported`
+fn classify_bandcamp(url: &Url) -> Query {
+	if let Some(key) = normalize_bandcamp_track(url) {
+		return Query::Track(key);
+	}
+	normalize_bandcamp(url, BANDCAMP_ALBUM_PREFIX).map_or(Query::Unsupported, Query::Playlist)
+}
+
+/// 音声ファイルの直リンクとして分類する。
+///
+/// # 引数
+/// - `url`: YouTube でも Bandcamp でもない http か https の URL
+///
+/// # 戻り値
+/// `#` 以降を除いた URL を鍵にした `Track`。認証情報つき、または長すぎれば `Unsupported`
+fn classify_direct(url: &Url) -> Query {
+	if !url.username().is_empty() || url.password().is_some() {
+		return Query::Unsupported;
+	}
+	let mut url = url.clone();
+	url.set_fragment(None);
+	if url.as_str().len() > MAX_DIRECT_URL_LEN {
+		return Query::Unsupported;
+	}
+	Query::Track(TrackKey(url.into()))
 }
 
 /// クエリ引数の最初の値を返す。
@@ -163,7 +279,7 @@ fn param(url: &Url, name: &str) -> Option<String> {
 /// 分類の結果
 fn video(id: &str) -> Query {
 	if is_video_id(id) {
-		Query::Video(TrackKey(id.to_owned()))
+		Query::Track(TrackKey(id.to_owned()))
 	} else {
 		Query::Unsupported
 	}
@@ -190,7 +306,7 @@ mod tests {
 	const ID: &str = "dQw4w9WgXcQ";
 
 	fn video_of(id: &str) -> Query {
-		Query::Video(TrackKey(id.to_string()))
+		Query::Track(TrackKey(id.to_string()))
 	}
 
 	#[test]
@@ -245,18 +361,80 @@ mod tests {
 	#[test]
 	fn other_urls_are_unsupported() {
 		for text in [
-			"https://example.com/watch?v=dQw4w9WgXcQ",
 			"https://www.youtube.com/@channel",
 			"https://www.youtube.com/watch",
 			"https://www.youtube.com/watch?v=short",
 			"https://www.youtube.com/playlist",
 			"https://www.youtube.com/playlist?list=bad%20id",
 			"https://youtu.be/",
-			"https://notyoutube.com/watch?v=dQw4w9WgXcQ",
 			"https://",
 		] {
 			assert_eq!(classify(text), Query::Unsupported, "{text}");
 		}
+	}
+
+	#[test]
+	fn non_youtube_hosts_are_direct_tracks() {
+		for text in [
+			"https://example.com/watch?v=dQw4w9WgXcQ",
+			"https://notyoutube.com/watch?v=dQw4w9WgXcQ",
+		] {
+			assert_eq!(
+				classify(text),
+				Query::Track(TrackKey(text.to_string())),
+				"{text}"
+			);
+		}
+	}
+
+	#[test]
+	fn bandcamp_track_and_album_urls_are_classified() {
+		assert_eq!(
+			classify("https://Artist.bandcamp.com/track/song?from=x#t"),
+			Query::Track(TrackKey("https://artist.bandcamp.com/track/song".into()))
+		);
+		assert_eq!(
+			classify("https://artist.bandcamp.com/album/ep?x=1"),
+			Query::Playlist("https://artist.bandcamp.com/album/ep".into())
+		);
+		assert_eq!(
+			classify("https://artist.bandcamp.com/music"),
+			Query::Unsupported
+		);
+		assert_eq!(
+			classify("https://bandcamp.com/radio?show=1"),
+			Query::Unsupported
+		);
+	}
+
+	#[test]
+	fn other_http_urls_are_direct_tracks() {
+		assert_eq!(
+			classify("<https://example.com/a%20b.mp3?sig=1#frag>"),
+			Query::Track(TrackKey("https://example.com/a%20b.mp3?sig=1".into()))
+		);
+		assert_eq!(
+			classify("http://example.com/a.flac"),
+			Query::Track(TrackKey("http://example.com/a.flac".into()))
+		);
+	}
+
+	#[test]
+	fn urls_with_credentials_or_too_long_are_unsupported() {
+		assert_eq!(
+			classify("https://user:pass@example.com/a.mp3"),
+			Query::Unsupported
+		);
+		let long = format!("https://example.com/{}", "a".repeat(MAX_DIRECT_URL_LEN));
+		assert_eq!(classify(&long), Query::Unsupported);
+	}
+
+	#[test]
+	fn bare_non_youtube_host_is_a_search() {
+		assert_eq!(
+			classify("example.com/a.mp3"),
+			Query::Search("example.com/a.mp3".to_string())
+		);
 	}
 
 	#[test]

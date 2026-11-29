@@ -367,7 +367,7 @@ impl GuildActor {
 		let rejected = match query {
 			Query::Unsupported => Some(keys::UNSUPPORTED_URL),
 			Query::Empty => Some(keys::LOOKUP_SEARCH_EMPTY),
-			Query::Video(_) | Query::Playlist(_) | Query::Search(_) => None,
+			Query::Track(_) | Query::Playlist(_) | Query::Search(_) => None,
 		};
 		if let Some(key) = rejected {
 			self.notify(context.text_channel, plain(key));
@@ -529,7 +529,7 @@ impl GuildActor {
 		let kind = match query {
 			Query::Search(_) => LookupKind::Search,
 			Query::Playlist(_) => LookupKind::Playlist,
-			Query::Video(_) | Query::Unsupported | Query::Empty => LookupKind::Video,
+			Query::Track(_) | Query::Unsupported | Query::Empty => LookupKind::Video,
 		};
 		self.pending_lookups += 1;
 		let task_kind = TaskKind::Lookup {
@@ -539,7 +539,7 @@ impl GuildActor {
 		};
 		self.spawn_task(task_kind, async move {
 			let result = match query {
-				Query::Video(id) => resolver
+				Query::Track(id) => resolver
 					.resolve(&id, Priority::Interactive)
 					.await
 					.map(QueryResult::Video),
