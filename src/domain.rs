@@ -185,6 +185,76 @@ pub fn is_video_id(text: &str) -> bool {
 			.all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
+/// 題名の最大の文字数。
+pub(crate) const MAX_TITLE_CHARS: usize = 200;
+/// 題名から除く、表示を偽れる不可視の文字の範囲 (両端を含む)。
+///
+/// - ソフトハイフン、アラビア文字の印、モンゴル文字の異体字選択子
+/// - 幅のない文字と方向の印、行と段落の区切りと双方向の埋め込み・上書き
+/// - 語の結合子と不可視の演算子、双方向の分離と廃止された書式文字
+/// - 異体字選択子、BOM、タグ文字
+const HIDDEN_CHAR_RANGES: [(char, char); 10] = [
+	('\u{00AD}', '\u{00AD}'),
+	('\u{061C}', '\u{061C}'),
+	('\u{180B}', '\u{180E}'),
+	('\u{200B}', '\u{200F}'),
+	('\u{2028}', '\u{202E}'),
+	('\u{2060}', '\u{2064}'),
+	('\u{2066}', '\u{206F}'),
+	('\u{FE00}', '\u{FE0F}'),
+	('\u{FEFF}', '\u{FEFF}'),
+	('\u{E0000}', '\u{E007F}'),
+];
+
+/// 表示を偽れる、題名から除く文字か。
+///
+/// # 引数
+/// - `c`: 調べる文字
+///
+/// # 戻り値
+/// 制御文字か `HIDDEN_CHAR_RANGES` のどれかに入れば true
+///
+/// # 例
+/// `assert!(is_hidden_char('\u{202E}'));`
+fn is_hidden_char(c: char) -> bool {
+	c.is_control()
+		|| HIDDEN_CHAR_RANGES
+			.iter()
+			.any(|(low, high)| (*low..=*high).contains(&c))
+}
+
+/// 外から来た題名を表示に使える形にする。
+///
+/// - 制御文字と表示を偽る不可視の文字を除く
+/// - 空白の連続を 1 つにまとめ、前後の空白を除き、`MAX_TITLE_CHARS` 文字までに切る
+///
+/// # 引数
+/// - `text`: ファイル名や添付の題名
+///
+/// # 戻り値
+/// 整えた題名。空になれば None
+///
+/// # 例
+/// `assert_eq!(sanitize_title(" a\u{202E}b   c "), Some("ab c".to_owned()));`
+pub(crate) fn sanitize_title(text: &str) -> Option<String> {
+	let mut cleaned = String::new();
+	let mut pending_space = false;
+	for c in text.chars().filter(|c| !is_hidden_char(*c)) {
+		if c.is_whitespace() {
+			pending_space = !cleaned.is_empty();
+			continue;
+		}
+		if pending_space {
+			cleaned.push(' ');
+			pending_space = false;
+		}
+		cleaned.push(c);
+	}
+	let clamped: String = cleaned.chars().take(MAX_TITLE_CHARS).collect();
+	let clamped = clamped.trim_end().to_owned();
+	(!clamped.is_empty()).then_some(clamped)
+}
+
 /// 動画 1 件の軽量な情報（検索結果、プレイリストの要素）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackMeta {

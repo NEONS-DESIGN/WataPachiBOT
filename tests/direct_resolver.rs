@@ -457,6 +457,12 @@ fn title_drops_spoofing_chars_and_collapses_spaces() {
 	assert_eq!(title("a\u{200B}b"), "ab");
 	assert_eq!(title("a   b"), "a b");
 	assert_eq!(title("a \t\u{FEFF} b\u{00AD}"), "a b");
+	assert_eq!(title("a\u{2060}b"), "ab");
+	assert_eq!(title("a\u{FE0F}b"), "ab");
+	assert_eq!(title("a\u{E0041}b"), "ab");
+	assert_eq!(title("a\u{180B}\u{2064}\u{206F}\u{E007F}b"), "ab");
+	// 範囲の外の隣の文字は残す
+	assert_eq!(title("a\u{2065}\u{FE10}b"), "a\u{2065}\u{FE10}b");
 	let long = "x".repeat(300);
 	assert_eq!(title(&long).chars().count(), 200);
 	// 多バイト文字の途中では切らない

@@ -19,7 +19,7 @@ use reqwest::{StatusCode, Url};
 
 use crate::config::{DirectConfig, PlaybackConfig};
 use crate::db::DbHandles;
-use crate::domain::{ResolveError, ResolveErrorCode, ResolvedStream, TrackKey};
+use crate::domain::{sanitize_title, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey};
 use crate::net::guard::{blocked_cause, GuardError, GuardedClient};
 use crate::resolver::cached::parse_content_range_total;
 
@@ -50,14 +50,6 @@ const AUDIO_SIGNATURES: [&[(usize, &[u8])]; 6] = [
 const MPEG_SYNC_FIRST: u8 = 0xFF;
 /// MPEG 音声のフレーム同期の 2 バイト目で見る上位 3 ビットの印。
 const MPEG_SYNC_SECOND_MASK: u8 = 0xE0;
-/// 題名の最大の文字数。
-const MAX_TITLE_CHARS: usize = 200;
-/// 題名から除く、表示を偽れる書式文字 (双方向の制御・幅のない文字・行と段落の区切り・ソフトハイフン・BOM)。
-const SPOOFING_CHARS: [char; 20] = [
-	'\u{00AD}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{2028}', '\u{2029}',
-	'\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}',
-	'\u{2069}', '\u{FEFF}', '\u{061C}', '\u{180E}',
-];
 /// 転送の回数が上限を超えたときの文言。
 const MSG_TOO_MANY_REDIRECTS: &str = "転送が多すぎます";
 /// RFC 5987 の `filename*` の値で、文字集合と言語と値を分ける区切り。
@@ -455,8 +447,7 @@ fn disposition_filename(value: &str) -> Option<String> {
 
 /// ファイル名を表示に使える形にする。
 ///
-/// - `/` と `\` までの前の部分を捨てて基本名だけにし、制御文字と表示を偽る書式文字を除く
-/// - 空白の連続を 1 つにまとめ、`MAX_TITLE_CHARS` 文字までに切る
+/// - `/` と `\` までの前の部分を捨てて基本名だけにし、`sanitize_title` で整える
 ///
 /// # 引数
 /// - `name`: ヘッダーから取り出したファイル名
@@ -467,27 +458,7 @@ fn disposition_filename(value: &str) -> Option<String> {
 /// # 例
 /// `assert_eq!(sanitize_name("../../x.mp3"), Some("x.mp3".to_owned()));`
 fn sanitize_name(name: &str) -> Option<String> {
-	let base = name.rsplit(['/', '\\']).next().unwrap_or("");
-	let visible = base
-		.chars()
-		.filter(|c| !c.is_control() && !SPOOFING_CHARS.contains(c));
-	// 空白の連続は 1 つにまとめ、前後は除く
-	let mut cleaned = String::new();
-	let mut pending_space = false;
-	for c in visible {
-		if c.is_whitespace() {
-			pending_space = !cleaned.is_empty();
-			continue;
-		}
-		if pending_space {
-			cleaned.push(' ');
-			pending_space = false;
-		}
-		cleaned.push(c);
-	}
-	let clamped: String = cleaned.chars().take(MAX_TITLE_CHARS).collect();
-	let clamped = clamped.trim_end().to_owned();
-	(!clamped.is_empty()).then_some(clamped)
+	sanitize_title(name.rsplit(['/', '\\']).next().unwrap_or(""))
 }
 
 /// RFC 5987 の拡張値 (`UTF-8''%E6%9B%B2.flac`) を復号する。
