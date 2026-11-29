@@ -8,7 +8,8 @@
 //! - ワーカーが持ち時間で途中までにした一覧 (`truncated`) は、全件と扱わずに保存する
 //! - 時刻は実時間。期限の判断は `expires_at` と `playback.url_refresh_margin_secs` で行う
 //! - `expires_at` が不明 (None) の結果はキャッシュしない
-//! - 応答の型は厳密に検査する。必須項目の欠落は `Worker(Internal)`、一覧の不正な要素は捨てる
+//! - 応答の型は厳密に検査する。必須項目の欠落は `Worker(Internal)`、一覧の不正な要素
+//!   (`id` が動画 ID の形でないものを含む) は捨てる
 //! - `filesize` が無い応答は `StreamLength` で全長を取る。`available_at` が先なら、その時刻
 //!   (今から `playback.available_wait_max_secs` までに抑える) まで待ってから取る。それまで URL は 403 で拒まれるため
 //! - ミスのときのキャッシュの保存は切り離して行い、結果を待たずに返す。保存の失敗は警告ログだけにする
@@ -59,6 +60,8 @@ const HTTPS_PROTOCOL: &str = "https";
 const MAX_EXACT_FLOAT_INT: f64 = 9_007_199_254_740_992.0;
 /// 1 秒のミリ秒。
 const MILLIS_PER_SEC: i64 = 1_000;
+/// YouTube の動画 ID の長さ。
+const VIDEO_ID_LEN: usize = 11;
 
 /// ストリームの全長 (バイト) を得る手段。`filesize` が無い応答の補完に使う。
 ///
@@ -426,6 +429,23 @@ fn parse_stream(value: &Value) -> Result<ParsedStream, ResolveError> {
 	})
 }
 
+/// 動画 ID の形 (`[A-Za-z0-9_-]` の 11 文字) か。
+///
+/// # 引数
+/// - `text`: 調べる文字列
+///
+/// # 戻り値
+/// 動画 ID の形なら true
+///
+/// # 例
+/// `assert!(is_video_id("dQw4w9WgXcQ"));`
+pub fn is_video_id(text: &str) -> bool {
+	text.len() == VIDEO_ID_LEN
+		&& text
+			.bytes()
+			.all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
 /// 一覧の要素を `TrackMeta` にする。
 ///
 /// # 引数
@@ -435,7 +455,7 @@ fn parse_stream(value: &Value) -> Result<ParsedStream, ResolveError> {
 /// 曲の情報。`title` が無ければ動画 ID を題名にする。サムネイルは持たない
 ///
 /// # エラー
-/// 連想配列でない、`id` が無い、型が違う項目は `malformed` (`Internal`)
+/// 連想配列でない、`id` が無い、`id` が動画 ID の形でない、型が違う項目は `malformed` (`Internal`)
 ///
 /// # 例
 /// `let track = parse_entry(&json!({"id": "abcdefghijk", "title": "A", "duration": 1}))?;`
@@ -444,6 +464,9 @@ fn parse_entry(value: &Value) -> Result<TrackMeta, ResolveError> {
 		.as_object()
 		.ok_or_else(|| malformed("要素が連想配列ではありません"))?;
 	let id = required_string(map, "id")?;
+	if !is_video_id(&id) {
+		return Err(malformed(format!("id が動画 ID の形ではありません: {id}")));
+	}
 	Ok(TrackMeta {
 		title: opt_string(map, "title")?.unwrap_or_else(|| id.clone()),
 		video_id: VideoId(id),

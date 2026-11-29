@@ -15,8 +15,8 @@ use watapachi_bot::config::{CacheConfig, DbConfig, PlaybackConfig};
 use watapachi_bot::db::Database;
 use watapachi_bot::domain::{Priority, ResolveError, ResolveErrorCode, VideoId};
 use watapachi_bot::resolver::cached::{
-	available_wait, normalize_query, parse_content_range_total, CachedResolver, HttpStreamLength,
-	StreamLength,
+	available_wait, is_video_id, normalize_query, parse_content_range_total, CachedResolver,
+	HttpStreamLength, StreamLength,
 };
 use watapachi_bot::resolver::protocol::WorkerRequest;
 use watapachi_bot::resolver::Resolver;
@@ -457,6 +457,16 @@ async fn complete_short_playlist_is_served_for_larger_limit() {
 	assert_eq!(f.client.requests().len(), 1);
 }
 
+#[test]
+fn video_id_shape() {
+	for id in ["dQw4w9WgXcQ", "a-b_c-d_e-f", "00000000000"] {
+		assert!(is_video_id(id), "{id}");
+	}
+	for id in ["", "short", "dQw4w9WgXcQx", "dQw4w9WgXc!", "ｄQw4w9WgXcQ"] {
+		assert!(!is_video_id(id), "{id}");
+	}
+}
+
 #[tokio::test]
 async fn bad_playlist_entry_is_skipped() {
 	let f = fixture(vec![Ok(json!({
@@ -465,6 +475,9 @@ async fn bad_playlist_entry_is_skipped() {
 			{"id": "aaaaaaaaaaa", "title": "A", "duration": 1},
 			{"title": "no id"},
 			{"id": 5, "title": "numeric id"},
+			{"id": "short", "title": "short id"},
+			{"id": "UCabcdefghijklmnopqrstuv", "title": "channel id"},
+			{"id": "abc def ghi", "title": "bad chars"},
 			"junk",
 			{"id": "bbbbbbbbbbb", "title": "B", "duration": 2.0}
 		]
