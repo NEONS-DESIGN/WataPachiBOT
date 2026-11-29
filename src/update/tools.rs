@@ -40,6 +40,10 @@ const TAIL_LINES: usize = 20;
 const WORKER_CLOSE_GRACE: Duration = Duration::from_secs(5);
 /// URL の雛形で動画 ID に置き換える部分。
 const ID_PLACEHOLDER: &str = "{id}";
+/// `uv pip install` でパッケージを環境へ写す方法。
+/// - uv の既定 (Windows では uv のキャッシュからのハードリンク) では、環境どうしが pyd などを同じファイルとして共有する
+/// - 動いているワーカーが読み込んだ pyd のリンクが他の環境にもあると、片付けがそれらを使用中とみなして消せなくなるため、写しにする
+const UV_LINK_MODE_COPY: &str = "--link-mode=copy";
 
 /// uv を使う `EnvTools`。
 pub struct UvTools {
@@ -166,6 +170,8 @@ impl UvTools {
 impl EnvTools for UvTools {
 	/// `uv venv` で環境を作り、`uv pip install` でパッケージを入れる。
 	///
+	/// - パッケージはハードリンクでなく写しで入れる (他の環境とファイルを共有させないため)
+	///
 	/// # エラー
 	/// どちらかの失敗か上限時間の超過。失敗時のディレクトリは呼び出し側が消す
 	async fn create(&self, dir: &Path) -> Result<(), UpdateError> {
@@ -184,6 +190,7 @@ impl EnvTools for UvTools {
 			"--python".into(),
 			python_in(dir).into_os_string(),
 			"--prerelease=allow".into(),
+			UV_LINK_MODE_COPY.into(),
 		];
 		install_args.extend(self.packages.iter().map(OsString::from));
 		self.run_command(
