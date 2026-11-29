@@ -35,14 +35,14 @@ use super::page_timers::{Due, PageTimers, Settled};
 use super::permissions::is_server_admin;
 use super::ready::ReadyGate;
 use super::route::{
-	is_timed_out, page_build_budget, route, setting_access, snowflake_unix_ms, unix_ms_now,
-	IncomingMessage, Route, SettingAccess, PAGE_BUILD_LIMIT,
+	is_timed_out, page_build_budget, route, snowflake_unix_ms, unix_ms_now, IncomingMessage, Route,
+	PAGE_BUILD_LIMIT,
 };
-use crate::commands::admin::apply_setting;
+use crate::commands::admin::{SettingAuthor, SettingContext};
 use crate::commands::info::{help_page, history_page, queue_page, usage_text, Reply};
 use crate::commands::{ParseError, ParsedCommand, SettingCommand};
 use crate::config::Config;
-use crate::db::{now_secs, settings, DbError, DbHandles};
+use crate::db::{now_secs, DbError, DbHandles};
 use crate::domain::{ChannelId, GuildId, UserId};
 use crate::guild::message::{CommandContext, GuildCommand, GuildMessage};
 use crate::guild::notifier::{MessageRef, Notice};
@@ -63,12 +63,9 @@ mod keys {
 	pub const STARTING: &str = "error.starting";
 	pub const MENTION: &str = "help.mention";
 	pub const BUSY: &str = "error.busy";
-	pub const NO_PERMISSION: &str = "error.no_permission";
 	pub const INVALID_ARGUMENT: &str = "error.invalid_argument";
 	pub const OUT_OF_RANGE: &str = "error.out_of_range";
 	pub const READ_FAILED: &str = "error.read_failed";
-	pub const SAVE_FAILED: &str = "error.save_failed";
-	pub const SAVE_SLOW: &str = "error.save_slow";
 }
 
 /// Dispatcher が使う部品。アプリの起動時に組み立てて渡す。
@@ -638,35 +635,13 @@ impl Dispatcher {
 		let Some(generation) = self.page_timers.touch(target, components, deadline) else {
 			return;
 		};
-		let timers = Arc::clone(&self.page_timers);
-		let notifier = Arc::clone(&self.notifier);
-		tokio::spawn(async move {
-			let mut at = deadline;
-			loop {
-				tokio::time::sleep_until(at).await;
-				let (target, components) =
-					match timers.due(target.message, generation, tokio::time::Instant::now()) {
-						Due::Wait(next) => {
-							at = next;
-							continue;
-						}
-						Due::Gone => return,
-						Due::Expired { target, components } => (target, components),
-					};
-				let mut sending = disable_all(&components);
-				loop {
-					notifier.set_components(target, &sending).await;
-					match timers.settle(target.message, generation) {
-						Settled::Done => return,
-						Settled::Resend(components) => sending = components,
-						Settled::Wait(next) => {
-							at = next;
-							break;
-						}
-					}
-				}
-			}
-		});
+		tokio::spawn(expire_buttons(
+			Arc::clone(&self.page_timers),
+			Arc::clone(&self.notifier),
+			target,
+			generation,
+			deadline,
+		));
 	}
 
 	/// 実行者の、ギルド全体の権限の入力と、タイムアウト中か。
@@ -696,11 +671,10 @@ impl Dispatcher {
 		(data, timed_out)
 	}
 
-	/// `?setting`: サーバー管理者か Bot 管理者なら設定を変える。
+	/// `?setting`: 実行者の権限を調べ、設定の変更を `SettingContext::run` に任せる。
 	///
-	/// - タイムアウト中のメンバーは、サーバー管理者でなければ断る
-	/// - Bot 管理者かを読めない、または `DB_WAIT_LIMIT` を過ぎたら `error.read_failed`
-	/// - 権限が無ければ `error.no_permission`
+	/// - サーバー管理者かは、ギルド全体の権限 (キャッシュと `member` の役職) で判定する
+	/// - Bot 管理者かの確認、保存、返信は `SettingContext::run` が行う
 	///
 	/// # 引数
 	/// - `guild`: 対象のギルド
@@ -712,98 +686,26 @@ impl Dispatcher {
 	/// self.setting(guild, message, command).await;
 	/// ```
 	async fn setting(&self, guild: GuildId, message: &Message, command: SettingCommand) {
-		let channel = message.channel_id;
 		let user = message.author.id;
 		let (data, timed_out) = self.author_permissions(guild, message);
 		let server_admin = data
 			.as_ref()
 			.is_some_and(|data| is_server_admin(&data.input(guild, user)));
-		let allowed = match setting_access(server_admin, timed_out) {
-			SettingAccess::Allowed => true,
-			SettingAccess::Denied => false,
-			SettingAccess::CheckBotAdmin => {
-				let read = self
-					.db
-					.reader
-					.read(move |c| settings::is_admin(c, guild, user));
-				match tokio::time::timeout(DB_WAIT_LIMIT, read).await {
-					Ok(Ok(found)) => found,
-					Ok(Err(error)) => {
-						tracing::error!(guild = guild.get(), %error, "Bot 管理者かを読めませんでした");
-						self.reply(Some(guild), channel, keys::READ_FAILED, Vec::new())
-							.await;
-						return;
-					}
-					Err(_) => {
-						tracing::warn!(
-							guild = guild.get(),
-							"Bot 管理者かの読み取りが上限時間を過ぎたため打ち切りました"
-						);
-						self.reply(Some(guild), channel, keys::READ_FAILED, Vec::new())
-							.await;
-						return;
-					}
-				}
-			}
+		let context = SettingContext {
+			db: &self.db,
+			registry: &self.registry,
+			langs: &self.langs,
+			notifier: &self.notifier,
+			wait_limit: DB_WAIT_LIMIT,
 		};
-		if !allowed {
-			self.reply(Some(guild), channel, keys::NO_PERMISSION, Vec::new())
-				.await;
-			return;
-		}
-		self.apply_and_reply(guild, channel, command).await;
-	}
-
-	/// 設定を保存し、結果を返信する。
-	///
-	/// - 保存は別タスクで行い、`DB_WAIT_LIMIT` を過ぎたら `error.save_slow` を先に返して保存の終わりを待ち続ける
-	///   (打ち切ると、書き込みだけ済んで言語の表やアクターへの通知が抜け、DB とずれるため)
-	/// - 保存が終わったら結果の通知を返す。書き込めなければ `error.save_failed`
-	///
-	/// # 引数
-	/// - `guild`: 対象のギルド
-	/// - `channel`: 返信先
-	/// - `command`: 解析済みの操作 (権限の確認は済ませておく)
-	///
-	/// # 呼び出し例
-	/// ```ignore
-	/// self.apply_and_reply(guild, channel, command).await;
-	/// ```
-	async fn apply_and_reply(&self, guild: GuildId, channel: ChannelId, command: SettingCommand) {
-		let db = self.db.clone();
-		let registry = Arc::clone(&self.registry);
-		let langs = Arc::clone(&self.langs);
-		let mut task =
-			tokio::spawn(
-				async move { apply_setting(&db, &registry, &langs, guild, &command).await },
-			);
-		let joined = match tokio::time::timeout(DB_WAIT_LIMIT, &mut task).await {
-			Ok(joined) => joined,
-			Err(_) => {
-				tracing::warn!(
-					guild = guild.get(),
-					"設定の保存が上限時間を過ぎたため、待っていることを先に返します"
-				);
-				self.reply(Some(guild), channel, keys::SAVE_SLOW, Vec::new())
-					.await;
-				task.await
-			}
+		let author = SettingAuthor {
+			user,
+			server_admin,
+			timed_out,
 		};
-		match joined {
-			Ok(Ok(notice)) => {
-				self.notifier.send_in(Some(guild), channel, notice).await;
-			}
-			Ok(Err(error)) => {
-				tracing::error!(guild = guild.get(), %error, "設定を保存できませんでした");
-				self.reply(Some(guild), channel, keys::SAVE_FAILED, Vec::new())
-					.await;
-			}
-			Err(error) => {
-				tracing::error!(guild = guild.get(), %error, "設定の保存の処理が異常終了しました");
-				self.reply(Some(guild), channel, keys::SAVE_FAILED, Vec::new())
-					.await;
-			}
-		}
+		context
+			.run(guild, message.channel_id, author, command)
+			.await;
 	}
 
 	/// ボタンが押された。ページ送りのボタンなら、そのページに書き換える。
@@ -1016,6 +918,91 @@ impl Dispatcher {
 		match voice_channel_of(&self.cache, guild, self.bot_id) {
 			Some(channel) => Some(listeners_in_channel(&self.cache, channel, self.bot_id)),
 			None => own.then_some(0),
+		}
+	}
+}
+
+/// 期限のタスクの本体。期限が来たらボタンを灰色にし、記録が無くなるまで続ける。
+///
+/// - 期限まで眠り、`due` が `Wait` なら延びた期限まで眠り直す。`Gone` (消された、世代が違う) なら終わる
+/// - 期限が来たら灰色にしたボタンを送り、`settle` の結果に従う。送信中にボタンが変わっていれば送り直し、
+///   延ばされていれば待ちに戻り、確定したら終わる
+/// - 編集の失敗は送信側が debug のログに残す
+///
+/// # 引数
+/// - `timers`: 期限の記録
+/// - `notifier`: ボタンの編集を送る送信口
+/// - `target`: ボタンを付けたメッセージ
+/// - `generation`: `touch` が返した記録の世代
+/// - `deadline`: 最初の期限
+///
+/// # 呼び出し例
+/// ```ignore
+/// tokio::spawn(expire_buttons(timers, notifier, target, generation, deadline));
+/// ```
+async fn expire_buttons(
+	timers: Arc<PageTimers>,
+	notifier: Arc<DiscordNotifier>,
+	target: MessageRef,
+	generation: u64,
+	deadline: tokio::time::Instant,
+) {
+	let mut at = deadline;
+	loop {
+		tokio::time::sleep_until(at).await;
+		let (target, components) =
+			match timers.due(target.message, generation, tokio::time::Instant::now()) {
+				Due::Wait(next) => {
+					at = next;
+					continue;
+				}
+				Due::Gone => return,
+				Due::Expired { target, components } => (target, components),
+			};
+		match send_until_settled(
+			&timers,
+			&notifier,
+			target,
+			generation,
+			disable_all(&components),
+		)
+		.await
+		{
+			Some(next) => at = next,
+			None => return,
+		}
+	}
+}
+
+/// ボタンの編集を送り、送信中の変化が無くなるまで送り直す。
+///
+/// # 引数
+/// - `timers`: 期限の記録
+/// - `notifier`: ボタンの編集を送る送信口
+/// - `target`: ボタンを付けたメッセージ
+/// - `generation`: `touch` が返した記録の世代
+/// - `sending`: 最初に送るボタン (灰色にしたもの)
+///
+/// # 戻り値
+/// 待ち直す時刻。確定して記録が無くなったら None
+///
+/// # 呼び出し例
+/// ```ignore
+/// let next = send_until_settled(&timers, &notifier, target, generation, disable_all(&components)).await;
+/// ```
+async fn send_until_settled(
+	timers: &PageTimers,
+	notifier: &DiscordNotifier,
+	target: MessageRef,
+	generation: u64,
+	mut sending: Vec<Component>,
+) -> Option<tokio::time::Instant> {
+	loop {
+		notifier.set_components(target, &sending).await;
+		match timers.settle(target.message, generation) {
+			Settled::Done => return None,
+			Settled::Resend(components) => sending = components,
+			Settled::Wait(next) => return Some(next),
 		}
 	}
 }
