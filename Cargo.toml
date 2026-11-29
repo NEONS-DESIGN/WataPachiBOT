@@ -47,6 +47,8 @@ unicode-normalization = "0.1"
 rand = "0.10"
 win32job = "2"
 url = "2.5"
+# HLS の断片の先頭を並列で取る (buffer_unordered)
+futures = "0.3"
 
 [dependencies.songbird]
 version = "0.6"
@@ -62,7 +64,6 @@ axum = "0.8"
 tempfile = "3"
 # 試験で使用中のファイルを再現する (共有モードの定数)
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
-futures = "0.3"
 # 試験で時間を止める (start_paused) ために使う
 tokio = { version = "1", features = ["test-util"] }
 

@@ -1,0 +1,667 @@
+//! HLS の一覧の読み取りと断片の目録の試験。
+//!
+//! - 断片は ffmpeg で作った合成の正弦波 (`tests/fixtures/hls/`)。外部のネットワークは使わない
+//! - 試験の配信は 127.0.0.1 の http で動くため、許可の判定は http を許す設定にする
+
+#[path = "support/hls_server.rs"]
+mod hls_server;
+
+use std::io::Cursor;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use hls_server::{HlsServer, TEST_HOST};
+use reqwest::StatusCode;
+use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
+use symphonia::core::codecs::CodecParameters;
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
+use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
+use symphonia::core::meta::MetadataOptions;
+use url::Url;
+use watapachi_bot::audio::hls::{
+	build_index, fetch_playlist, parse_fragment, parse_init, parse_playlist, remux_head,
+	FragmentError, HlsError, HostPolicy, InitInfo,
+};
+use watapachi_bot::config::SoundCloudConfig;
+use watapachi_bot::domain::{ResolveError, ResolveErrorCode};
+
+/// 試験の断片の置き場所。
+fn fixture_dir() -> PathBuf {
+	PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hls")
+}
+
+/// 試験の断片のファイルを読む。
+fn fixture_file(name: &str) -> Vec<u8> {
+	std::fs::read(fixture_dir().join(name)).unwrap()
+}
+
+/// 試験の断片の置き場所 (`HlsServer::start_fixture` に渡す形)。
+fn fixture_path() -> String {
+	fixture_dir().to_string_lossy().into_owned()
+}
+
+/// 転送をたどらない、ring の暗号プロバイダを入れたクライアント。
+fn client() -> reqwest::Client {
+	// 別の試験が先に入れていれば Err が返るが、入っていることに変わりはない
+	let _ = rustls::crypto::ring::default_provider().install_default();
+	reqwest::Client::builder()
+		.redirect(reqwest::redirect::Policy::none())
+		.build()
+		.unwrap()
+}
+
+/// 試験の配信を許す設定。
+fn config(header_bytes: u32, index_concurrency: u32) -> SoundCloudConfig {
+	SoundCloudConfig {
+		segment_hosts: vec![TEST_HOST.to_owned()],
+		header_bytes,
+		index_concurrency,
+		..SoundCloudConfig::default()
+	}
+}
+
+/// 試験の初期化の断片を読む。
+fn fixture_init() -> InitInfo {
+	parse_init(&fixture_file("init.mp4")).unwrap()
+}
+
+/// 本番の既定のホストの一覧の URL と判定。
+fn production_base() -> (Url, HostPolicy) {
+	let base =
+		Url::parse("https://playback.media-streaming.soundcloud.cloud/a/playlist.m3u8").unwrap();
+	let policy = HostPolicy::new(
+		vec!["playback.media-streaming.soundcloud.cloud".into()],
+		true,
+	);
+	(base, policy)
+}
+
+#[test]
+fn rejects_unsafe_or_unsupported_playlists() {
+	let (base, policy) = production_base();
+	let ok = include_str!("fixtures/hls/playlist.m3u8");
+	let n = ok.matches("#EXTINF").count() as u32;
+	let parsed = parse_playlist(ok, &base, &policy, 2000).unwrap();
+	assert_eq!(parsed.segments.len() as u32, n);
+	assert_eq!(
+		parsed.init_url.as_str(),
+		"https://playback.media-streaming.soundcloud.cloud/a/init.mp4"
+	);
+	assert_eq!(
+		parsed.segments[0].url.as_str(),
+		"https://playback.media-streaming.soundcloud.cloud/a/seg000.m4s"
+	);
+	assert_eq!(
+		parsed.segments[0].duration,
+		Duration::from_secs_f64(2.020136)
+	);
+	let cases = [
+		(
+			ok.replace("#EXT-X-PLAYLIST-TYPE:VOD", "")
+				.replace("#EXT-X-ENDLIST", ""),
+			HlsError::NotVod,
+		),
+		(
+			ok.replace("#EXT-X-MAP", "#EXT-X-NOPE"),
+			HlsError::MissingMap,
+		),
+		(
+			ok.replacen("#EXTINF", "#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF", 1),
+			HlsError::Encrypted,
+		),
+		(
+			ok.replacen("#EXTINF", "#EXT-X-BYTERANGE:100@0\n#EXTINF", 1),
+			HlsError::ByteRange,
+		),
+		(
+			ok.replacen("seg000.m4s", "https://evil.example/seg000.m4s", 1),
+			HlsError::HostNotAllowed,
+		),
+		(
+			ok.replacen(
+				"seg000.m4s",
+				"http://playback.media-streaming.soundcloud.cloud/a/seg000.m4s",
+				1,
+			),
+			HlsError::HostNotAllowed,
+		),
+		(
+			ok.replace("init.mp4", "https://evil.example/init.mp4"),
+			HlsError::HostNotAllowed,
+		),
+		(ok.replacen("#EXTM3U", "", 1), HlsError::BadHeader),
+	];
+	for (text, expected) in cases {
+		assert_eq!(
+			parse_playlist(&text, &base, &policy, 2000).unwrap_err(),
+			expected
+		);
+	}
+	assert_eq!(
+		parse_playlist(ok, &base, &policy, n - 1).unwrap_err(),
+		HlsError::TooManySegments
+	);
+	assert!(parse_playlist(
+		&ok.replacen("#EXTINF", "#EXT-X-KEY:METHOD=NONE\n#EXTINF", 1),
+		&base,
+		&policy,
+		2000
+	)
+	.is_ok());
+	// EXT-X-ENDLIST だけでも VOD として受ける
+	assert!(parse_playlist(
+		&ok.replace("#EXT-X-PLAYLIST-TYPE:VOD", ""),
+		&base,
+		&policy,
+		2000
+	)
+	.is_ok());
+}
+
+#[test]
+fn host_policy_matches_lowercased_host_exactly() {
+	let policy = HostPolicy::new(vec!["Playback.Example.com".into()], true);
+	let allowed = |url: &str| policy.allows(&Url::parse(url).unwrap());
+	assert!(allowed("https://playback.example.com/a"));
+	assert!(allowed("https://PLAYBACK.example.COM/a"));
+	assert!(!allowed("http://playback.example.com/a"));
+	assert!(!allowed("https://playback.example.com:8443/a"));
+	assert!(!allowed("https://user@playback.example.com/a"));
+	assert!(!allowed("https://evil.playback.example.com/a"));
+	assert!(!allowed("https://playback.example.com.evil/a"));
+	let http = HostPolicy::new(vec![TEST_HOST.into()], false);
+	assert!(http.allows(&Url::parse("http://127.0.0.1:1234/a").unwrap()));
+	assert!(!http.allows(&Url::parse("ftp://127.0.0.1/a").unwrap()));
+}
+
+#[test]
+fn hls_errors_map_to_resolve_errors() {
+	let code = |error: HlsError| match error.to_resolve_error() {
+		Some(ResolveError::Worker { code, .. }) => Some(code),
+		_ => None,
+	};
+	assert_eq!(code(HlsError::Encrypted), Some(ResolveErrorCode::Drm));
+	assert_eq!(
+		code(HlsError::TooManySegments),
+		Some(ResolveErrorCode::TooLong)
+	);
+	for error in [
+		HlsError::HostNotAllowed,
+		HlsError::NotVod,
+		HlsError::MissingMap,
+		HlsError::ByteRange,
+		HlsError::BadHeader,
+		HlsError::Http(StatusCode::FOUND),
+	] {
+		assert_eq!(code(error), Some(ResolveErrorCode::UnsupportedUrl));
+	}
+	assert_eq!(
+		code(HlsError::Http(StatusCode::FORBIDDEN)),
+		Some(ResolveErrorCode::NotFound)
+	);
+	for error in [
+		HlsError::Http(StatusCode::TOO_MANY_REQUESTS),
+		HlsError::Http(StatusCode::BAD_GATEWAY),
+		HlsError::Transport("reset".into()),
+	] {
+		assert_eq!(code(error), Some(ResolveErrorCode::Internal));
+	}
+	assert_eq!(
+		HlsError::Timeout.to_resolve_error(),
+		Some(ResolveError::Timeout)
+	);
+	assert_eq!(HlsError::UnexpectedShape("x").to_resolve_error(), None);
+}
+
+#[tokio::test]
+async fn fetches_playlist_and_refuses_disallowed_hosts_without_request() {
+	let server = HlsServer::start_fixture(&fixture_path(), Some(1_900_000_000)).await;
+	let playlist = fetch_playlist(
+		&client(),
+		&server.playlist_url(),
+		&server.policy(),
+		2000,
+		Duration::from_secs(5),
+	)
+	.await
+	.unwrap();
+	assert_eq!(playlist, server.playlist());
+	assert_eq!(playlist.segments[0].url.query(), Some("expires=1900000000"));
+	let strict = HostPolicy::new(vec![TEST_HOST.to_owned()], true);
+	assert_eq!(
+		fetch_playlist(
+			&client(),
+			&server.playlist_url(),
+			&strict,
+			2000,
+			Duration::from_secs(5)
+		)
+		.await
+		.unwrap_err(),
+		HlsError::HostNotAllowed
+	);
+	assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn builds_index_with_remuxed_head_and_expiry() {
+	let server = HlsServer::start_fixture(&fixture_path(), Some(1_900_000_000)).await;
+	let index = build_index(&client(), server.playlist(), &config(4096, 16))
+		.await
+		.unwrap();
+	assert_eq!(index.segments.len(), server.segment_count());
+	assert_eq!(&index.head[4..8], b"ftyp");
+	assert_eq!(index.segments[0].virtual_offset, index.head.len() as u64);
+	assert!(index
+		.segments
+		.windows(2)
+		.all(|w| w[0].virtual_offset + w[0].payload_len == w[1].virtual_offset));
+	let last = index.segments.last().unwrap();
+	assert_eq!(index.total_len, last.virtual_offset + last.payload_len);
+	assert_eq!(index.expires_at, Some(1_900_000_000));
+	// 先頭の取得は初期化の断片 1 件と各断片 1 件だけ
+	assert_eq!(server.requests().len(), index.segments.len() + 1);
+	// 断片の全長と中身の位置が実物のファイルと合う
+	for (i, segment) in index.segments.iter().enumerate() {
+		let file = server.file(server.segment_path(i));
+		assert_eq!(segment.file_len, file.len() as u64);
+		assert_eq!(
+			segment.payload_start + segment.payload_len,
+			file.len() as u64
+		);
+	}
+	// 見出しの末尾は 64 ビットの大きさの mdat の見出し
+	let mdat = &index.head[index.head.len() - 16..];
+	assert_eq!(&mdat[0..8], &[0, 0, 0, 1, b'm', b'd', b'a', b't']);
+	let payload_total: u64 = index.segments.iter().map(|s| s.payload_len).sum();
+	assert_eq!(
+		u64::from_be_bytes(mdat[8..16].try_into().unwrap()),
+		16 + payload_total
+	);
+}
+
+#[tokio::test]
+async fn refetches_header_when_mdat_is_beyond_first_read() {
+	let server = HlsServer::start_fixture(&fixture_path(), None).await;
+	let small = build_index(&client(), server.playlist(), &config(64, 4))
+		.await
+		.unwrap();
+	let small_requests = server.requests().len();
+	let normal = build_index(&client(), server.playlist(), &config(4096, 4))
+		.await
+		.unwrap();
+	assert_eq!(small.head, normal.head);
+	assert_eq!(small.segments, normal.segments);
+	assert_eq!(small.expires_at, None);
+	// 64 バイトでは mdat の見出しに届かないため、各断片で取り直しが起きる
+	assert!(small_requests > server.segment_count() + 1);
+	// 取り直しは前に取った位置の続きからで、同じ範囲を取り直さない
+	for path in (0..server.segment_count()).map(|i| server.segment_path(i).to_owned()) {
+		let mut ranges: Vec<(u64, u64)> = server
+			.requests()
+			.into_iter()
+			.take(small_requests)
+			.filter(|r| r.path == path)
+			.filter_map(|r| r.range)
+			.collect();
+		ranges.sort();
+		assert_eq!(ranges[0].0, 0);
+		assert!(
+			ranges.windows(2).all(|w| w[0].1 + 1 == w[1].0),
+			"{path}: {ranges:?}"
+		);
+	}
+}
+
+/// 試験の断片を手元で並べた、組み直した仮想のファイルと、初期化 + 全断片をつないだものと、EXTINF の合計 (秒)。
+fn fixture_both_layouts() -> (Vec<u8>, Vec<u8>, f64) {
+	let (base, policy) = production_base();
+	let text = String::from_utf8(fixture_file("playlist.m3u8")).unwrap();
+	let playlist = parse_playlist(&text, &base, &policy, 2000).unwrap();
+	let extinf_total: f64 = playlist
+		.segments
+		.iter()
+		.map(|s| s.duration.as_secs_f64())
+		.sum();
+	let init_bytes = fixture_file("init.mp4");
+	let init = parse_init(&init_bytes).unwrap();
+	let files: Vec<Vec<u8>> = playlist
+		.segments
+		.iter()
+		.map(|s| fixture_file(s.url.path_segments().unwrap().next_back().unwrap()))
+		.collect();
+	let infos: Vec<_> = files
+		.iter()
+		.map(|file| parse_fragment(file, &init).unwrap())
+		.collect();
+	let mut remuxed = remux_head(&init, &infos).unwrap().to_vec();
+	for (file, info) in files.iter().zip(&infos) {
+		let start = info.payload_start as usize;
+		remuxed.extend_from_slice(&file[start..start + info.payload_len as usize]);
+	}
+	let mut fragmented = init_bytes;
+	for file in &files {
+		fragmented.extend_from_slice(file);
+	}
+	(remuxed, fragmented, extinf_total)
+}
+
+/// メモリの上の MP4 を開き、読み取りと復号器とトラックの長さ (秒) を返す。
+fn open(data: Vec<u8>) -> (Box<dyn FormatReader>, Box<dyn AudioDecoder>, Option<f64>) {
+	let source = MediaSourceStream::new(
+		Box::new(Cursor::new(data)),
+		MediaSourceStreamOptions::default(),
+	);
+	let format = symphonia::default::get_probe()
+		.probe(
+			&Hint::new(),
+			source,
+			FormatOptions::default(),
+			MetadataOptions::default(),
+		)
+		.unwrap();
+	let track = format.default_track(TrackType::Audio).unwrap();
+	let Some(CodecParameters::Audio(params)) = &track.codec_params else {
+		panic!("音声のトラックがありません");
+	};
+	let decoder = symphonia::default::get_codecs()
+		.make_audio_decoder(params, &AudioDecoderOptions::default())
+		.unwrap();
+	let seconds = track
+		.time_base
+		.zip(track.duration)
+		.and_then(|(base, duration)| base.calc_duration(duration))
+		.map(|time| time.as_secs_f64());
+	(format, decoder, seconds)
+}
+
+/// 2 つの MP4 を頭から全部読み、パケットの数・時刻・中身と、復号した PCM が一致することを確かめる。
+fn assert_decodes_identically(remuxed: &[u8], fragmented: &[u8], extinf_total: f64) {
+	let (mut a, mut a_decoder, a_seconds) = open(remuxed.to_vec());
+	let (mut b, mut b_decoder, _) = open(fragmented.to_vec());
+	let seconds = a_seconds.expect("組み直した MP4 に長さがありません");
+	assert!(
+		(seconds - extinf_total).abs() < 0.01,
+		"長さ {seconds} と EXTINF の合計 {extinf_total}"
+	);
+	let mut packets = 0usize;
+	let mut a_pcm: Vec<f32> = Vec::new();
+	let mut b_pcm: Vec<f32> = Vec::new();
+	loop {
+		match (a.next_packet().unwrap(), b.next_packet().unwrap()) {
+			(Some(pa), Some(pb)) => {
+				packets += 1;
+				assert_eq!((pa.pts, pa.dur), (pb.pts, pb.dur), "パケット {packets}");
+				assert_eq!(pa.data, pb.data, "パケット {packets}");
+				a_pcm.clear();
+				b_pcm.clear();
+				a_decoder
+					.decode(&pa)
+					.unwrap()
+					.copy_to_vec_interleaved::<f32>(&mut a_pcm);
+				b_decoder
+					.decode(&pb)
+					.unwrap()
+					.copy_to_vec_interleaved::<f32>(&mut b_pcm);
+				assert_eq!(a_pcm, b_pcm, "パケット {packets} の PCM");
+			}
+			(None, None) => break,
+			(a_left, b_left) => panic!(
+				"パケットの数が違います ({packets} の後に 組み直し {} / 断片 {})",
+				a_left.is_some(),
+				b_left.is_some()
+			),
+		}
+	}
+	assert!(packets > 0);
+}
+
+#[test]
+fn remuxed_file_decodes_identically_to_fragmented() {
+	// 試験の断片を手元で並べた仮想のファイル (head + 各断片の中身) と、初期化 + 全断片をつないだもの
+	// の両方を symphonia で全部復号し、パケットの数・時刻・PCM が一致し、長さが EXTINF の合計と 0.01 秒以内で合う
+	let (remuxed, fragmented, extinf_total) = fixture_both_layouts();
+	assert_decodes_identically(&remuxed, &fragmented, extinf_total);
+}
+
+/// 試験用の箱の木。`moof` と `traf` だけを入れ子として開く。
+enum Node {
+	Leaf(Vec<u8>),
+	Container([u8; 4], Vec<Node>),
+}
+
+/// 箱の並びを木にする (試験の断片は 32 ビットの大きさだけを使う)。
+fn parse_nodes(data: &[u8]) -> Vec<Node> {
+	let mut nodes = Vec::new();
+	let mut offset = 0;
+	while offset < data.len() {
+		let size = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
+		let kind: [u8; 4] = data[offset + 4..offset + 8].try_into().unwrap();
+		let bytes = &data[offset..offset + size];
+		if &kind == b"moof" || &kind == b"traf" {
+			nodes.push(Node::Container(kind, parse_nodes(&bytes[8..])));
+		} else {
+			nodes.push(Node::Leaf(bytes.to_vec()));
+		}
+		offset += size;
+	}
+	nodes
+}
+
+/// 木を箱の並びに戻す。入れ子の大きさは書き直す。
+fn serialize(nodes: &[Node]) -> Vec<u8> {
+	let mut out = Vec::new();
+	for node in nodes {
+		match node {
+			Node::Leaf(bytes) => out.extend_from_slice(bytes),
+			Node::Container(kind, children) => {
+				let body = serialize(children);
+				out.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
+				out.extend_from_slice(kind);
+				out.extend_from_slice(&body);
+			}
+		}
+	}
+	out
+}
+
+/// 木の中の `kind` の葉をすべて `edit` で書き換える。
+fn edit_leaves(nodes: &mut [Node], kind: &[u8; 4], edit: &dyn Fn(&mut Vec<u8>)) {
+	for node in nodes {
+		match node {
+			Node::Leaf(bytes) if &bytes[4..8] == kind => edit(bytes),
+			Node::Leaf(_) => {}
+			Node::Container(_, children) => edit_leaves(children, kind, edit),
+		}
+	}
+}
+
+/// `parent` の子のうち、最初の `kind` の箱を複製して並べる。
+fn duplicate_child(nodes: &mut [Node], parent: &[u8; 4], kind: &[u8; 4]) {
+	for node in nodes {
+		if let Node::Container(this, children) = node {
+			if this == parent {
+				let position = children
+					.iter()
+					.position(|c| match c {
+						Node::Leaf(bytes) => &bytes[4..8] == kind,
+						Node::Container(k, _) => k == kind,
+					})
+					.unwrap();
+				let copy = match &children[position] {
+					Node::Leaf(bytes) => Node::Leaf(bytes.clone()),
+					Node::Container(k, _) => Node::Container(
+						*k,
+						parse_nodes(&serialize(&children[position..=position])[8..]),
+					),
+				};
+				children.insert(position + 1, copy);
+				return;
+			}
+			duplicate_child(children, parent, kind);
+		}
+	}
+}
+
+/// 箱の版と旗の欄の旗を書き換える (版は残す)。
+fn set_flags(bytes: &mut [u8], flags: u32) {
+	let version = bytes[8];
+	bytes[8..12].copy_from_slice(&((u32::from(version) << 24) | flags).to_be_bytes());
+}
+
+/// 箱の大きさの欄を今の長さに直す。
+fn fix_size(bytes: &mut [u8]) {
+	let size = bytes.len() as u32;
+	bytes[0..4].copy_from_slice(&size.to_be_bytes());
+}
+
+/// 箱の旗を読む。
+fn flags_of(bytes: &[u8]) -> u32 {
+	u32::from_be_bytes(bytes[8..12].try_into().unwrap()) & 0x00FF_FFFF
+}
+
+/// 試験の断片の moof を書き換えた、想定の形から外れた断片と、断る理由。
+fn broken_fragment_variants() -> Vec<(Vec<u8>, &'static str)> {
+	let original = fixture_file("seg000.m4s");
+	let variant = |change: &dyn Fn(&mut Vec<Node>)| {
+		let mut nodes = parse_nodes(&original);
+		change(&mut nodes);
+		serialize(&nodes)
+	};
+	vec![
+		// traf を 2 つ
+		(
+			variant(&|nodes| duplicate_child(nodes, b"moof", b"traf")),
+			"expected one traf",
+		),
+		// trun を 2 つ
+		(
+			variant(&|nodes| duplicate_child(nodes, b"traf", b"trun")),
+			"expected one trun",
+		),
+		// trun の data_offset を外す
+		(
+			variant(&|nodes| {
+				edit_leaves(nodes, b"trun", &|bytes| {
+					let flags = flags_of(bytes);
+					set_flags(bytes, flags & !0x1);
+					bytes.drain(16..20);
+					fix_size(bytes);
+				})
+			}),
+			"data_offset missing",
+		),
+		// tfhd に base_data_offset を足す
+		(
+			variant(&|nodes| {
+				edit_leaves(nodes, b"tfhd", &|bytes| {
+					let flags = flags_of(bytes);
+					set_flags(bytes, flags | 0x1);
+					bytes.splice(16..16, [0u8; 8]);
+					fix_size(bytes);
+				})
+			}),
+			"base_data_offset present",
+		),
+		// トラックの番号を変える
+		(
+			variant(&|nodes| {
+				edit_leaves(nodes, b"tfhd", &|bytes| {
+					bytes[12..16].copy_from_slice(&2u32.to_be_bytes());
+				})
+			}),
+			"track id differs from init",
+		),
+		// サンプルの大きさの合計を mdat とずらす (最初のサンプルの大きさに 1 を足す)
+		(
+			variant(&|nodes| {
+				edit_leaves(nodes, b"trun", &|bytes| {
+					let size = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+					bytes[20..24].copy_from_slice(&(size + 1).to_be_bytes());
+				})
+			}),
+			"samples do not match mdat",
+		),
+	]
+}
+
+#[test]
+fn unexpected_fragment_shapes_are_rejected() {
+	let init = fixture_init();
+	// 書き換えの道具そのものは断片を壊さない
+	let original = fixture_file("seg000.m4s");
+	assert_eq!(serialize(&parse_nodes(&original)), original);
+	assert!(parse_fragment(&original, &init).is_ok());
+	// 試験の断片の moof を書き換えて: traf を 2 つ、trun を 2 つ、data_offset を外す、base_data_offset を足す、
+	// トラックの番号を変える、サンプルの大きさの合計を mdat とずらす。いずれも FragmentError::Unexpected
+	for (broken, reason) in broken_fragment_variants() {
+		assert_eq!(
+			parse_fragment(&broken, &init),
+			Err(FragmentError::Unexpected(reason))
+		);
+	}
+}
+
+#[test]
+fn fragment_header_reports_bytes_needed_until_mdat() {
+	let init = fixture_init();
+	let original = fixture_file("seg000.m4s");
+	let full = parse_fragment(&original, &init).unwrap();
+	// 足りない間は大きくなる値を返し、その分を渡せば最後に読める
+	let mut have = 1usize;
+	let mut rounds = 0;
+	let info = loop {
+		match parse_fragment(&original[..have], &init) {
+			Ok(info) => break info,
+			Err(FragmentError::NeedMore(need)) => {
+				assert!(need > have && need <= original.len());
+				have = need;
+			}
+			Err(other) => panic!("{other:?}"),
+		}
+		rounds += 1;
+		assert!(rounds < 16);
+	};
+	assert_eq!(info, full);
+	// mdat の見出しの終わりちょうどまでで足りる
+	assert_eq!(have as u64, full.payload_start);
+}
+
+#[test]
+fn init_with_other_shapes_is_rejected() {
+	let init = fixture_file("init.mp4");
+	// moov が無い (ftyp だけ)
+	assert!(matches!(
+		parse_init(&init[..28]),
+		Err(HlsError::UnexpectedShape(_))
+	));
+	// 途中で切れている
+	assert!(matches!(
+		parse_init(&init[..init.len() - 1]),
+		Err(HlsError::UnexpectedShape(_))
+	));
+}
+
+#[tokio::test]
+async fn index_build_respects_timeout_and_never_follows_redirects() {
+	let server = HlsServer::start_fixture(&fixture_path(), None).await;
+	server.redirect_segment(3, "https://evil.example/x");
+	assert!(matches!(
+		build_index(&client(), server.playlist(), &config(4096, 16)).await,
+		Err(HlsError::Http(s)) if s.is_redirection()
+	));
+	assert!(server
+		.requests()
+		.iter()
+		.all(|r| r.path.starts_with('/') && !r.path.contains("evil")));
+	server.set_delay(Duration::from_secs(30));
+	let mut slow = config(4096, 16);
+	slow.index_timeout_secs = 1;
+	assert_eq!(
+		build_index(&client(), server.playlist(), &slow)
+			.await
+			.unwrap_err(),
+		HlsError::Timeout
+	);
+}

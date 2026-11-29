@@ -841,6 +841,16 @@ fn soundcloud_config_defaults_and_bounds() {
 		("short_link_timeout_secs", "0"),
 		("segment_hosts", "[\"https://example.com\"]"),
 		("segment_hosts", "[\"\"]"),
+		("segment_hosts", "[\".\"]"),
+		("segment_hosts", "[\"..\"]"),
+		("segment_hosts", "[\"-\"]"),
+		("segment_hosts", "[\"-a.example.com\"]"),
+		("segment_hosts", "[\"a-.example.com\"]"),
+		("segment_hosts", "[\"A.com\"]"),
+		("segment_hosts", "[\".example.com\"]"),
+		("segment_hosts", "[\"example.com.\"]"),
+		("segment_hosts", "[\"a..com\"]"),
+		("segment_hosts", "[]"),
 	] {
 		assert!(
 			load_text(&with_key_in_section("[soundcloud]", key, bad)).is_err(),
@@ -852,6 +862,7 @@ fn soundcloud_config_defaults_and_bounds() {
 		("header_bytes", "65536"),
 		("index_concurrency", "64"),
 		("max_segments", "10000"),
+		("segment_hosts", "[\"a-1.example.com\", \"127.0.0.1\"]"),
 	] {
 		assert!(
 			load_text(&with_key_in_section("[soundcloud]", key, ok)).is_ok(),

@@ -874,9 +874,9 @@ impl Config {
 			&format!("1 以上 {MAX_SOUNDCLOUD_MAX_SEGMENTS} 以下"),
 		)?;
 		check(
-			s.segment_hosts.iter().all(|host| is_plain_host(host)),
+			!s.segment_hosts.is_empty() && s.segment_hosts.iter().all(|host| is_lowercase_hostname(host)),
 			"soundcloud.segment_hosts",
-			"ホスト名だけの文字列 (空、スキーム、パス、ポート、空白を含まない)",
+			"1 件以上の小文字のホスト名 (英小文字・数字・`-` でできた区切りを `.` でつないだもの。空の区切り、先頭と末尾の `.`、`-` で始まるか終わる区切りを含まない)",
 		)?;
 
 		let g = &self.gateway;
@@ -910,21 +910,28 @@ fn check_secs(value: u64, min: u64, key: &str) -> Result<(), ConfigError> {
 	)
 }
 
-/// ホスト名だけの文字列か判定する。
+/// 小文字のホスト名か判定する。
+///
+/// - `.` で区切った各部分が空でなく、英小文字・数字・`-` だけでできていて、`-` で始まりも終わりもしなければ true
+/// - URL のホストとの照合を小文字どうしの完全一致で行うため、大文字を拒む
 ///
 /// # 引数
 /// - `host`: 設定のホスト名
 ///
 /// # 戻り値
-/// 空でなく、ASCII の英数字・`.`・`-` だけなら true
+/// 小文字のホスト名なら true。空、`.`・`..`、先頭か末尾の `.`、`-` だけの部分、大文字、スキームやポートを含むなら false
 ///
 /// # 例
-/// `assert!(is_plain_host("playback.media-streaming.soundcloud.cloud"));`
-fn is_plain_host(host: &str) -> bool {
-	!host.is_empty()
-		&& host
-			.chars()
-			.all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+/// `assert!(is_lowercase_hostname("playback.media-streaming.soundcloud.cloud"));`
+fn is_lowercase_hostname(host: &str) -> bool {
+	host.split('.').all(|label| {
+		!label.is_empty()
+			&& !label.starts_with('-')
+			&& !label.ends_with('-')
+			&& label
+				.chars()
+				.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+	})
 }
 
 /// 条件が偽なら `ConfigError::Invalid` を返す。
