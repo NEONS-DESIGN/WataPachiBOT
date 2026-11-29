@@ -271,7 +271,7 @@ pub fn delete_search_by_video(c: &Connection, video_id: &VideoId) -> Result<usiz
 /// - `limit`: 呼び出し側が欲しい件数の上限
 ///
 /// # 戻り値
-/// 有効で、`limit` を満たすキャッシュ。要素は `limit` 件までに切る。
+/// 有効で、`limit` を満たすキャッシュ。要素は `limit` 件までしか読まない。
 /// 次の場合は None (呼び出し側が取り直す)。
 /// - 無い、期限切れ、取得時の上限が不明 (移行前の行)
 /// - 保存件数が `limit` に足りず、かつ全件を取得できたと言えない
@@ -299,11 +299,13 @@ pub fn get_playlist(
 	let Some((title, Some(fetch_limit))) = head else {
 		return Ok(None);
 	};
+	// 要素は limit 件までしか読まない (大きな一覧で使わない分まで読まないため)。
+	// 読んだ件数は min(保存件数, limit) になり、下の「足りないか」の判定は全件を読んだときと変わらない
 	let entries = c
 		.prepare_cached(
-			"SELECT video_id, title, duration_s FROM playlist_items WHERE url = ?1 ORDER BY idx",
+			"SELECT video_id, title, duration_s FROM playlist_items WHERE url = ?1 ORDER BY idx LIMIT ?2",
 		)?
-		.query_map([url], |r| {
+		.query_map(params![url, i64::from(limit)], |r| {
 			Ok(TrackMeta {
 				video_id: VideoId(r.get(0)?),
 				title: r.get(1)?,
@@ -317,8 +319,6 @@ pub fn get_playlist(
 	if stored < i64::from(limit) && stored >= fetch_limit {
 		return Ok(None);
 	}
-	let mut entries = entries;
-	entries.truncate(limit as usize);
 	Ok(Some(PlaylistMeta { title, entries }))
 }
 
