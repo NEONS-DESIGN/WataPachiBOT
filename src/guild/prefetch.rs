@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::audio::backend::TrackId;
-use crate::domain::{ResolveError, ResolvedStream, VideoId};
+use crate::domain::{ResolveError, ResolvedStream, TrackKey};
 
 /// `plan` が返す次の一手。
 #[derive(Debug, Default, PartialEq)]
@@ -17,7 +17,7 @@ pub(crate) struct PrefetchPlan {
 	/// `preload` で準備する曲 (キューの先頭)。
 	pub preload: Option<ResolvedStream>,
 	/// 次に解決する曲。返した時点で解決中として記録する。
-	pub resolve: Option<VideoId>,
+	pub resolve: Option<TrackKey>,
 }
 
 /// 先読みの状態。
@@ -26,17 +26,17 @@ pub(crate) struct Prefetcher {
 	/// 先読みする曲数。
 	depth: u32,
 	/// 解決済みのストリーム。キューの先頭から外れた曲は `plan` で捨てる。
-	resolved: HashMap<VideoId, ResolvedStream>,
+	resolved: HashMap<TrackKey, ResolvedStream>,
 	/// 先読みの解決に失敗した曲。再生するときに通常の優先度で解決し直す。
-	failed: HashSet<VideoId>,
+	failed: HashSet<TrackKey>,
 	/// 解決中の曲。同時に 1 曲まで。
-	in_flight: Option<VideoId>,
+	in_flight: Option<TrackKey>,
 	/// `preload` 済みの曲とその識別子、形式 (`format_id`)。
-	preloaded: Option<(VideoId, TrackId, String)>,
+	preloaded: Option<(TrackKey, TrackId, String)>,
 	/// `preload` に失敗した曲。同じ曲で繰り返さない。
-	preload_failed: Option<VideoId>,
+	preload_failed: Option<TrackKey>,
 	/// 先行の解決 (接続を待つ間に始めた、すぐ再生する曲の解決) の最中の曲。同時に 1 曲まで。
-	early: Option<VideoId>,
+	early: Option<TrackKey>,
 }
 
 impl Prefetcher {
@@ -89,25 +89,25 @@ impl Prefetcher {
 	/// prefetcher.stash(stream);
 	/// ```
 	pub fn stash(&mut self, stream: ResolvedStream) {
-		self.failed.remove(&stream.video_id);
-		self.resolved.insert(stream.video_id.clone(), stream);
+		self.failed.remove(&stream.key);
+		self.resolved.insert(stream.key.clone(), stream);
 	}
 
 	/// 再生を始める曲の解決結果を取り出す。
 	///
 	/// # 引数
-	/// - `video_id`: 再生を始める曲
+	/// - `key`: 再生を始める曲
 	///
 	/// # 戻り値
 	/// 解決済みならそのストリーム。無ければ None
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// if let Some(stream) = prefetcher.take_stream(&item.video_id) { ... }
+	/// if let Some(stream) = prefetcher.take_stream(&item.key) { ... }
 	/// ```
-	pub fn take_stream(&mut self, video_id: &VideoId) -> Option<ResolvedStream> {
-		self.failed.remove(video_id);
-		self.resolved.remove(video_id)
+	pub fn take_stream(&mut self, key: &TrackKey) -> Option<ResolvedStream> {
+		self.failed.remove(key);
+		self.resolved.remove(key)
 	}
 
 	/// 再生を始める曲が `preload` 済みなら、その識別子と形式を取り出す。
@@ -115,18 +115,18 @@ impl Prefetcher {
 	/// - 違う曲の `preload` は残す
 	///
 	/// # 引数
-	/// - `video_id`: 再生を始める曲
+	/// - `key`: 再生を始める曲
 	///
 	/// # 戻り値
 	/// `preload` 済みならその識別子と形式 (`format_id`)。無ければ None
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// if let Some((track, format_id)) = prefetcher.take_preloaded(&item.video_id) { ... }
+	/// if let Some((track, format_id)) = prefetcher.take_preloaded(&item.key) { ... }
 	/// ```
-	pub fn take_preloaded(&mut self, video_id: &VideoId) -> Option<(TrackId, String)> {
+	pub fn take_preloaded(&mut self, key: &TrackKey) -> Option<(TrackId, String)> {
 		match self.preloaded.take() {
-			Some((id, track, format_id)) if id == *video_id => Some((track, format_id)),
+			Some((id, track, format_id)) if id == *key => Some((track, format_id)),
 			other => {
 				self.preloaded = other;
 				None
@@ -149,7 +149,7 @@ impl Prefetcher {
 	/// ```ignore
 	/// if let Some(track) = prefetcher.take_stale_preload(upcoming.first()) { ... }
 	/// ```
-	pub fn take_stale_preload(&mut self, head: Option<&VideoId>) -> Option<TrackId> {
+	pub fn take_stale_preload(&mut self, head: Option<&TrackKey>) -> Option<TrackId> {
 		match &self.preloaded {
 			Some((id, track, _)) if Some(id) != head => {
 				let track = *track;
@@ -178,53 +178,53 @@ impl Prefetcher {
 	/// - すでに解決済み、または同じ曲の先行の解決の最中なら始めない
 	///
 	/// # 引数
-	/// - `video_id`: すぐ再生する曲
+	/// - `key`: すぐ再生する曲
 	///
 	/// # 戻り値
 	/// 始めるなら true (呼び出し側が解決を起動する)
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// if prefetcher.begin_early(&item.video_id) { /* 解決を起動する */ }
+	/// if prefetcher.begin_early(&item.key) { /* 解決を起動する */ }
 	/// ```
-	pub fn begin_early(&mut self, video_id: &VideoId) -> bool {
-		if self.resolved.contains_key(video_id) || self.early.as_ref() == Some(video_id) {
+	pub fn begin_early(&mut self, key: &TrackKey) -> bool {
+		if self.resolved.contains_key(key) || self.early.as_ref() == Some(key) {
 			return false;
 		}
-		self.early = Some(video_id.clone());
+		self.early = Some(key.clone());
 		true
 	}
 
 	/// 曲の先行の解決の最中か。再生を始めるときに、解決を重ねずに結果を待つかを決める。
 	///
 	/// # 引数
-	/// - `video_id`: 再生を始める曲
+	/// - `key`: 再生を始める曲
 	///
 	/// # 戻り値
 	/// 先行の解決の最中なら true
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// if prefetcher.is_early(&video_id) { return Next::Stay; }
+	/// if prefetcher.is_early(&key) { return Next::Stay; }
 	/// ```
-	pub fn is_early(&self, video_id: &VideoId) -> bool {
-		self.early.as_ref() == Some(video_id)
+	pub fn is_early(&self, key: &TrackKey) -> bool {
+		self.early.as_ref() == Some(key)
 	}
 
 	/// 解決結果が先行の解決のものなら、その記録を消して true を返す。
 	///
 	/// # 引数
-	/// - `video_id`: 解決した曲
+	/// - `key`: 解決した曲
 	///
 	/// # 戻り値
 	/// 先行の解決の結果なら true
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// let early = prefetcher.take_early(&video_id);
+	/// let early = prefetcher.take_early(&key);
 	/// ```
-	pub fn take_early(&mut self, video_id: &VideoId) -> bool {
-		let early = self.is_early(video_id);
+	pub fn take_early(&mut self, key: &TrackKey) -> bool {
+		let early = self.is_early(key);
 		if early {
 			self.early = None;
 		}
@@ -234,25 +234,25 @@ impl Prefetcher {
 	/// 先読みの解決結果を受け取る。
 	///
 	/// # 引数
-	/// - `video_id`: 解決した曲
+	/// - `key`: 解決した曲
 	/// - `result`: 解決結果
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// prefetcher.complete(video_id, result);
+	/// prefetcher.complete(key, result);
 	/// let plan = prefetcher.plan(&upcoming);
 	/// ```
-	pub fn complete(&mut self, video_id: VideoId, result: Result<ResolvedStream, ResolveError>) {
-		if self.in_flight.as_ref() == Some(&video_id) {
+	pub fn complete(&mut self, key: TrackKey, result: Result<ResolvedStream, ResolveError>) {
+		if self.in_flight.as_ref() == Some(&key) {
 			self.in_flight = None;
 		}
 		match result {
 			Ok(stream) => {
-				self.failed.remove(&video_id);
-				self.resolved.insert(video_id, stream);
+				self.failed.remove(&key);
+				self.resolved.insert(key, stream);
 			}
 			Err(_) => {
-				self.failed.insert(video_id);
+				self.failed.insert(key);
 			}
 		}
 	}
@@ -273,7 +273,7 @@ impl Prefetcher {
 	/// ```ignore
 	/// let plan = prefetcher.plan(&[next, after_next]);
 	/// ```
-	pub fn plan(&mut self, upcoming: &[VideoId]) -> PrefetchPlan {
+	pub fn plan(&mut self, upcoming: &[TrackKey]) -> PrefetchPlan {
 		self.resolved.retain(|id, _| upcoming.contains(id));
 		self.failed.retain(|id| upcoming.contains(id));
 		let preload = upcoming.first().and_then(|head| {
@@ -305,30 +305,30 @@ impl Prefetcher {
 	/// `preload` の成功を記録する。
 	///
 	/// # 引数
-	/// - `video_id`: 準備した曲
+	/// - `key`: 準備した曲
 	/// - `track`: バックエンドが割り当てた識別子
 	/// - `format_id`: 準備した形式 (曲の失敗の後の取り直しで同じ形式に固定するため)
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// prefetcher.mark_preloaded(video_id, track, stream.format_id.clone());
+	/// prefetcher.mark_preloaded(key, track, stream.format_id.clone());
 	/// ```
-	pub fn mark_preloaded(&mut self, video_id: VideoId, track: TrackId, format_id: String) {
-		self.preloaded = Some((video_id, track, format_id));
+	pub fn mark_preloaded(&mut self, key: TrackKey, track: TrackId, format_id: String) {
+		self.preloaded = Some((key, track, format_id));
 	}
 
 	/// `preload` の失敗、または準備しない曲 (ライブ配信、PipeInput の曲) を記録する。
 	/// 同じ曲では `preload` を求めなくなる。解決の結果は残す
 	///
 	/// # 引数
-	/// - `video_id`: 準備に失敗した、または準備しない曲
+	/// - `key`: 準備に失敗した、または準備しない曲
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// prefetcher.mark_preload_failed(video_id);
+	/// prefetcher.mark_preload_failed(key);
 	/// ```
-	pub fn mark_preload_failed(&mut self, video_id: VideoId) {
-		self.preload_failed = Some(video_id);
+	pub fn mark_preload_failed(&mut self, key: TrackKey) {
+		self.preload_failed = Some(key);
 	}
 
 	/// すべて捨てる (退出したとき)。
@@ -351,13 +351,13 @@ mod tests {
 	/// 試験で `preload` した形式。
 	const FORMAT: &str = "251";
 
-	fn id(c: char) -> VideoId {
-		VideoId(c.to_string().repeat(11))
+	fn id(c: char) -> TrackKey {
+		TrackKey(c.to_string().repeat(11))
 	}
 
 	fn stream(c: char) -> ResolvedStream {
 		ResolvedStream {
-			video_id: id(c),
+			key: id(c),
 			title: c.to_string(),
 			duration_s: None,
 			url: String::new(),

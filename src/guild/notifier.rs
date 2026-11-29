@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 
-use crate::domain::{ChannelId, GuildId, MessageId, UserId, VideoId};
+use crate::domain::{ChannelId, GuildId, MessageId, TrackKey, UserId};
 
 /// 利用者へ送る通知。文面は `messages/*.toml` のキーで指し、本文への差し込みを `args` に持つ。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,7 +85,7 @@ pub struct PlaylistCard {
 	/// プレイリストの URL (`?p` で受け取って組み立て直したもの)
 	pub url: String,
 	/// 1 曲目の動画。画像に使う。無ければ画像を付けない
-	pub first_video: Option<VideoId>,
+	pub first_video: Option<TrackKey>,
 	pub added: u32,
 	/// キューの上限のため足さなかった曲数
 	pub rejected: u32,
@@ -96,7 +96,7 @@ pub struct PlaylistCard {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackCard {
 	pub guild: GuildId,
-	pub video_id: VideoId,
+	pub key: TrackKey,
 	pub title: String,
 	pub duration_s: Option<u32>,
 	pub requester: UserId,

@@ -20,7 +20,7 @@ use fake_notifier::Logged::{Edited, Sent};
 use watapachi_bot::audio::backend::{AudioError, AudioEvent, PlayRequest};
 use watapachi_bot::db::queue::NewQueueItem;
 use watapachi_bot::db::settings;
-use watapachi_bot::domain::{ChannelId, GuildId, Priority, ResolveError, UserId, VideoId};
+use watapachi_bot::domain::{ChannelId, GuildId, Priority, ResolveError, TrackKey, UserId};
 use watapachi_bot::guild::message::{
 	GuildCommand, GuildMessage, LookupKind, QueryResult, TickKind,
 };
@@ -64,7 +64,7 @@ async fn play_url_connects_and_starts() {
 
 	let states = env.playback();
 	assert_eq!(states.len(), 1);
-	assert_eq!(states[0].item.video_id, a);
+	assert_eq!(states[0].item.key, a);
 	assert_eq!(states[0].item.requester_id, UserId::new(USER));
 	assert_eq!(
 		(states[0].voice_channel_id, states[0].text_channel_id),
@@ -132,12 +132,12 @@ async fn play_while_playing_queues_and_notifies() {
 	let Some(Card::Queued(card)) = card else {
 		panic!("追加のカードが無い: {card:?}");
 	};
-	assert_eq!(card.video_id, b);
+	assert_eq!(card.key, b);
 	assert_eq!(card.waiting, 1);
 	assert_eq!(card.requester, UserId::new(USER));
 	assert_eq!(card.guild, GuildId::new(GUILD));
 	assert_eq!(plays(&env.audio), vec![expected_request(&env, &a)]);
-	assert_eq!(env.playback()[0].item.video_id, a);
+	assert_eq!(env.playback()[0].item.key, a);
 }
 
 #[tokio::test]
@@ -163,7 +163,7 @@ async fn playlist_starts_first_and_queues_rest() {
 		env.resolver.playlist_calls(),
 		vec![(PLAYLIST_URL.to_string(), env.config.defaults.playlist_limit)]
 	);
-	assert_eq!(env.playback()[0].item.video_id, a);
+	assert_eq!(env.playback()[0].item.key, a);
 }
 
 #[tokio::test]
@@ -171,8 +171,8 @@ async fn playlist_over_limit_reports_rejected_count() {
 	let env = Env::new();
 	env.write(|c| settings::set_queue_limit(c, guild(), 3))
 		.await;
-	let ids: Vec<VideoId> = "abcde".chars().map(vid).collect();
-	let refs: Vec<&VideoId> = ids.iter().collect();
+	let ids: Vec<TrackKey> = "abcde".chars().map(vid).collect();
+	let refs: Vec<&TrackKey> = ids.iter().collect();
 	env.set_playlist(&refs);
 
 	env.play(PLAYLIST_URL);
@@ -191,7 +191,7 @@ async fn playlist_over_limit_reports_rejected_count() {
 	);
 	assert!(!env.has_notice("play.playlist_queued"));
 	assert_eq!(env.queue_ids(), vec![ids[1].clone(), ids[2].clone()]);
-	assert_eq!(env.playback()[0].item.video_id, ids[0]);
+	assert_eq!(env.playback()[0].item.key, ids[0]);
 	let card = env
 		.notices()
 		.into_iter()
@@ -250,7 +250,7 @@ async fn track_end_starts_next_from_queue() {
 		env.notice_args("play.now_playing"),
 		Some(vec![("title", title(&b))])
 	);
-	assert_eq!(env.playback()[0].item.video_id, b);
+	assert_eq!(env.playback()[0].item.key, b);
 	assert_eq!(env.queue_ids(), vec![c]);
 	assert!(!disconnected(&env.audio));
 }
@@ -326,7 +326,7 @@ async fn finished_track_is_recorded_in_history() {
 	assert_eq!(
 		history[0].item,
 		NewQueueItem {
-			video_id: a.clone(),
+			key: a.clone(),
 			title: title(&a),
 			duration_s: Some(10),
 			requester_id: UserId::new(USER),
@@ -348,7 +348,7 @@ async fn loop_appends_finished_track_to_tail() {
 	wait_until("2 曲目の再生", || started(&env.audio, &b)).await;
 
 	assert_eq!(env.queue_ids(), vec![a.clone()]);
-	assert_eq!(env.playback()[0].item.video_id, b);
+	assert_eq!(env.playback()[0].item.key, b);
 	assert_eq!(env.history().len(), 1);
 	assert!(!disconnected(&env.audio));
 }
@@ -383,9 +383,9 @@ async fn prefetch_result_starts_waiting_track_once() {
 	env.resolver.release(&b);
 	wait_until("2 曲目の再生", || started(&env.audio, &b)).await;
 	env.barrier().await;
-	let played: Vec<VideoId> = plays(&env.audio)
+	let played: Vec<TrackKey> = plays(&env.audio)
 		.into_iter()
-		.map(|request| request.video_id)
+		.map(|request| request.key)
 		.collect();
 	assert_eq!(played, vec![a, b]);
 }
@@ -464,7 +464,7 @@ async fn next_track_is_preloaded() {
 		env.notice_args("play.now_playing"),
 		Some(vec![("title", title(&b))])
 	);
-	assert_eq!(env.playback()[0].item.video_id, b);
+	assert_eq!(env.playback()[0].item.key, b);
 }
 
 /// PipeInput で再生する次の曲 (https 以外の配信) は準備 (`preload`) せず、解決の結果だけを持って再生に使うこと。
@@ -494,7 +494,7 @@ async fn pipe_track_is_not_preloaded_but_reuses_resolve() {
 	wait_until("2 曲目の再生", || started(&env.audio, &b)).await;
 	env.barrier().await;
 	let expected = PlayRequest {
-		video_id: b.clone(),
+		key: b.clone(),
 		stream: Some(hls),
 		use_pipe: true,
 		..expected_request(&env, &b)
@@ -525,7 +525,7 @@ async fn stale_resolve_result_is_ignored() {
 	env.handle()
 		.try_send(GuildMessage::Resolved {
 			generation: 0,
-			video_id: a.clone(),
+			key: a.clone(),
 			result: Ok(stale.clone()),
 		})
 		.unwrap();
@@ -541,7 +541,7 @@ async fn stale_resolve_result_is_ignored() {
 		env.handle()
 			.try_send(GuildMessage::Resolved {
 				generation,
-				video_id: a.clone(),
+				key: a.clone(),
 				result: Ok(stale.clone()),
 			})
 			.unwrap();
@@ -701,7 +701,7 @@ const FIRST_SESSION: u64 = 1;
 /// 最初のセッションを接続の失敗で終わらせる。
 /// - `first` の問い合わせは保留したままにする (接続の失敗で止められ、自然には届かない)
 /// - 前のセッションの結果は、試験側から `FIRST_SESSION` を付けて送り込んで再現する
-async fn fail_first_session(env: &Env, first: &VideoId) {
+async fn fail_first_session(env: &Env, first: &TrackKey) {
 	env.resolver.hold(first);
 	env.audio.fail_next(AudioOp::Connect, AudioError::Timeout);
 	env.play(&watch_url(first));
@@ -721,7 +721,7 @@ fn connects(audio: &FakeAudio) -> usize {
 }
 
 /// 2 回目の `?p` を、問い合わせを保留して送る。接続の完了まで処理させる。
-async fn start_second_session(env: &Env, second: &VideoId) {
+async fn start_second_session(env: &Env, second: &TrackKey) {
 	env.resolver.hold(second);
 	env.play(&watch_url(second));
 	wait_until("2 回目の接続と問い合わせ", || {
@@ -818,7 +818,7 @@ async fn stale_prefetch_result_from_previous_session_is_ignored() {
 	env.handle()
 		.try_send(GuildMessage::Prefetched {
 			session: FIRST_SESSION,
-			video_id: b.clone(),
+			key: b.clone(),
 			result: Err(ResolveError::Timeout),
 		})
 		.unwrap();
@@ -866,7 +866,7 @@ async fn preparing_message_is_replaced_by_now_playing() {
 		panic!("再生中のカードが無い");
 	};
 	assert_eq!(card.waiting, 0);
-	assert_eq!(card.video_id, a);
+	assert_eq!(card.key, a);
 	assert_eq!(card.title, title(&a));
 	assert_eq!(card.requester, UserId::new(USER));
 }
@@ -1023,7 +1023,7 @@ async fn now_playing_sent_once_per_track() {
 }
 
 /// ライブ配信の解決結果を返す。
-fn live_stream(id: &VideoId) -> watapachi_bot::domain::ResolvedStream {
+fn live_stream(id: &TrackKey) -> watapachi_bot::domain::ResolvedStream {
 	let mut live = stream(id);
 	live.is_live = true;
 	live
@@ -1084,9 +1084,7 @@ async fn live_track_is_not_preloaded_and_is_skipped_when_reached() {
 	})
 	.await;
 	settle().await;
-	assert!(preloads(&env.audio)
-		.iter()
-		.all(|request| request.video_id != b));
+	assert!(preloads(&env.audio).iter().all(|request| request.key != b));
 
 	end_track(&env, &a).await;
 	wait_until("3 曲目の再生", || started(&env.audio, &c)).await;
@@ -1126,13 +1124,13 @@ async fn loop_with_single_track_replays_it() {
 	env.barrier().await;
 	end_track(&env, &a).await;
 	wait_until("2 回目の再生", || {
-		plays(&env.audio).iter().filter(|r| r.video_id == a).count() == 2
+		plays(&env.audio).iter().filter(|r| r.key == a).count() == 2
 	})
 	.await;
 	env.barrier().await;
 
 	assert!(env.queue_ids().is_empty());
-	assert_eq!(env.playback()[0].item.video_id, a);
+	assert_eq!(env.playback()[0].item.key, a);
 	assert_eq!(env.history().len(), 1);
 	assert!(!disconnected(&env.audio));
 }
@@ -1161,5 +1159,5 @@ async fn history_failure_does_not_stop_next_track() {
 
 	assert!(env.history().is_empty());
 	assert!(env.queue_ids().is_empty());
-	assert_eq!(env.playback()[0].item.video_id, b);
+	assert_eq!(env.playback()[0].item.key, b);
 }

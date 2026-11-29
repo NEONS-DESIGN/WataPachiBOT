@@ -24,7 +24,7 @@ use watapachi_bot::db::playback::{self, PlaybackState};
 use watapachi_bot::db::queue;
 use watapachi_bot::db::{Database, DbError};
 use watapachi_bot::domain::{
-	ChannelId, GuildId, PlaylistMeta, ResolvedStream, TrackMeta, UserId, VideoId,
+	ChannelId, GuildId, PlaylistMeta, ResolvedStream, TrackKey, TrackMeta, UserId,
 };
 use watapachi_bot::guild::message::{CommandContext, GuildCommand, GuildMessage};
 use watapachi_bot::guild::notifier::Notice;
@@ -55,21 +55,21 @@ pub fn voice() -> ChannelId {
 }
 
 /// 同じ文字を 11 個並べた動画 ID。
-pub fn vid(c: char) -> VideoId {
-	VideoId(c.to_string().repeat(11))
+pub fn vid(c: char) -> TrackKey {
+	TrackKey(c.to_string().repeat(11))
 }
 
-pub fn watch_url(id: &VideoId) -> String {
+pub fn watch_url(id: &TrackKey) -> String {
 	format!("https://www.youtube.com/watch?v={}", id.0)
 }
 
-pub fn title(id: &VideoId) -> String {
+pub fn title(id: &TrackKey) -> String {
 	format!("title-{}", id.0)
 }
 
-pub fn stream(id: &VideoId) -> ResolvedStream {
+pub fn stream(id: &TrackKey) -> ResolvedStream {
 	ResolvedStream {
-		video_id: id.clone(),
+		key: id.clone(),
 		title: title(id),
 		duration_s: Some(10),
 		url: "http://localhost/audio".to_string(),
@@ -83,9 +83,9 @@ pub fn stream(id: &VideoId) -> ResolvedStream {
 	}
 }
 
-pub fn meta(id: &VideoId) -> TrackMeta {
+pub fn meta(id: &TrackKey) -> TrackMeta {
 	TrackMeta {
-		video_id: id.clone(),
+		key: id.clone(),
 		title: title(id),
 		duration_s: Some(10),
 		thumbnail: None,
@@ -264,14 +264,14 @@ impl Env {
 	}
 
 	/// 動画ごとに解決の結果 (成功) を指定する。
-	pub fn set_videos(&self, ids: &[&VideoId]) {
+	pub fn set_videos(&self, ids: &[&TrackKey]) {
 		for id in ids {
 			self.resolver.set_result(id, Ok(stream(id)));
 		}
 	}
 
 	/// `PLAYLIST_URL` のプレイリストを指定する。各曲の解決も成功にする。
-	pub fn set_playlist(&self, ids: &[&VideoId]) {
+	pub fn set_playlist(&self, ids: &[&TrackKey]) {
 		self.set_videos(ids);
 		self.resolver.set_playlist(
 			PLAYLIST_URL,
@@ -292,11 +292,11 @@ impl Env {
 		Connection::open_with_flags(&self.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
 	}
 
-	pub fn queue_ids(&self) -> Vec<VideoId> {
+	pub fn queue_ids(&self) -> Vec<TrackKey> {
 		queue::list(&self.conn(), guild(), 0, 100)
 			.unwrap()
 			.into_iter()
-			.map(|q| q.item.video_id)
+			.map(|q| q.item.key)
 			.collect()
 	}
 
@@ -403,13 +403,13 @@ pub fn preloads(audio: &FakeAudio) -> Vec<PlayRequest> {
 }
 
 /// 動画に割り当てられた最後の `TrackId`。偽実装は `play` と `preload` の順に 1 から払い出す。
-pub fn track_for(audio: &FakeAudio, id: &VideoId) -> Option<TrackId> {
+pub fn track_for(audio: &FakeAudio, id: &TrackKey) -> Option<TrackId> {
 	let mut found = None;
 	let mut next = 0;
 	for call in audio.calls() {
 		if let AudioCall::Play(request) | AudioCall::Preload(request) = call {
 			next += 1;
-			if request.video_id == *id {
+			if request.key == *id {
 				found = Some(TrackId(next));
 			}
 		}
@@ -418,10 +418,10 @@ pub fn track_for(audio: &FakeAudio, id: &VideoId) -> Option<TrackId> {
 }
 
 /// 動画の再生が始まったか (`play`、または準備済みの曲の `start_preloaded`)。
-pub fn started(audio: &FakeAudio, id: &VideoId) -> bool {
+pub fn started(audio: &FakeAudio, id: &TrackKey) -> bool {
 	let track = track_for(audio, id);
 	audio.calls().into_iter().any(|call| match call {
-		AudioCall::Play(request) => request.video_id == *id,
+		AudioCall::Play(request) => request.key == *id,
 		AudioCall::StartPreloaded(t) => Some(t) == track,
 		_ => false,
 	})
@@ -432,14 +432,14 @@ pub fn disconnected(audio: &FakeAudio) -> bool {
 }
 
 /// 曲の終了を音声バックエンドから知らせる。
-pub async fn end_track(env: &Env, id: &VideoId) {
+pub async fn end_track(env: &Env, id: &TrackKey) {
 	let track = track_for(&env.audio, id).unwrap();
 	env.audio.emit(AudioEvent::TrackEnded { track }).await;
 }
 
-pub fn expected_request(env: &Env, id: &VideoId) -> PlayRequest {
+pub fn expected_request(env: &Env, id: &TrackKey) -> PlayRequest {
 	PlayRequest {
-		video_id: id.clone(),
+		key: id.clone(),
 		stream: Some(stream(id)),
 		start_at: Duration::ZERO,
 		volume: env.config.defaults.volume,

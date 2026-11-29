@@ -2,11 +2,15 @@
 //! - 他モジュールへの依存を持たない（twilight-model の ID 型と tokio の Instant のみ使う）
 //! - ワーカーのプロトコルで受け渡す型は serde の Serialize / Deserialize を実装する
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use twilight_model::id::marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker};
+use twilight_model::id::marker::{
+	AttachmentMarker, ChannelMarker, GuildMarker, MessageMarker, UserMarker,
+};
 use twilight_model::id::Id;
+use url::Url;
 
 /// サーバー ID。
 pub type GuildId = Id<GuildMarker>;
@@ -17,14 +21,175 @@ pub type UserId = Id<UserMarker>;
 /// メッセージ ID。
 pub type MessageId = Id<MessageMarker>;
 
-/// YouTube の動画 ID（11 文字の文字列）。
+/// YouTube の動画 ID の長さ。
+const VIDEO_ID_LEN: usize = 11;
+/// 添付ファイルの識別子の接頭辞。
+pub const ATTACHMENT_KEY_PREFIX: &str = "discord:";
+/// 添付ファイルの識別子で、チャンネル・メッセージ・添付を区切る文字。
+const ATTACHMENT_KEY_SEPARATOR: char = '/';
+/// Bandcamp のホストの末尾。
+const BANDCAMP_HOST_SUFFIX: &str = ".bandcamp.com";
+/// Bandcamp の曲のページのパスの先頭。
+const BANDCAMP_TRACK_PATH_PREFIX: &str = "/track/";
+
+/// 曲の識別子。形で音源の種類が決まる。
+///
+/// - YouTube: 動画 ID (`[A-Za-z0-9_-]` の 11 文字)
+/// - Bandcamp: 曲のページの URL
+/// - 添付: `discord:<チャンネル>/<メッセージ>/<添付>`
+/// - 直リンク: 音声ファイルの URL
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct VideoId(pub String);
+pub struct TrackKey(pub String);
+
+/// 音源の種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TrackKind {
+	YouTube,
+	Bandcamp,
+	Attachment,
+	Direct,
+}
+
+/// 添付ファイルの識別子を分けた中身。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachmentParts {
+	pub channel: ChannelId,
+	pub message: MessageId,
+	pub attachment: Id<AttachmentMarker>,
+}
+
+impl TrackKey {
+	/// 識別子の形から音源の種類を決める。
+	///
+	/// - 動画 ID の形なら YouTube
+	/// - `discord:` で始まれば添付
+	/// - ホストが `.bandcamp.com` で終わり、パスが `/track/` で始まる URL なら Bandcamp
+	/// - それ以外は直リンク
+	///
+	/// # 戻り値
+	/// 音源の種類
+	///
+	/// # 例
+	/// `assert_eq!(TrackKey("dQw4w9WgXcQ".into()).kind(), TrackKind::YouTube);`
+	pub fn kind(&self) -> TrackKind {
+		if is_video_id(&self.0) {
+			return TrackKind::YouTube;
+		}
+		if self.0.starts_with(ATTACHMENT_KEY_PREFIX) {
+			return TrackKind::Attachment;
+		}
+		if let Ok(url) = Url::parse(&self.0) {
+			let host_matches = url
+				.host_str()
+				.is_some_and(|host| host.to_ascii_lowercase().ends_with(BANDCAMP_HOST_SUFFIX));
+			if host_matches && url.path().starts_with(BANDCAMP_TRACK_PATH_PREFIX) {
+				return TrackKind::Bandcamp;
+			}
+		}
+		TrackKind::Direct
+	}
+
+	/// 添付ファイルの識別子を作る。
+	///
+	/// # 引数
+	/// - `channel`: 添付のあるチャンネル
+	/// - `message`: 添付のあるメッセージ
+	/// - `attachment`: 添付の ID
+	///
+	/// # 戻り値
+	/// `discord:<チャンネル>/<メッセージ>/<添付>` の識別子
+	///
+	/// # 例
+	/// `let key = TrackKey::attachment(Id::new(10), Id::new(20), Id::new(30));`
+	pub fn attachment(
+		channel: ChannelId,
+		message: MessageId,
+		attachment: Id<AttachmentMarker>,
+	) -> Self {
+		Self(format!(
+			"{ATTACHMENT_KEY_PREFIX}{channel}{ATTACHMENT_KEY_SEPARATOR}{message}{ATTACHMENT_KEY_SEPARATOR}{attachment}"
+		))
+	}
+
+	/// 添付ファイルの識別子を ID に分ける。
+	///
+	/// # 戻り値
+	/// 添付の識別子で 3 つの ID が数として読めれば `Some`。それ以外は `None`
+	///
+	/// # 例
+	/// `let parts = TrackKey("discord:1/2/3".into()).attachment_parts();`
+	pub fn attachment_parts(&self) -> Option<AttachmentParts> {
+		let rest = self.0.strip_prefix(ATTACHMENT_KEY_PREFIX)?;
+		let mut fields = rest.split(ATTACHMENT_KEY_SEPARATOR);
+		let channel = fields
+			.next()?
+			.parse::<u64>()
+			.ok()
+			.and_then(Id::new_checked)?;
+		let message = fields
+			.next()?
+			.parse::<u64>()
+			.ok()
+			.and_then(Id::new_checked)?;
+		let attachment = fields
+			.next()?
+			.parse::<u64>()
+			.ok()
+			.and_then(Id::new_checked)?;
+		if fields.next().is_some() {
+			return None;
+		}
+		Some(AttachmentParts {
+			channel,
+			message,
+			attachment,
+		})
+	}
+
+	/// ログに出す名前を返す。
+	///
+	/// 直リンクと Bandcamp の URL は、署名などを含みうるクエリと断片を落とす。
+	/// 解釈できない文字列や、YouTube・添付の識別子はそのまま返す。
+	///
+	/// # 例
+	/// `tracing::info!(key = %key.log_label(), "解決します");`
+	pub fn log_label(&self) -> Cow<'_, str> {
+		match self.kind() {
+			TrackKind::Direct | TrackKind::Bandcamp => match Url::parse(&self.0) {
+				Ok(mut url) => {
+					url.set_query(None);
+					url.set_fragment(None);
+					Cow::Owned(url.to_string())
+				}
+				Err(_) => Cow::Borrowed(&self.0),
+			},
+			TrackKind::YouTube | TrackKind::Attachment => Cow::Borrowed(&self.0),
+		}
+	}
+}
+
+/// 動画 ID の形 (`[A-Za-z0-9_-]` の 11 文字) か。
+///
+/// # 引数
+/// - `text`: 調べる文字列
+///
+/// # 戻り値
+/// 動画 ID の形なら true
+///
+/// # 例
+/// `assert!(is_video_id("dQw4w9WgXcQ"));`
+pub fn is_video_id(text: &str) -> bool {
+	text.len() == VIDEO_ID_LEN
+		&& text
+			.bytes()
+			.all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
 
 /// 動画 1 件の軽量な情報（検索結果、プレイリストの要素）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackMeta {
-	pub video_id: VideoId,
+	#[serde(rename = "video_id")]
+	pub key: TrackKey,
 	pub title: String,
 	pub duration_s: Option<u32>,
 	pub thumbnail: Option<String>,
@@ -46,7 +211,8 @@ pub struct PlaylistMeta {
 /// - `http_headers` はチャンク取得時にそのまま付ける
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedStream {
-	pub video_id: VideoId,
+	#[serde(rename = "video_id")]
+	pub key: TrackKey,
 	pub title: String,
 	pub duration_s: Option<u32>,
 	pub url: String,

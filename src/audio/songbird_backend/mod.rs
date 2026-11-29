@@ -167,9 +167,7 @@ impl InputFactory {
 	/// `let built = inputs.build(&request)?;`
 	pub fn build(&self, request: &PlayRequest) -> Result<BuiltInput, AudioError> {
 		if request.use_pipe {
-			let url = self
-				.watch_url
-				.replace(VIDEO_ID_PLACEHOLDER, &request.video_id.0);
+			let url = self.watch_url.replace(VIDEO_ID_PLACEHOLDER, &request.key.0);
 			let pipe = PipeInput::spawn(&self.pipe.load(), &url, &self.job)?;
 			let failure = pipe.failure();
 			let cancel = InputCancel::Pipe(pipe.cancel_handle());
@@ -184,7 +182,7 @@ impl InputFactory {
 		let Some(stream) = request.stream.clone() else {
 			return Err(AudioError::Failed(format!(
 				"解決結果が無いため再生できません: {}",
-				request.video_id.0
+				request.key.0
 			)));
 		};
 		let chunked = ChunkedRequest::new(

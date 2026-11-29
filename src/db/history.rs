@@ -6,7 +6,7 @@ use rusqlite::{params, Connection};
 
 use super::queue::NewQueueItem;
 use super::{id_from_sql, DbError};
-use crate::domain::{GuildId, VideoId};
+use crate::domain::{GuildId, TrackKey};
 
 /// 履歴の 1 件。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +37,7 @@ pub fn record(
 	)?
 	.execute(params![
 		guild.get() as i64,
-		item.video_id.0,
+		item.key.0,
 		item.title,
 		item.duration_s,
 		item.requester_id.get() as i64,
@@ -68,7 +68,7 @@ pub fn list(
 		.query_map(params![guild.get() as i64, limit, offset], |r| {
 			Ok(HistoryEntry {
 				item: NewQueueItem {
-					video_id: VideoId(r.get(0)?),
+					key: TrackKey(r.get(0)?),
 					title: r.get(1)?,
 					duration_s: r.get(2)?,
 					requester_id: id_from_sql(r.get(3)?)?,

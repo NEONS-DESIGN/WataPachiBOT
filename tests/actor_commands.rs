@@ -19,7 +19,7 @@ use fake_audio::{AudioCall, AudioOp, FakeAudio};
 use watapachi_bot::audio::access::{AccessVerdict, Denial, VoicePermission};
 use watapachi_bot::audio::backend::{AudioError, AudioEvent, DisconnectKind, TrackId};
 use watapachi_bot::db::settings::{self, GuildSettings};
-use watapachi_bot::domain::{ChannelId, Priority, ResolveError, ResolveErrorCode, VideoId};
+use watapachi_bot::domain::{ChannelId, Priority, ResolveError, ResolveErrorCode, TrackKey};
 use watapachi_bot::guild::message::{ClearRange, GuildCommand, GuildMessage};
 use watapachi_bot::guild::registry::{GuildRegistry, SendError};
 
@@ -67,7 +67,7 @@ fn alone_timeout(env: &Env) -> Duration {
 }
 
 /// 動画 URL の `?p` で 1 曲を再生し、再生の開始まで処理させる。
-async fn play_one(env: &Env, id: &VideoId) {
+async fn play_one(env: &Env, id: &TrackKey) {
 	env.set_videos(&[id]);
 	env.play(&watch_url(id));
 	wait_until("再生の開始", || started(&env.audio, id)).await;
@@ -75,7 +75,7 @@ async fn play_one(env: &Env, id: &VideoId) {
 }
 
 /// プレイリストで再生を始め、1 曲目の再生と残りの追加まで処理させる。
-async fn start_playlist(env: &Env, ids: &[&VideoId]) {
+async fn start_playlist(env: &Env, ids: &[&TrackKey]) {
 	env.set_playlist(ids);
 	env.play(PLAYLIST_URL);
 	wait_until("1 曲目の再生", || started(&env.audio, ids[0])).await;
@@ -87,9 +87,9 @@ async fn start_playlist(env: &Env, ids: &[&VideoId]) {
 }
 
 /// 指定の曲が `preload` で準備されるまで待ち、その識別子を返す。
-async fn wait_preloaded(env: &Env, id: &VideoId) -> TrackId {
+async fn wait_preloaded(env: &Env, id: &TrackKey) -> TrackId {
 	wait_until("次の曲の準備", || {
-		preloads(&env.audio).iter().any(|r| r.video_id == *id)
+		preloads(&env.audio).iter().any(|r| r.key == *id)
 	})
 	.await;
 	env.barrier().await;
@@ -127,7 +127,7 @@ async fn pause_and_resume_update_state() {
 	env.barrier().await;
 	assert_eq!(count_calls(&env.audio, |c| *c == AudioCall::Resume), 1);
 	assert!(env.notices().iter().all(|(channel, _)| *channel == text()));
-	assert_eq!(env.playback()[0].item.video_id, a);
+	assert_eq!(env.playback()[0].item.key, a);
 	assert!(!disconnected(&env.audio));
 }
 
@@ -192,16 +192,16 @@ async fn skip_starts_next() {
 		env.notice_args("play.now_playing"),
 		Some(vec![("title", title(&b))])
 	);
-	assert_eq!(env.playback()[0].item.video_id, b);
+	assert_eq!(env.playback()[0].item.key, b);
 	assert_eq!(env.queue_ids(), vec![c.clone()]);
 	let history = env.history();
 	assert_eq!(history.len(), 1);
-	assert_eq!(history[0].item.video_id, a);
+	assert_eq!(history[0].item.key, a);
 
 	// 止めた曲の終了が遅れて届いても、次の曲へは進まない
 	end_track(&env, &a).await;
 	env.barrier().await;
-	assert_eq!(env.playback()[0].item.video_id, b);
+	assert_eq!(env.playback()[0].item.key, b);
 	assert_eq!(env.queue_ids(), vec![c.clone()]);
 	assert!(!started(&env.audio, &c));
 }
@@ -283,7 +283,7 @@ async fn skip_during_resolve_cancels_it() {
 		env.notice_args("control.skipped"),
 		Some(vec![("title", title(&a))])
 	);
-	assert_eq!(env.playback()[0].item.video_id, b);
+	assert_eq!(env.playback()[0].item.key, b);
 	assert!(env.history().is_empty());
 	assert!(env.queue_ids().is_empty());
 }
@@ -434,7 +434,7 @@ async fn replay_creates_new_track_from_start() {
 			(a.clone(), Priority::Interactive)
 		]
 	);
-	assert_eq!(env.playback()[0].item.video_id, a);
+	assert_eq!(env.playback()[0].item.key, a);
 	assert!(env.history().is_empty());
 
 	// 止めた曲の終了は無視し、作り直した曲の終了で次へ進む (キューが空なので退出する)
@@ -477,7 +477,7 @@ async fn play_now_moves_current_to_next() {
 		.audio
 		.calls()
 		.iter()
-		.position(|call| matches!(call, AudioCall::Play(r) if r.video_id == c))
+		.position(|call| matches!(call, AudioCall::Play(r) if r.key == c))
 		.unwrap();
 	assert!(stop < play_c);
 	assert_eq!(
@@ -489,7 +489,7 @@ async fn play_now_moves_current_to_next() {
 		Some(vec![("title", title(&c))])
 	);
 	assert_eq!(env.queue_ids(), vec![a.clone(), b.clone()]);
-	assert_eq!(env.playback()[0].item.video_id, c);
+	assert_eq!(env.playback()[0].item.key, c);
 	assert!(env.history().is_empty());
 
 	// 次の曲でなくなった準備済みの曲は捨てる
@@ -522,14 +522,14 @@ async fn play_now_out_of_range_notifies_error() {
 	assert_eq!(plays(&env.audio), vec![expected_request(&env, &a)]);
 	assert_eq!(stops(&env.audio), 0);
 	assert_eq!(env.queue_ids(), vec![b]);
-	assert_eq!(env.playback()[0].item.video_id, a);
+	assert_eq!(env.playback()[0].item.key, a);
 }
 
 #[tokio::test]
 async fn clear_variants_remove_expected_items() {
 	let env = Env::new();
-	let ids: Vec<VideoId> = "abcdefg".chars().map(vid).collect();
-	let refs: Vec<&VideoId> = ids.iter().collect();
+	let ids: Vec<TrackKey> = "abcdefg".chars().map(vid).collect();
+	let refs: Vec<&TrackKey> = ids.iter().collect();
 	start_playlist(&env, &refs).await;
 	let track_b = wait_preloaded(&env, &ids[1]).await;
 	assert_eq!(env.queue_ids(), ids[1..].to_vec());
@@ -602,15 +602,15 @@ async fn clear_variants_remove_expected_items() {
 
 	// 今の曲は消さず、止めない
 	assert_eq!(stops(&env.audio), 0);
-	assert_eq!(env.playback()[0].item.video_id, ids[0]);
+	assert_eq!(env.playback()[0].item.key, ids[0]);
 	assert!(!disconnected(&env.audio));
 }
 
 #[tokio::test]
 async fn shuffle_keeps_current_track() {
 	let env = Env::new();
-	let ids: Vec<VideoId> = "abcdefghij".chars().map(vid).collect();
-	let refs: Vec<&VideoId> = ids.iter().collect();
+	let ids: Vec<TrackKey> = "abcdefghij".chars().map(vid).collect();
+	let refs: Vec<&TrackKey> = ids.iter().collect();
 	start_playlist(&env, &refs).await;
 	let track_b = wait_preloaded(&env, &ids[1]).await;
 
@@ -633,7 +633,7 @@ async fn shuffle_keeps_current_track() {
 	}
 	after.sort_by(|x, y| x.0.cmp(&y.0));
 	assert_eq!(after, ids[1..].to_vec());
-	assert_eq!(env.playback()[0].item.video_id, ids[0]);
+	assert_eq!(env.playback()[0].item.key, ids[0]);
 	assert_eq!(plays(&env.audio), vec![expected_request(&env, &ids[0])]);
 	assert_eq!(stops(&env.audio), 0);
 }
@@ -759,7 +759,7 @@ async fn move_keeps_playing() {
 	end_track(&env, &a).await;
 	wait_until("2 曲目の再生", || started(&env.audio, &b)).await;
 	env.barrier().await;
-	assert_eq!(env.playback()[0].item.video_id, b);
+	assert_eq!(env.playback()[0].item.key, b);
 	assert_eq!(env.playback()[0].voice_channel_id, other_voice());
 }
 
@@ -881,7 +881,7 @@ async fn zero_timeout_never_auto_leaves() {
 
 	assert!(!disconnected(&env.audio));
 	assert!(!env.has_notice("control.auto_left"));
-	assert_eq!(env.playback()[0].item.video_id, a);
+	assert_eq!(env.playback()[0].item.key, a);
 }
 
 #[tokio::test]
@@ -978,7 +978,7 @@ async fn playback_commands_require_same_voice_channel() {
 		.iter()
 		.any(|c| matches!(c, AudioCall::Pause | AudioCall::SetVolume(_))));
 	assert_eq!(env.queue_ids(), vec![b.clone()]);
-	assert_eq!(env.playback()[0].item.video_id, a);
+	assert_eq!(env.playback()[0].item.key, a);
 	assert_eq!(saved_settings(&env), before);
 	assert!(env.notices().iter().all(|(channel, _)| *channel == text()));
 
@@ -1006,7 +1006,7 @@ async fn move_clears_auto_leave_timer() {
 	// 移動前の時刻で退出しない
 	assert!(!disconnected(&env.audio));
 	assert!(!env.has_notice("control.auto_left"));
-	assert_eq!(env.playback()[0].item.video_id, a);
+	assert_eq!(env.playback()[0].item.key, a);
 }
 
 #[tokio::test]
@@ -1072,7 +1072,7 @@ async fn leave_from_outside_is_rejected_while_connecting_or_recovering() {
 	.await;
 	env.barrier().await;
 	assert!(!env.has_notice("control.left"));
-	assert_eq!(env.playback()[0].item.video_id, a);
+	assert_eq!(env.playback()[0].item.key, a);
 	env.audio.release_connect();
 	wait_until("回復の後の再生", || plays(&env.audio).len() == 2).await;
 

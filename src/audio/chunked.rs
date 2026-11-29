@@ -67,7 +67,7 @@ use tokio::time::{sleep, timeout};
 use crate::audio::watch::{ReadActivity, WatchedSource};
 use crate::config::Config;
 use crate::db::now_secs;
-use crate::domain::{ResolveError, ResolvedStream, VideoId};
+use crate::domain::{ResolveError, ResolvedStream, TrackKey};
 use crate::resolver::cached::CachedResolver;
 use crate::resolver::Resolver;
 
@@ -115,14 +115,14 @@ fn ready_at_ms(available_at: Option<i64>, wait_max: Duration) -> i64 {
 ///
 /// 呼び出し方:
 /// ```ignore
-/// let fresh = refresher.refresh(&video_id, "251").await?;
+/// let fresh = refresher.refresh(&key, "251").await?;
 /// ```
 #[async_trait]
 pub trait UrlRefresher: Send + Sync {
 	/// 同じ形式で URL を取り直す。
 	///
 	/// # 引数
-	/// - `video_id`: 動画 ID
+	/// - `key`: 曲の識別子
 	/// - `format_id`: 最初の解決で得た形式。同じ形式に固定する
 	///
 	/// # 戻り値
@@ -132,23 +132,23 @@ pub trait UrlRefresher: Send + Sync {
 	/// 解決の失敗 (`ResolveError`)
 	async fn refresh(
 		&self,
-		video_id: &VideoId,
+		key: &TrackKey,
 		format_id: &str,
 	) -> Result<ResolvedStream, ResolveError>;
 }
 
 #[async_trait]
 impl UrlRefresher for CachedResolver {
-	/// `Resolver::refresh(video_id, Some(format_id))` へ委譲する。
+	/// `Resolver::refresh(key, Some(format_id))` へ委譲する。
 	///
 	/// # 例
-	/// `let fresh = UrlRefresher::refresh(&resolver, &video_id, "251").await?;`
+	/// `let fresh = UrlRefresher::refresh(&resolver, &key, "251").await?;`
 	async fn refresh(
 		&self,
-		video_id: &VideoId,
+		key: &TrackKey,
 		format_id: &str,
 	) -> Result<ResolvedStream, ResolveError> {
-		Resolver::refresh(self, video_id, Some(format_id)).await
+		Resolver::refresh(self, key, Some(format_id)).await
 	}
 }
 
@@ -438,7 +438,7 @@ struct PendingSource {
 struct Fetcher {
 	client: Client,
 	source: ArcSwap<Source>,
-	video_id: VideoId,
+	key: TrackKey,
 	format_id: String,
 	filesize: u64,
 	refresher: Arc<dyn UrlRefresher>,
@@ -536,7 +536,7 @@ impl Fetcher {
 	async fn refresh(&self, early: bool) -> Result<(), ChunkError> {
 		let fresh = timeout(
 			self.config.refresh_timeout,
-			self.refresher.refresh(&self.video_id, &self.format_id),
+			self.refresher.refresh(&self.key, &self.format_id),
 		)
 		.await
 		.map_err(|_| ChunkError::Refresh(ResolveError::Timeout))?
@@ -555,7 +555,7 @@ impl Fetcher {
 				ready_at_ms: ready,
 			})));
 			tracing::info!(
-				video_id = %self.video_id.0,
+				key = %self.key.0,
 				wait_ms = ready.saturating_sub(now_millis()),
 				"取り直した URL は available_at まで使えないため、それまで今の URL を使います"
 			);
@@ -564,7 +564,7 @@ impl Fetcher {
 		self.pending_source.store(None);
 		self.source.store(Arc::new(source));
 		self.ready_at_ms.store(ready, Ordering::Relaxed);
-		tracing::info!(video_id = %self.video_id.0, "ストリームの URL を取り直しました");
+		tracing::info!(key = %self.key.0, "ストリームの URL を取り直しました");
 		Ok(())
 	}
 
@@ -594,7 +594,7 @@ impl Fetcher {
 		};
 		self.source.store(Arc::clone(&taken.source));
 		self.ready_at_ms.store(taken.ready_at_ms, Ordering::Relaxed);
-		tracing::info!(video_id = %self.video_id.0, "預けていた URL に差し替えました");
+		tracing::info!(key = %self.key.0, "預けていた URL に差し替えました");
 	}
 
 	/// `available_at` (を上限で抑えた時刻) まで待つ。過ぎていれば何もしない。
@@ -616,7 +616,7 @@ impl Fetcher {
 		if wait_ms == 0 {
 			return;
 		}
-		tracing::info!(video_id = %self.video_id.0, wait_ms, "available_at まで待ちます");
+		tracing::info!(key = %self.key.0, wait_ms, "available_at まで待ちます");
 		sleep(Duration::from_millis(wait_ms)).await;
 	}
 
@@ -752,7 +752,7 @@ impl Fetcher {
 					if now_secs() >= expires_at {
 						return Err(error);
 					}
-					tracing::warn!(video_id = %self.video_id.0, %error, "期限前の URL の取り直しに失敗しました。今の URL を使い続けます");
+					tracing::warn!(key = %self.key.0, %error, "期限前の URL の取り直しに失敗しました。今の URL を使い続けます");
 				}
 			}
 			self.promote_pending_source();
@@ -760,14 +760,14 @@ impl Fetcher {
 			match self.fetch_once(start, end).await {
 				Ok(data) => return Ok(data),
 				Err(ChunkError::Forbidden) => {
-					tracing::warn!(video_id = %self.video_id.0, start, "403 を受けました");
+					tracing::warn!(key = %self.key.0, start, "403 を受けました");
 					if !is_last {
 						self.refresh(false).await?;
 					}
 					last_error = ChunkError::Forbidden;
 				}
 				Err(error) => {
-					tracing::warn!(video_id = %self.video_id.0, start, attempt, %error, "チャンクの取得に失敗しました");
+					tracing::warn!(key = %self.key.0, start, attempt, %error, "チャンクの取得に失敗しました");
 					if !error.is_transient() {
 						return Err(error);
 					}
@@ -878,9 +878,9 @@ impl ChunkedStream {
 	/// `return Poll::Ready(Err(this.fail(error)));`
 	fn fail(&self, error: ChunkError) -> IoError {
 		if matches!(error, ChunkError::Cancelled) {
-			tracing::debug!(video_id = %self.fetcher.video_id.0, pos = self.pos, "取り消したチャンク入力の読み取りを終えます");
+			tracing::debug!(key = %self.fetcher.key.0, pos = self.pos, "取り消したチャンク入力の読み取りを終えます");
 		} else {
-			tracing::error!(video_id = %self.fetcher.video_id.0, pos = self.pos, %error, "チャンク入力の読み取りに失敗しました");
+			tracing::error!(key = %self.fetcher.key.0, pos = self.pos, %error, "チャンク入力の読み取りに失敗しました");
 			self.fetcher.failure.record(error.clone());
 		}
 		IoError::other(error)
@@ -958,7 +958,7 @@ impl AsyncRead for ChunkedStream {
 						}
 						Err(error) if prefetch && error.is_recoverable() => {
 							// pending を空にしたため、次の周回で先読みでない取得を始める
-							tracing::warn!(video_id = %this.fetcher.video_id.0, start, %error, "先読みが失敗していたため取り直します");
+							tracing::warn!(key = %this.fetcher.key.0, start, %error, "先読みが失敗していたため取り直します");
 						}
 						Err(error) => return Poll::Ready(Err(this.fail(error))),
 					}
@@ -1042,7 +1042,7 @@ impl ChunkedRequest {
 		let fetcher = Fetcher {
 			client,
 			source: ArcSwap::from_pointee(Source::from_stream(&stream)),
-			video_id: stream.video_id,
+			key: stream.key,
 			format_id: stream.format_id,
 			filesize: stream.filesize,
 			refresher,
@@ -1129,7 +1129,7 @@ impl Compose for ChunkedRequest {
 		&mut self,
 	) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
 		if self.fetcher.filesize == 0 {
-			tracing::error!(video_id = %self.fetcher.video_id.0, "全長 0 のストリームは再生できません");
+			tracing::error!(key = %self.fetcher.key.0, "全長 0 のストリームは再生できません");
 			self.fetcher.failure.record(ChunkError::Empty);
 			return Err(AudioStreamError::Fail(Box::new(ChunkError::Empty)));
 		}

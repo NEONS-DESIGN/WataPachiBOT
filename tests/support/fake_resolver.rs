@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use tokio::sync::watch;
 use watapachi_bot::domain::{
-	PlaylistMeta, Priority, ResolveError, ResolvedStream, TrackMeta, VideoId,
+	PlaylistMeta, Priority, ResolveError, ResolvedStream, TrackKey, TrackMeta,
 };
 use watapachi_bot::resolver::Resolver;
 
@@ -15,19 +15,19 @@ type ResolveResult = Result<ResolvedStream, ResolveError>;
 
 #[derive(Default)]
 struct State {
-	results: HashMap<VideoId, ResolveResult>,
+	results: HashMap<TrackKey, ResolveResult>,
 	/// 動画 ID ごとに、`resolve` と `refresh` が先に順に返す結果。尽きたら `results` を使う。
-	sequences: HashMap<VideoId, VecDeque<ResolveResult>>,
+	sequences: HashMap<TrackKey, VecDeque<ResolveResult>>,
 	/// `refresh` の呼び出し (動画 ID、形式) を呼ばれた順に持つ。
-	refresh_calls: Vec<(VideoId, Option<String>)>,
+	refresh_calls: Vec<(TrackKey, Option<String>)>,
 	/// 保留中の動画 ID。値が true になったら解放済み。
-	holds: HashMap<VideoId, watch::Sender<bool>>,
+	holds: HashMap<TrackKey, watch::Sender<bool>>,
 	/// 検索語ごとの `search` の結果。
 	searches: HashMap<String, Result<TrackMeta, ResolveError>>,
 	/// URL ごとの `flat_playlist` の結果。
 	playlists: HashMap<String, Result<PlaylistMeta, ResolveError>>,
 	/// `resolve` の呼び出し (動画 ID、優先度) を呼ばれた順に持つ。
-	resolve_calls: Vec<(VideoId, Priority)>,
+	resolve_calls: Vec<(TrackKey, Priority)>,
 	/// `flat_playlist` の呼び出し (URL、上限件数) を呼ばれた順に持つ。
 	playlist_calls: Vec<(String, u32)>,
 }
@@ -57,24 +57,21 @@ pub struct FakeResolver {
 
 impl FakeResolver {
 	/// 動画 ID に対する結果を指定する。
-	pub fn set_result(&self, video_id: &VideoId, result: ResolveResult) {
+	pub fn set_result(&self, key: &TrackKey, result: ResolveResult) {
 		if let Ok(mut s) = self.state.lock() {
-			s.results.insert(video_id.clone(), result);
+			s.results.insert(key.clone(), result);
 		}
 	}
 
 	/// 動画 ID に対して、`resolve` と `refresh` が順に返す結果を足す。尽きたら `set_result` の結果に戻る。
-	pub fn push_results(&self, video_id: &VideoId, results: Vec<ResolveResult>) {
+	pub fn push_results(&self, key: &TrackKey, results: Vec<ResolveResult>) {
 		if let Ok(mut s) = self.state.lock() {
-			s.sequences
-				.entry(video_id.clone())
-				.or_default()
-				.extend(results);
+			s.sequences.entry(key.clone()).or_default().extend(results);
 		}
 	}
 
 	/// これまでの `refresh` の呼び出しを、呼ばれた順に返す。
-	pub fn refresh_calls(&self) -> Vec<(VideoId, Option<String>)> {
+	pub fn refresh_calls(&self) -> Vec<(TrackKey, Option<String>)> {
 		self.state
 			.lock()
 			.map(|s| s.refresh_calls.clone())
@@ -82,18 +79,12 @@ impl FakeResolver {
 	}
 
 	/// 動画の `resolve` と `refresh` の呼び出しの合計。
-	pub fn resolve_count(&self, video_id: &VideoId) -> usize {
+	pub fn resolve_count(&self, key: &TrackKey) -> usize {
 		self.state
 			.lock()
 			.map(|s| {
-				s.resolve_calls
-					.iter()
-					.filter(|(id, _)| id == video_id)
-					.count()
-					+ s.refresh_calls
-						.iter()
-						.filter(|(id, _)| id == video_id)
-						.count()
+				s.resolve_calls.iter().filter(|(id, _)| id == key).count()
+					+ s.refresh_calls.iter().filter(|(id, _)| id == key).count()
 			})
 			.unwrap_or_default()
 	}
@@ -113,7 +104,7 @@ impl FakeResolver {
 	}
 
 	/// これまでの `resolve` の呼び出しを、呼ばれた順に返す。
-	pub fn resolve_calls(&self) -> Vec<(VideoId, Priority)> {
+	pub fn resolve_calls(&self) -> Vec<(TrackKey, Priority)> {
 		self.state
 			.lock()
 			.map(|s| s.resolve_calls.clone())
@@ -129,39 +120,36 @@ impl FakeResolver {
 	}
 
 	/// 動画 ID の `resolve` を保留する。`release` まで完了しない。
-	pub fn hold(&self, video_id: &VideoId) {
+	pub fn hold(&self, key: &TrackKey) {
 		if let Ok(mut s) = self.state.lock() {
 			let (tx, _rx) = watch::channel(false);
-			s.holds.insert(video_id.clone(), tx);
+			s.holds.insert(key.clone(), tx);
 		}
 	}
 
 	/// 保留している `resolve` のうち、まだ待っている (呼び出し側が捨てていない) ものの数。
-	pub fn waiting(&self, video_id: &VideoId) -> usize {
+	pub fn waiting(&self, key: &TrackKey) -> usize {
 		self.state
 			.lock()
 			.ok()
-			.and_then(|s| s.holds.get(video_id).map(watch::Sender::receiver_count))
+			.and_then(|s| s.holds.get(key).map(watch::Sender::receiver_count))
 			.unwrap_or(0)
 	}
 
 	/// 保留を解く。待っていた `resolve` は指定済みの結果を返す。
-	pub fn release(&self, video_id: &VideoId) {
+	pub fn release(&self, key: &TrackKey) {
 		if let Ok(mut s) = self.state.lock() {
-			if let Some(tx) = s.holds.remove(video_id) {
+			if let Some(tx) = s.holds.remove(key) {
 				tx.send_replace(true);
 			}
 		}
 	}
 
 	/// 指定済みの結果を返す。順に返す結果が残っていればそれを先に返す。未指定なら `NotFound`。
-	fn lookup(&self, video_id: &VideoId) -> ResolveResult {
+	fn lookup(&self, key: &TrackKey) -> ResolveResult {
 		let found = self.state.lock().ok().and_then(|mut s| {
-			let queued = s
-				.sequences
-				.get_mut(video_id)
-				.and_then(|queue| queue.pop_front());
-			queued.or_else(|| s.results.get(video_id).cloned())
+			let queued = s.sequences.get_mut(key).and_then(|queue| queue.pop_front());
+			queued.or_else(|| s.results.get(key).cloned())
 		});
 		found.unwrap_or_else(|| {
 			Err(ResolveError::Worker {
@@ -174,24 +162,24 @@ impl FakeResolver {
 
 #[async_trait]
 impl Resolver for FakeResolver {
-	async fn resolve(&self, video_id: &VideoId, priority: Priority) -> ResolveResult {
+	async fn resolve(&self, key: &TrackKey, priority: Priority) -> ResolveResult {
 		let mut hold = self.state.lock().ok().and_then(|mut s| {
-			s.resolve_calls.push((video_id.clone(), priority));
-			s.holds.get(video_id).map(|tx| tx.subscribe())
+			s.resolve_calls.push((key.clone(), priority));
+			s.holds.get(key).map(|tx| tx.subscribe())
 		});
 		if let Some(rx) = hold.as_mut() {
 			// 送信側が先に消えても (release 済み)、値は残るので待ちは解ける
 			let _ = rx.wait_for(|released| *released).await;
 		}
-		self.lookup(video_id)
+		self.lookup(key)
 	}
 
-	async fn refresh(&self, video_id: &VideoId, format_id: Option<&str>) -> ResolveResult {
+	async fn refresh(&self, key: &TrackKey, format_id: Option<&str>) -> ResolveResult {
 		if let Ok(mut s) = self.state.lock() {
 			s.refresh_calls
-				.push((video_id.clone(), format_id.map(str::to_owned)));
+				.push((key.clone(), format_id.map(str::to_owned)));
 		}
-		self.lookup(video_id)
+		self.lookup(key)
 	}
 
 	async fn search(&self, query: &str, _priority: Priority) -> Result<TrackMeta, ResolveError> {

@@ -219,13 +219,13 @@ impl GuildActor {
 		let action = current
 			.attempts
 			.on_resolve_error(error, &policy, Instant::now());
-		let video_id = current.item.video_id.clone();
+		let key = current.item.key.clone();
 		let title = current.item.title.clone();
 		let generation = current.generation;
-		tracing::warn!(guild = self.guild.get(), video_id = %video_id.0, %error, ?action, "曲を解決できません");
+		tracing::warn!(guild = self.guild.get(), key = %key.0, %error, ?action, "曲を解決できません");
 		match action {
 			ResolveAction::RetryNow => {
-				self.spawn_resolve(video_id);
+				self.spawn_resolve(key);
 				Next::Stay
 			}
 			ResolveAction::RetryAfter { delay, notify } => {
@@ -239,7 +239,7 @@ impl GuildActor {
 				if reason == SkipReason::AgeRestricted {
 					tracing::warn!(
 						guild = self.guild.get(),
-						video_id = %video_id.0,
+						key = %key.0,
 						"年齢制限の動画を再生できません。worker.cookies_browser の Cookie を確認してください"
 					);
 				}
@@ -335,13 +335,13 @@ impl GuildActor {
 		let Some((_, generation)) = self.sup.retry_at.take() else {
 			return;
 		};
-		let video_id = self
+		let key = self
 			.current
 			.as_ref()
 			.filter(|current| current.generation == generation && current.is_preparing())
-			.map(|current| current.item.video_id.clone());
-		match video_id {
-			Some(video_id) => self.spawn_resolve(video_id),
+			.map(|current| current.item.key.clone());
+		match key {
+			Some(key) => self.spawn_resolve(key),
 			None => tracing::debug!(
 				guild = self.guild.get(),
 				generation,
@@ -423,9 +423,9 @@ impl GuildActor {
 		current.restart(generation, start_at, use_pipe, true);
 		// 一時停止中の曲は、作り直した後も一時停止に戻す (予定を上書きせずに足す)
 		current.pause_on_start |= paused;
-		let video_id = current.item.video_id.clone();
+		let key = current.item.key.clone();
 		self.state = PlayerState::Preparing;
-		self.spawn_resolve(video_id);
+		self.spawn_resolve(key);
 	}
 
 	/// 今の曲の再生位置を得る。
@@ -692,16 +692,16 @@ impl GuildActor {
 		if let Some(reply) = self.sup.rejoin_reply.take() {
 			self.notify(reply, plain(keys::REJOINED));
 		}
-		let video_id = self
+		let key = self
 			.current
 			.as_ref()
-			.map(|current| current.item.video_id.clone());
-		match video_id {
+			.map(|current| current.item.key.clone());
+		match key {
 			Some(_) if self.sup.retry_at.is_some() => tracing::debug!(
 				guild = self.guild.get(),
 				"解決のやり直しの待ちが残っているため、時刻まで待ちます"
 			),
-			Some(video_id) => self.spawn_resolve(video_id),
+			Some(key) => self.spawn_resolve(key),
 			None => self.start_next().await,
 		}
 	}

@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use super::access::Denial;
-use crate::domain::{ChannelId, GuildId, ResolvedStream, VideoId};
+use crate::domain::{ChannelId, GuildId, ResolvedStream, TrackKey};
 use crate::guild::message::GuildMessage;
 
 /// バックエンドが割り当てる曲の識別子。
@@ -96,8 +96,8 @@ pub enum AudioEvent {
 /// 再生の要求。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayRequest {
-	pub video_id: VideoId,
-	/// Songbird 実装が使う。Lavalink 実装は video_id だけで再生できる。
+	pub key: TrackKey,
+	/// Songbird 実装が使う。Lavalink 実装は key だけで再生できる。
 	pub stream: Option<ResolvedStream>,
 	pub start_at: Duration,
 	pub volume: f32,

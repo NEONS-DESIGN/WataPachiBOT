@@ -20,7 +20,7 @@ use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 use watapachi_bot::config::{CacheConfig, DbConfig, WorkerConfig};
 use watapachi_bot::db::{cache, Database};
-use watapachi_bot::domain::{Priority, TrackMeta, VideoId};
+use watapachi_bot::domain::{Priority, TrackKey, TrackMeta};
 use watapachi_bot::platform::job::Job;
 use watapachi_bot::resolver::pool::{RollingRestartError, WorkerClient, WorkerPool};
 use watapachi_bot::resolver::process::WorkerSpec;
@@ -494,7 +494,7 @@ async fn startup_cleanup_runs_once() {
 /// 期限切れの検索のキャッシュ (UNIX 秒 0 に取得) を 1 行入れる。
 async fn insert_expired_search(fixture: &Fixture) {
 	let meta = TrackMeta {
-		video_id: VideoId("vid00000001".to_owned()),
+		key: TrackKey("vid00000001".to_owned()),
 		title: "title".to_owned(),
 		duration_s: Some(1),
 		thumbnail: None,

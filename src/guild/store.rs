@@ -78,7 +78,7 @@ pub(super) enum QueueEdit<T> {
 /// ```
 pub(super) fn item_from_stream(stream: &ResolvedStream, user: UserId) -> NewQueueItem {
 	NewQueueItem {
-		video_id: stream.video_id.clone(),
+		key: stream.key.clone(),
 		title: stream.title.clone(),
 		duration_s: stream.duration_s,
 		requester_id: user,
@@ -100,7 +100,7 @@ pub(super) fn item_from_stream(stream: &ResolvedStream, user: UserId) -> NewQueu
 /// ```
 pub(super) fn item_from_meta(meta: TrackMeta, user: UserId) -> NewQueueItem {
 	NewQueueItem {
-		video_id: meta.video_id,
+		key: meta.key,
 		title: meta.title,
 		duration_s: meta.duration_s,
 		requester_id: user,
@@ -368,7 +368,7 @@ pub(super) fn clear_session(c: &Connection, guild: GuildId) -> Result<(), DbErro
 pub(super) fn requeue_saved(c: &Connection, expected: &PlaybackState) -> Result<bool, DbError> {
 	let guild = expected.guild_id;
 	let unchanged = playback::load(c, guild)?.is_some_and(|now| {
-		now.item.video_id == expected.item.video_id
+		now.item.key == expected.item.key
 			&& now.position_ms == expected.position_ms
 			&& now.text_channel_id == expected.text_channel_id
 	});
@@ -498,7 +498,7 @@ pub(super) fn finish_and_pop_next(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::domain::{ChannelId, VideoId};
+	use crate::domain::{ChannelId, TrackKey};
 
 	/// 移行 SQL を適用したメモリ DB。
 	fn conn() -> Connection {
@@ -514,7 +514,7 @@ mod tests {
 
 	fn item(n: u32) -> NewQueueItem {
 		NewQueueItem {
-			video_id: VideoId(format!("vid{n:08}")),
+			key: TrackKey(format!("vid{n:08}")),
 			title: format!("title {n}"),
 			duration_s: Some(n),
 			requester_id: UserId::new(7),

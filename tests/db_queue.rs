@@ -8,7 +8,7 @@ use rand::SeedableRng;
 use rusqlite::Connection;
 use watapachi_bot::db::playback::{self, PlaybackState};
 use watapachi_bot::db::queue::{self, NewQueueItem};
-use watapachi_bot::domain::{ChannelId, GuildId, UserId, VideoId};
+use watapachi_bot::domain::{ChannelId, GuildId, TrackKey, UserId};
 
 /// 移行 SQL を適用したメモリ DB を作る。
 fn conn() -> Connection {
@@ -26,7 +26,7 @@ fn guild(n: u64) -> GuildId {
 
 fn item(n: u32) -> NewQueueItem {
 	NewQueueItem {
-		video_id: VideoId(format!("vid{n:08}")),
+		key: TrackKey(format!("vid{n:08}")),
 		title: format!("title {n}"),
 		duration_s: Some(n),
 		requester_id: UserId::new(7),
@@ -42,12 +42,12 @@ fn ids(c: &Connection, g: GuildId) -> Vec<String> {
 	queue::list(c, g, 0, 100_000)
 		.unwrap()
 		.into_iter()
-		.map(|q| q.item.video_id.0)
+		.map(|q| q.item.key.0)
 		.collect()
 }
 
 fn names(range: std::ops::Range<u32>) -> Vec<String> {
-	range.map(|n| item(n).video_id.0).collect()
+	range.map(|n| item(n).key.0).collect()
 }
 
 #[test]
@@ -90,16 +90,16 @@ fn repeated_shuffle_keeps_order_operations_working() {
 	let shuffled = ids(&c, guild(1));
 	queue::push_front(&c, guild(1), &item(98)).unwrap();
 	queue::append(&c, guild(1), std::slice::from_ref(&item(99)), 100).unwrap();
-	let mut want = vec![item(98).video_id.0];
+	let mut want = vec![item(98).key.0];
 	want.extend(shuffled.iter().cloned());
-	want.push(item(99).video_id.0);
+	want.push(item(99).key.0);
 	assert_eq!(ids(&c, guild(1)), want);
 	assert_eq!(
 		queue::pop_front(&c, guild(1)).unwrap().unwrap().item,
 		item(98)
 	);
 	let taken = queue::take_at(&c, guild(1), 1).unwrap().unwrap();
-	assert_eq!(taken.item.video_id.0, shuffled[0]);
+	assert_eq!(taken.item.key.0, shuffled[0]);
 }
 
 #[test]
@@ -112,7 +112,7 @@ fn push_front_then_pop_returns_it() {
 	assert_eq!(popped.item, item(8));
 	assert_eq!(
 		ids(&c, guild(1)),
-		vec![item(9).video_id.0, item(0).video_id.0, item(1).video_id.0]
+		vec![item(9).key.0, item(0).key.0, item(1).key.0]
 	);
 }
 
@@ -155,7 +155,7 @@ fn take_at_preserves_order_of_others() {
 		ids(&c, guild(1)),
 		vec![0, 1, 3, 4]
 			.into_iter()
-			.map(|n| item(n).video_id.0)
+			.map(|n| item(n).key.0)
 			.collect::<Vec<_>>()
 	);
 }
@@ -178,7 +178,7 @@ fn remove_range_is_inclusive() {
 		ids(&c, guild(1)),
 		vec![0, 5, 6, 7]
 			.into_iter()
-			.map(|n| item(n).video_id.0)
+			.map(|n| item(n).key.0)
 			.collect::<Vec<_>>()
 	);
 	// 範囲が逆、または 0 始まりなら何も消さない
@@ -208,7 +208,7 @@ fn shuffle_keeps_all_items() {
 	assert_eq!(got.len(), 51);
 	got.sort();
 	let mut want = names(0..50);
-	want.push(item(99).video_id.0);
+	want.push(item(99).key.0);
 	want.sort();
 	assert_eq!(got, want);
 }

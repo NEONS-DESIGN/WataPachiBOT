@@ -19,7 +19,7 @@
 //! let http = reqwest::Client::builder().build()?;
 //! let length = Arc::new(HttpStreamLength::new(http.clone(), Duration::from_secs(cfg.playback.chunk_fetch_timeout_secs)));
 //! let resolver = CachedResolver::new(pool, db.handles.clone(), length, cfg.cache, cfg.playback);
-//! let stream = resolver.resolve(&video_id, Priority::Interactive).await?;
+//! let stream = resolver.resolve(&key, Priority::Interactive).await?;
 //! ```
 
 use std::collections::BTreeMap;
@@ -34,7 +34,8 @@ use crate::config::{CacheConfig, PlaybackConfig};
 use crate::db::cache::SECS_PER_DAY;
 use crate::db::{cache, now_secs, Connection, DbError, DbHandles, DbWriter};
 use crate::domain::{
-	PlaylistMeta, Priority, ResolveError, ResolveErrorCode, ResolvedStream, TrackMeta, VideoId,
+	is_video_id, PlaylistMeta, Priority, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey,
+	TrackMeta,
 };
 use crate::resolver::pool::WorkerClient;
 use crate::resolver::protocol::WorkerRequest;
@@ -59,8 +60,6 @@ const HTTPS_PROTOCOL: &str = "https";
 const MAX_EXACT_FLOAT_INT: f64 = 9_007_199_254_740_992.0;
 /// 1 秒のミリ秒。
 const MILLIS_PER_SEC: i64 = 1_000;
-/// YouTube の動画 ID の長さ。
-const VIDEO_ID_LEN: usize = 11;
 
 /// ストリームの全長 (バイト) を得る手段。`filesize` が無い応答の補完に使う。
 ///
@@ -428,23 +427,6 @@ fn parse_stream(value: &Value) -> Result<ParsedStream, ResolveError> {
 	})
 }
 
-/// 動画 ID の形 (`[A-Za-z0-9_-]` の 11 文字) か。
-///
-/// # 引数
-/// - `text`: 調べる文字列
-///
-/// # 戻り値
-/// 動画 ID の形なら true
-///
-/// # 例
-/// `assert!(is_video_id("dQw4w9WgXcQ"));`
-pub fn is_video_id(text: &str) -> bool {
-	text.len() == VIDEO_ID_LEN
-		&& text
-			.bytes()
-			.all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-}
-
 /// 一覧の要素を `TrackMeta` にする。
 ///
 /// # 引数
@@ -468,7 +450,7 @@ fn parse_entry(value: &Value) -> Result<TrackMeta, ResolveError> {
 	}
 	Ok(TrackMeta {
 		title: opt_string(map, "title")?.unwrap_or_else(|| id.clone()),
-		video_id: VideoId(id),
+		key: TrackKey(id),
 		duration_s: opt_secs(map, "duration")?,
 		thumbnail: None,
 	})
@@ -630,7 +612,7 @@ impl CachedResolver {
 	///   削除を切り離して始める。削除は待たない
 	///
 	/// # 引数
-	/// - `video_id`: 動画 ID
+	/// - `key`: 曲の識別子
 	/// - `format_id`: Some なら同じ形式に固定する
 	/// - `priority`: 待ち行列の段
 	///
@@ -641,22 +623,22 @@ impl CachedResolver {
 	/// ワーカーの失敗、応答の不正、全長の取得失敗。キャッシュの書き込みは待たず、失敗は警告のみ
 	///
 	/// # 例
-	/// `let stream = self.fetch_stream(&video_id, None, Priority::Interactive).await?;`
+	/// `let stream = self.fetch_stream(&key, None, Priority::Interactive).await?;`
 	async fn fetch_stream(
 		&self,
-		video_id: &VideoId,
+		key: &TrackKey,
 		format_id: Option<&str>,
 		priority: Priority,
 	) -> Result<ResolvedStream, ResolveError> {
 		let request = WorkerRequest::Resolve {
-			url: format!("{WATCH_URL_PREFIX}{}", video_id.0),
+			url: format!("{WATCH_URL_PREFIX}{}", key.0),
 			format_id: format_id.map(str::to_string),
 		};
 		let value = match self.client.submit(request, priority).await {
 			Ok(value) => value,
 			Err(error) => {
 				if is_unavailable(&error) {
-					self.forget_searches_for(video_id);
+					self.forget_searches_for(key);
 				}
 				return Err(error);
 			}
@@ -670,7 +652,7 @@ impl CachedResolver {
 				let wait = available_wait(parsed.available_at, unix_millis_now(), max);
 				if !wait.is_zero() {
 					tracing::info!(
-						video_id = %video_id.0,
+						key = %key.0,
 						wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
 						"全長を取る前に available_at まで待ちます"
 					);
@@ -683,7 +665,7 @@ impl CachedResolver {
 			None => 0,
 		};
 		let stream = ResolvedStream {
-			video_id: video_id.clone(),
+			key: key.clone(),
 			title: parsed.title,
 			duration_s: parsed.duration_s,
 			url: parsed.url,
@@ -706,16 +688,16 @@ impl CachedResolver {
 	/// 使えない動画を指す検索のキャッシュの削除を、切り離して始める。結果は待たない。
 	///
 	/// # 引数
-	/// - `video_id`: 削除済み、非公開、地域制限と分かった動画の ID
+	/// - `key`: 削除済み、非公開、地域制限と分かった動画の ID
 	///
 	/// # 例
-	/// `self.forget_searches_for(&video_id);`
-	fn forget_searches_for(&self, video_id: &VideoId) {
-		let id = video_id.clone();
+	/// `self.forget_searches_for(&key);`
+	fn forget_searches_for(&self, key: &TrackKey) {
+		let id = key.clone();
 		store_detached(&self.db.writer, "使えない動画の検索", move |c| {
 			let removed = cache::delete_search_by_video(c, &id)?;
 			if removed > 0 {
-				tracing::info!(video_id = %id.0, removed, "使えない動画を指す検索のキャッシュを消しました");
+				tracing::info!(key = %id.0, removed, "使えない動画を指す検索のキャッシュを消しました");
 			}
 			Ok(())
 		});
@@ -726,10 +708,10 @@ impl CachedResolver {
 impl Resolver for CachedResolver {
 	async fn resolve(
 		&self,
-		video_id: &VideoId,
+		key: &TrackKey,
 		priority: Priority,
 	) -> Result<ResolvedStream, ResolveError> {
-		let id = video_id.clone();
+		let id = key.clone();
 		let margin = i64::try_from(self.playback.url_refresh_margin_secs).unwrap_or(i64::MAX);
 		let hit = self
 			.db
@@ -741,15 +723,15 @@ impl Resolver for CachedResolver {
 			Ok(None) => {}
 			Err(e) => tracing::warn!("ストリームのキャッシュ読み取りに失敗: {e}"),
 		}
-		self.fetch_stream(video_id, None, priority).await
+		self.fetch_stream(key, None, priority).await
 	}
 
 	async fn refresh(
 		&self,
-		video_id: &VideoId,
+		key: &TrackKey,
 		format_id: Option<&str>,
 	) -> Result<ResolvedStream, ResolveError> {
-		self.fetch_stream(video_id, format_id, Priority::Interactive)
+		self.fetch_stream(key, format_id, Priority::Interactive)
 			.await
 	}
 

@@ -8,7 +8,7 @@ use twilight_util::builder::embed::{
 };
 
 use crate::config::UiConfig;
-use crate::domain::VideoId;
+use crate::domain::TrackKey;
 use crate::guild::notifier::{Card, Notice, PlaylistCard, TrackCard};
 use crate::messages::{Messages, NoticeColor, RenderedNotice};
 
@@ -53,7 +53,7 @@ const LIST_SEPARATOR_KEY: &str = "ui.list_separator";
 pub struct TrackLine {
 	/// 一覧に出す番号 (1 始まり)
 	pub number: u32,
-	pub video_id: VideoId,
+	pub key: TrackKey,
 	pub title: String,
 	pub duration_s: Option<u32>,
 }
@@ -292,9 +292,9 @@ pub fn title_link(title: &str, url: &str, limit: usize) -> String {
 ///
 /// # 例
 /// ```ignore
-/// let url = watch_url(&config.ui, &track.video_id);
+/// let url = watch_url(&config.ui, &track.key);
 /// ```
-pub fn watch_url(ui: &UiConfig, id: &VideoId) -> String {
+pub fn watch_url(ui: &UiConfig, id: &TrackKey) -> String {
 	ui.watch_url.replace("{id}", &id.0)
 }
 
@@ -309,9 +309,9 @@ pub fn watch_url(ui: &UiConfig, id: &VideoId) -> String {
 ///
 /// # 例
 /// ```ignore
-/// let image = thumbnail_url(&config.ui, &track.video_id);
+/// let image = thumbnail_url(&config.ui, &track.key);
 /// ```
-pub fn thumbnail_url(ui: &UiConfig, id: &VideoId) -> String {
+pub fn thumbnail_url(ui: &UiConfig, id: &TrackKey) -> String {
 	ui.thumbnail_url.replace("{id}", &id.0)
 }
 
@@ -438,7 +438,7 @@ pub fn card_embed(
 	let image = match card {
 		Card::NowPlaying(track) | Card::Queued(track) => {
 			builder = track_fields(builder, messages, ui, track);
-			Some(thumbnail_url(ui, &track.video_id))
+			Some(thumbnail_url(ui, &track.key))
 		}
 		Card::Playlist(list) => {
 			builder = playlist_fields(builder, messages, list);
@@ -517,7 +517,7 @@ fn track_fields(
 ) -> EmbedBuilder {
 	let link = title_link(
 		&truncate(&track.title, CARD_TITLE_LIMIT),
-		&watch_url(ui, &track.video_id),
+		&watch_url(ui, &track.key),
 		FIELD_VALUE_LIMIT,
 	);
 	let builder = builder
@@ -665,7 +665,7 @@ pub fn track_page(title: String, lines: &[TrackLine], ui: &UiConfig) -> Embed {
 		let tail = format!(" `[{}]`", format_duration(line.duration_s));
 		let linked = format!(
 			"{head}{}{tail}",
-			title_link(&shown, &watch_url(ui, &line.video_id), DESCRIPTION_LIMIT)
+			title_link(&shown, &watch_url(ui, &line.key), DESCRIPTION_LIMIT)
 		);
 		let separator = usize::from(!description.is_empty());
 		let row = if used + separator + linked.chars().count() <= DESCRIPTION_LIMIT {

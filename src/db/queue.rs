@@ -9,12 +9,12 @@ use rand::Rng;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use super::{id_from_sql, now_secs, DbError};
-use crate::domain::{GuildId, UserId, VideoId};
+use crate::domain::{GuildId, TrackKey, UserId};
 
 /// キューへ入れる曲。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewQueueItem {
-	pub video_id: VideoId,
+	pub key: TrackKey,
 	pub title: String,
 	pub duration_s: Option<u32>,
 	pub requester_id: UserId,
@@ -49,7 +49,7 @@ fn row_to_item(row: &Row<'_>) -> rusqlite::Result<QueueItem> {
 		id: row.get(0)?,
 		position: row.get(1)?,
 		item: NewQueueItem {
-			video_id: VideoId(row.get(2)?),
+			key: TrackKey(row.get(2)?),
 			title: row.get(3)?,
 			duration_s: row.get(4)?,
 			requester_id: id_from_sql(row.get(5)?)?,
@@ -73,7 +73,7 @@ fn insert(
 	.execute(params![
 		guild.get() as i64,
 		position,
-		item.video_id.0,
+		item.key.0,
 		item.title,
 		item.duration_s,
 		item.requester_id.get() as i64,

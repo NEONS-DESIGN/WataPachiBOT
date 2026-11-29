@@ -22,7 +22,7 @@ use watapachi_bot::audio::backend::{
 	AudioError, AudioEvent, DisconnectKind, PlayRequest, VoiceHealth,
 };
 use watapachi_bot::db::settings;
-use watapachi_bot::domain::{ChannelId, Priority, ResolveError, ResolveErrorCode, VideoId};
+use watapachi_bot::domain::{ChannelId, Priority, ResolveError, ResolveErrorCode, TrackKey};
 use watapachi_bot::guild::message::GuildCommand;
 
 /// 時間を止めた試験で、時刻の直前を見るために引く時間。
@@ -68,7 +68,7 @@ fn titles_of(env: &Env, key: &str) -> Vec<String> {
 }
 
 /// 動画 URL の `?p` で 1 曲を再生し、再生の開始まで処理させる。
-async fn play_one(env: &Env, id: &VideoId) {
+async fn play_one(env: &Env, id: &TrackKey) {
 	env.set_videos(&[id]);
 	env.play(&watch_url(id));
 	wait_until("再生の開始", || started(&env.audio, id)).await;
@@ -76,7 +76,7 @@ async fn play_one(env: &Env, id: &VideoId) {
 }
 
 /// 今の曲の失敗を音声バックエンドから知らせる。
-async fn fail_track(env: &Env, id: &VideoId) {
+async fn fail_track(env: &Env, id: &TrackKey) {
 	let track = track_for(&env.audio, id).unwrap();
 	env.audio
 		.emit(AudioEvent::TrackFailed {
@@ -87,7 +87,7 @@ async fn fail_track(env: &Env, id: &VideoId) {
 }
 
 /// 今の曲の開始を音声バックエンドから知らせる。健全性の猶予はここから数える。
-async fn start_track(env: &Env, id: &VideoId) {
+async fn start_track(env: &Env, id: &TrackKey) {
 	let track = track_for(&env.audio, id).unwrap();
 	env.audio.emit(AudioEvent::TrackStarted { track }).await;
 	env.barrier().await;
@@ -159,7 +159,7 @@ async fn resolve_failures_skip_with_reason() {
 	}
 	assert!(!env.has_notice("error.track_skipped"));
 	assert_eq!(plays(&env.audio), vec![expected_request(&env, &e)]);
-	assert_eq!(env.playback()[0].item.video_id, e);
+	assert_eq!(env.playback()[0].item.key, e);
 }
 
 #[tokio::test]
@@ -428,7 +428,7 @@ async fn third_failure_skips() {
 	for attempt in 1..=2 {
 		fail_track(&env, &a).await;
 		wait_until("再開", || {
-			plays(&env.audio).iter().filter(|r| r.video_id == a).count() == 1 + attempt
+			plays(&env.audio).iter().filter(|r| r.key == a).count() == 1 + attempt
 		})
 		.await;
 		env.barrier().await;
@@ -438,7 +438,7 @@ async fn third_failure_skips() {
 	env.barrier().await;
 
 	assert_eq!(titles_of(&env, "error.track_skipped"), vec![title(&a)]);
-	assert_eq!(env.playback()[0].item.video_id, b);
+	assert_eq!(env.playback()[0].item.key, b);
 	assert_eq!(
 		titles_of(&env, "play.now_playing"),
 		vec![title(&a), title(&b)]
@@ -459,7 +459,7 @@ async fn loop_keeps_track_skipped_after_third_failure() {
 	for attempt in 1..=2 {
 		fail_track(&env, &a).await;
 		wait_until("再開", || {
-			plays(&env.audio).iter().filter(|r| r.video_id == a).count() == 1 + attempt
+			plays(&env.audio).iter().filter(|r| r.key == a).count() == 1 + attempt
 		})
 		.await;
 		env.barrier().await;
@@ -473,7 +473,7 @@ async fn loop_keeps_track_skipped_after_third_failure() {
 	assert_eq!(
 		env.history()
 			.iter()
-			.map(|entry| entry.item.video_id.clone())
+			.map(|entry| entry.item.key.clone())
 			.collect::<Vec<_>>(),
 		vec![a.clone()]
 	);
@@ -753,7 +753,7 @@ async fn commands_during_recovering_do_not_double_join() {
 	assert_eq!(env.count_notice("error.recovering"), 3);
 	assert!(!env.audio.calls().contains(&AudioCall::Pause));
 	assert_eq!(plays(&env.audio).len(), 1);
-	assert_eq!(env.playback()[0].item.video_id, a);
+	assert_eq!(env.playback()[0].item.key, a);
 
 	env.audio.release_connect();
 	wait_rejoined(&env, 2, 2).await;
@@ -778,7 +778,7 @@ async fn songbird_timeout_is_treated_as_disconnect() {
 
 	assert!(env.has_notice("error.audio_failed"));
 	assert!(env.audio.calls().contains(&AudioCall::Disconnect));
-	assert_eq!(last_play(&env.audio).video_id, a);
+	assert_eq!(last_play(&env.audio).key, a);
 	// 回復の後は再生中として扱う
 	env.send(GuildCommand::Pause);
 	wait_until("一時停止の通知", || env.has_notice("control.paused")).await;
@@ -789,7 +789,7 @@ async fn songbird_timeout_is_treated_as_disconnect() {
 	env.audio.fail_next(AudioOp::Play, AudioError::Timeout);
 	env.play(&watch_url(&a));
 	wait_rejoined(&env, 2, 2).await;
-	assert!(plays(&env.audio).iter().all(|r| r.video_id == a));
+	assert!(plays(&env.audio).iter().all(|r| r.key == a));
 	assert!(!env.has_notice("error.track_skipped"));
 	assert_eq!(titles_of(&env, "play.now_playing"), vec![title(&a)]);
 }
@@ -1021,7 +1021,7 @@ fn error_notices(env: &Env) -> usize {
 #[tokio::test(start_paused = true)]
 async fn dead_pool_stops_after_skip_streak_limit() {
 	let env = Env::new();
-	let ids: Vec<VideoId> = "abcdefg".chars().map(vid).collect();
+	let ids: Vec<TrackKey> = "abcdefg".chars().map(vid).collect();
 	env.set_playlist(&ids.iter().collect::<Vec<_>>());
 	// 起動できるワーカーが無いプールは、すぐ Unavailable を返し続ける
 	for id in &ids {
@@ -1074,11 +1074,11 @@ async fn skip_streak_resets_when_a_track_plays() {
 	let env = Env::new();
 	let limit = env.config.playback.skip_streak_limit as usize;
 	// 上限の 1 つ手前まで失敗し、1 曲再生し、また上限の 1 つ手前まで失敗する
-	let failing_before: Vec<VideoId> = (0..limit - 1)
+	let failing_before: Vec<TrackKey> = (0..limit - 1)
 		.map(|n| vid(char::from(b'a' + n as u8)))
 		.collect();
 	let playing = vid('p');
-	let failing_after: Vec<VideoId> = (0..limit - 1)
+	let failing_after: Vec<TrackKey> = (0..limit - 1)
 		.map(|n| vid(char::from(b'q' + n as u8)))
 		.collect();
 	let mut ids = failing_before.clone();
@@ -1111,7 +1111,7 @@ async fn skip_streak_resets_when_a_track_plays() {
 }
 
 /// 再接続の失敗の後の状態を確かめる。キューを残し、今の曲を先頭へ戻し、再生状態を消して退出している。
-fn assert_left_keeping_queue(env: &Env, expected_queue: &[VideoId]) {
+fn assert_left_keeping_queue(env: &Env, expected_queue: &[TrackKey]) {
 	assert_eq!(env.queue_ids(), expected_queue.to_vec());
 	assert!(env.playback().is_empty());
 	assert_eq!(
@@ -1151,7 +1151,7 @@ async fn failed_auto_rejoin_keeps_queue() {
 	env.set_videos(&[&c]);
 	env.play(&watch_url(&c));
 	wait_until("戻した曲の再生", || {
-		plays(&env.audio).iter().filter(|r| r.video_id == a).count() == 2
+		plays(&env.audio).iter().filter(|r| r.key == a).count() == 2
 	})
 	.await;
 }

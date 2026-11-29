@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use super::queue::NewQueueItem;
 use super::{id_from_sql, now_secs, DbError};
-use crate::domain::{ChannelId, GuildId, VideoId};
+use crate::domain::{ChannelId, GuildId, TrackKey};
 
 /// 保存する再生状態。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,7 +47,7 @@ pub fn upsert(c: &Connection, state: &PlaybackState) -> Result<(), DbError> {
 		state.guild_id.get() as i64,
 		state.voice_channel_id.get() as i64,
 		state.text_channel_id.get() as i64,
-		state.item.video_id.0,
+		state.item.key.0,
 		state.item.title,
 		state.item.duration_s,
 		state.item.requester_id.get() as i64,
@@ -122,7 +122,7 @@ fn state_from_row(row: &Row<'_>) -> rusqlite::Result<PlaybackState> {
 		voice_channel_id: id_from_sql(row.get(1)?)?,
 		text_channel_id: id_from_sql(row.get(2)?)?,
 		item: NewQueueItem {
-			video_id: VideoId(row.get(3)?),
+			key: TrackKey(row.get(3)?),
 			title: row.get(4)?,
 			duration_s: row.get(5)?,
 			requester_id: id_from_sql(row.get(6)?)?,

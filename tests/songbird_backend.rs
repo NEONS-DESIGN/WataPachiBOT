@@ -40,7 +40,7 @@ use watapachi_bot::audio::songbird_backend::{
 	EventSink, InputCancel, InputFactory, TrackGate,
 };
 use watapachi_bot::config::VoiceConfig;
-use watapachi_bot::domain::{GuildId, ResolveError, ResolvedStream, VideoId};
+use watapachi_bot::domain::{GuildId, ResolveError, ResolvedStream, TrackKey};
 use watapachi_bot::guild::message::GuildMessage;
 use watapachi_bot::platform::job::Job;
 
@@ -56,7 +56,7 @@ struct NoRefresh;
 
 #[async_trait]
 impl UrlRefresher for NoRefresh {
-	async fn refresh(&self, _: &VideoId, _: &str) -> Result<ResolvedStream, ResolveError> {
+	async fn refresh(&self, _: &TrackKey, _: &str) -> Result<ResolvedStream, ResolveError> {
 		Err(ResolveError::Unavailable)
 	}
 }
@@ -112,7 +112,7 @@ fn factory(watch_url: &str) -> Arc<InputFactory> {
 
 fn resolved(url: &str) -> ResolvedStream {
 	ResolvedStream {
-		video_id: VideoId(VIDEO_ID.to_owned()),
+		key: TrackKey(VIDEO_ID.to_owned()),
 		title: "title".to_owned(),
 		duration_s: Some(1),
 		url: url.to_owned(),
@@ -128,7 +128,7 @@ fn resolved(url: &str) -> ResolvedStream {
 
 fn request(stream: Option<ResolvedStream>, use_pipe: bool) -> PlayRequest {
 	PlayRequest {
-		video_id: VideoId(VIDEO_ID.to_owned()),
+		key: TrackKey(VIDEO_ID.to_owned()),
 		stream,
 		start_at: Duration::ZERO,
 		volume: 0.5,

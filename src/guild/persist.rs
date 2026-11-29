@@ -176,7 +176,7 @@ impl GuildActor {
 		}
 		tracing::info!(
 			guild = self.guild.get(),
-			video_id = %saved.item.video_id.0,
+			key = %saved.item.key.0,
 			position_ms = saved.position_ms,
 			paused = saved.paused,
 			"再生状態を復元します"
@@ -185,7 +185,7 @@ impl GuildActor {
 			voice: saved.voice_channel_id,
 			text: saved.text_channel_id,
 		});
-		self.spawn_early_resolve(saved.item.video_id.clone());
+		self.spawn_early_resolve(saved.item.key.clone());
 		self.pending_restore = Some(saved);
 	}
 
@@ -208,7 +208,7 @@ impl GuildActor {
 		let same_track = self
 			.current
 			.as_ref()
-			.is_some_and(|current| current.item.video_id == saved.item.video_id);
+			.is_some_and(|current| current.item.key == saved.item.key);
 		let same_text = self
 			.channels
 			.is_some_and(|channels| channels.text == saved.text_channel_id);
@@ -302,7 +302,7 @@ impl GuildActor {
 	/// ```
 	pub(super) async fn start_restored(&mut self, saved: PlaybackState) {
 		let position = Duration::from_millis(saved.position_ms);
-		let video_id = saved.item.video_id.clone();
+		let key = saved.item.key.clone();
 		self.set_current(Some(saved.item));
 		if let Some(current) = self.current.as_mut() {
 			current.start_at = position;
@@ -311,12 +311,12 @@ impl GuildActor {
 			current.restored = true;
 		}
 		self.state = PlayerState::Preparing;
-		if let Some(stream) = self.prefetch.take_stream(&video_id) {
+		if let Some(stream) = self.prefetch.take_stream(&key) {
 			self.play_resolved(stream).await;
 			return;
 		}
-		if !self.prefetch.is_early(&video_id) {
-			self.spawn_resolve(video_id);
+		if !self.prefetch.is_early(&key) {
+			self.spawn_resolve(key);
 		}
 	}
 
@@ -343,7 +343,7 @@ impl GuildActor {
 				let mut notice = titled(keys::NOW_PLAYING, title);
 				notice.card = Some(Card::NowPlaying(TrackCard {
 					guild: self.guild,
-					video_id: item.video_id.clone(),
+					key: item.key.clone(),
 					title: title.to_owned(),
 					duration_s: item.duration_s,
 					requester: item.requester_id,

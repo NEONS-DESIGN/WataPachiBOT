@@ -4,7 +4,7 @@
 
 use async_trait::async_trait;
 
-use crate::domain::{PlaylistMeta, Priority, ResolveError, ResolvedStream, TrackMeta, VideoId};
+use crate::domain::{PlaylistMeta, Priority, ResolveError, ResolvedStream, TrackKey, TrackMeta};
 
 pub mod cached;
 pub mod pool;
@@ -15,14 +15,14 @@ pub mod protocol;
 ///
 /// 呼び出し方:
 /// ```ignore
-/// let stream = resolver.resolve(&video_id, Priority::Interactive).await?;
+/// let stream = resolver.resolve(&key, Priority::Interactive).await?;
 /// ```
 #[async_trait]
 pub trait Resolver: Send + Sync {
 	/// 再生用のストリームを得る。キャッシュが使えればワーカーを呼ばない。
 	///
 	/// # 引数
-	/// - `video_id`: 動画 ID
+	/// - `key`: 曲の識別子
 	/// - `priority`: 待ち行列の段
 	///
 	/// # 戻り値
@@ -32,14 +32,14 @@ pub trait Resolver: Send + Sync {
 	/// ワーカーの失敗、タイムアウト、ワーカーの不在、応答の不正
 	async fn resolve(
 		&self,
-		video_id: &VideoId,
+		key: &TrackKey,
 		priority: Priority,
 	) -> Result<ResolvedStream, ResolveError>;
 
 	/// キャッシュを使わずに取り直す。
 	///
 	/// # 引数
-	/// - `video_id`: 動画 ID
+	/// - `key`: 曲の識別子
 	/// - `format_id`: Some なら同じ形式に固定する
 	///
 	/// # 戻り値
@@ -49,7 +49,7 @@ pub trait Resolver: Send + Sync {
 	/// `resolve` と同じ
 	async fn refresh(
 		&self,
-		video_id: &VideoId,
+		key: &TrackKey,
 		format_id: Option<&str>,
 	) -> Result<ResolvedStream, ResolveError>;
 

@@ -20,7 +20,7 @@ use watapachi_bot::commands::{SettingCommand, VOLUME_PERCENT_MAX, VOLUME_PERCENT
 use watapachi_bot::db::history;
 use watapachi_bot::db::queue::{self, NewQueueItem};
 use watapachi_bot::db::settings;
-use watapachi_bot::domain::{UserId, VideoId};
+use watapachi_bot::domain::{TrackKey, UserId};
 use watapachi_bot::lang::{GuildLangs, Lang};
 use watapachi_bot::messages::Messages;
 use watapachi_bot::ui::embed::COLOR_GREEN;
@@ -34,7 +34,7 @@ fn messages() -> Messages {
 
 fn new_item(n: u32) -> NewQueueItem {
 	NewQueueItem {
-		video_id: VideoId(format!("vid{n:08}")),
+		key: TrackKey(format!("vid{n:08}")),
 		title: format!("title {n}"),
 		duration_s: Some(n),
 		requester_id: UserId::new(7),

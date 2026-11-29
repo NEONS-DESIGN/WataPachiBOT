@@ -359,7 +359,7 @@ fn rows_reply(
 		.enumerate()
 		.map(|(i, item)| TrackLine {
 			number: offset + i as u32 + 1,
-			video_id: item.video_id,
+			key: item.key,
 			title: item.title,
 			duration_s: item.duration_s,
 		})

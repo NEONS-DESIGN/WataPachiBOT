@@ -22,7 +22,7 @@ use songbird::input::{Input, LiveInput};
 use watapachi_bot::audio::chunked::{
 	ChunkConfig, ChunkedRequest, UrlRefresher, EXPIRY_RECHECK_INTERVAL,
 };
-use watapachi_bot::domain::{ResolveError, ResolvedStream, VideoId};
+use watapachi_bot::domain::{ResolveError, ResolvedStream, TrackKey};
 
 use range_server::RangeServer;
 
@@ -45,7 +45,7 @@ struct NoRefresh;
 #[async_trait]
 impl UrlRefresher for NoRefresh {
 	/// 常に `ResolveError::Unavailable` を返す。
-	async fn refresh(&self, _: &VideoId, _: &str) -> Result<ResolvedStream, ResolveError> {
+	async fn refresh(&self, _: &TrackKey, _: &str) -> Result<ResolvedStream, ResolveError> {
 		Err(ResolveError::Unavailable)
 	}
 }
@@ -74,7 +74,7 @@ fn config() -> ChunkConfig {
 /// - `filesize`: 全長 (バイト)
 fn resolved(url: String, filesize: u64) -> ResolvedStream {
 	ResolvedStream {
-		video_id: VideoId("dQw4w9WgXcQ".to_owned()),
+		key: TrackKey("dQw4w9WgXcQ".to_owned()),
 		title: "probe".to_owned(),
 		duration_s: None,
 		url,

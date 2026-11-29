@@ -47,7 +47,7 @@ use crate::db::queue::{self, NewQueueItem};
 use crate::db::settings::{self, GuildSettings};
 use crate::db::{now_secs, Connection, DbError};
 use crate::domain::{
-	ChannelId, GuildId, Priority, ResolveError, ResolveErrorCode, ResolvedStream, VideoId,
+	ChannelId, GuildId, Priority, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey,
 };
 use supervise::Supervision;
 use tasks::TaskKind;
@@ -301,15 +301,15 @@ impl GuildActor {
 			GuildMessage::Connected { session, result } => self.on_connected(session, result).await,
 			GuildMessage::Resolved {
 				generation,
-				video_id,
+				key,
 				result,
-			} => self.on_resolved(generation, video_id, result).await,
+			} => self.on_resolved(generation, key, result).await,
 			GuildMessage::Prefetched {
 				session,
-				video_id,
+				key,
 				result,
 			} => {
-				self.on_prefetched(session, video_id, result).await;
+				self.on_prefetched(session, key, result).await;
 			}
 			GuildMessage::Audio(AudioEvent::TrackStarted { track }) => self.on_track_started(track),
 			GuildMessage::Audio(AudioEvent::TrackEnded { track }) => {
@@ -691,7 +691,7 @@ impl GuildActor {
 			self.voice.as_ref(),
 			first_item.as_ref(),
 		) {
-			self.spawn_early_resolve(item.video_id.clone());
+			self.spawn_early_resolve(item.key.clone());
 		}
 		let notice = if appended.added == 0 {
 			let notice = with_args(keys::QUEUE_FULL, [(keys::ARG_LIMIT, limit.to_string())]);
@@ -703,7 +703,7 @@ impl GuildActor {
 				guild,
 				title: name,
 				url,
-				first_video: first_item.map(|item| item.video_id),
+				first_video: first_item.map(|item| item.key),
 				added: appended.added,
 				rejected: appended.rejected,
 				requester: user,
@@ -715,7 +715,7 @@ impl GuildActor {
 			notice.card = first_item.map(|item| {
 				Card::Queued(TrackCard {
 					guild,
-					video_id: item.video_id,
+					key: item.key,
 					title: item.title,
 					duration_s: item.duration_s,
 					requester: item.requester_id,
@@ -984,21 +984,21 @@ impl GuildActor {
 	/// let next = self.start_track(item).await; self.advance_if(next).await;
 	/// ```
 	async fn start_track(&mut self, item: NewQueueItem) -> Next {
-		let video_id = item.video_id.clone();
+		let key = item.key.clone();
 		self.set_current(Some(item));
 		self.state = PlayerState::Preparing;
-		if let Some((track, format_id)) = self.prefetch.take_preloaded(&video_id) {
+		if let Some((track, format_id)) = self.prefetch.take_preloaded(&key) {
 			if self.start_preloaded(track, format_id).await {
 				return Next::Stay;
 			}
 			self.drop_preloaded(track).await;
 		}
-		if let Some(stream) = self.prefetch.take_stream(&video_id) {
+		if let Some(stream) = self.prefetch.take_stream(&key) {
 			return self.play_stream(stream).await;
 		}
 		// 接続を待つ間に始めた解決の最中なら、重ねて解決せずにその結果を待つ (`on_prefetched`)
-		if !self.prefetch.is_early(&video_id) {
-			self.spawn_resolve(video_id);
+		if !self.prefetch.is_early(&key) {
+			self.spawn_resolve(key);
 		}
 		if self.slow.is_none() {
 			self.slow = Some(Instant::now() + self.slow_threshold());
@@ -1080,7 +1080,7 @@ impl GuildActor {
 	async fn play_stream(&mut self, stream: ResolvedStream) -> Next {
 		// 検索やプレイリストで入った曲は、解決して初めてライブ配信と分かる。曲に固有の理由として飛ばす
 		if stream.is_live {
-			tracing::info!(guild = self.guild.get(), video_id = %stream.video_id.0, "ライブ配信のため飛ばします");
+			tracing::info!(guild = self.guild.get(), key = %stream.key.0, "ライブ配信のため飛ばします");
 			return self.skip_or_halt(keys::LIVE_SKIPPED, true).await;
 		}
 		let volume = self.settings().await.volume;
@@ -1187,7 +1187,7 @@ impl GuildActor {
 	/// ```ignore
 	/// let (waiting, upcoming) = self.read_queue_head().await?;
 	/// ```
-	async fn read_queue_head(&mut self) -> Result<(u32, Vec<VideoId>), DbError> {
+	async fn read_queue_head(&mut self) -> Result<(u32, Vec<TrackKey>), DbError> {
 		let guild = self.guild;
 		let depth = self.prefetch.depth();
 		self.deps
@@ -1197,7 +1197,7 @@ impl GuildActor {
 				let count = queue::count(c, guild)?;
 				let upcoming = queue::peek(c, guild, depth)?
 					.into_iter()
-					.map(|q| q.item.video_id)
+					.map(|q| q.item.key)
 					.collect();
 				Ok((count, upcoming))
 			})
@@ -1230,32 +1230,32 @@ impl GuildActor {
 	/// - 今の曲に取り直しの指定 (曲の失敗の後) があれば、キャッシュを使わずに同じ形式で取り直す
 	///
 	/// # 引数
-	/// - `video_id`: 今の曲
+	/// - `key`: 今の曲
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// self.spawn_resolve(video_id);
+	/// self.spawn_resolve(key);
 	/// ```
-	fn spawn_resolve(&mut self, video_id: VideoId) {
+	fn spawn_resolve(&mut self, key: TrackKey) {
 		let generation = self.generation;
 		let resolver = self.deps.resolver.clone();
 		let refresh = self
 			.current
 			.as_ref()
-			.filter(|current| current.refresh && current.item.video_id == video_id)
+			.filter(|current| current.refresh && current.item.key == key)
 			.map(|current| current.format_id.clone());
 		let kind = TaskKind::Resolve {
 			generation,
-			video_id: video_id.clone(),
+			key: key.clone(),
 		};
 		self.spawn_task(kind, async move {
 			let result = match refresh {
-				Some(format_id) => resolver.refresh(&video_id, format_id.as_deref()).await,
-				None => resolver.resolve(&video_id, Priority::Interactive).await,
+				Some(format_id) => resolver.refresh(&key, format_id.as_deref()).await,
+				None => resolver.resolve(&key, Priority::Interactive).await,
 			};
 			GuildMessage::Resolved {
 				generation,
-				video_id,
+				key,
 				result,
 			}
 		});
@@ -1269,23 +1269,21 @@ impl GuildActor {
 	///
 	/// # 引数
 	/// - `generation`: 解決を始めたときの世代
-	/// - `video_id`: 解決した曲
+	/// - `key`: 解決した曲
 	/// - `result`: 解決結果
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// self.on_resolved(generation, video_id, result).await;
+	/// self.on_resolved(generation, key, result).await;
 	/// ```
 	async fn on_resolved(
 		&mut self,
 		generation: u64,
-		video_id: VideoId,
+		key: TrackKey,
 		result: Result<ResolvedStream, ResolveError>,
 	) {
 		let fresh = self.current.as_ref().is_some_and(|current| {
-			current.generation == generation
-				&& current.is_preparing()
-				&& current.item.video_id == video_id
+			current.generation == generation && current.is_preparing() && current.item.key == key
 		});
 		if !fresh {
 			tracing::debug!(
@@ -1313,17 +1311,17 @@ impl GuildActor {
 	///
 	/// # 引数
 	/// - `session`: 先読みを起動したときのセッションの番号
-	/// - `video_id`: 解決した曲
+	/// - `key`: 解決した曲
 	/// - `result`: 解決結果
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// self.on_prefetched(session, video_id, result).await;
+	/// self.on_prefetched(session, key, result).await;
 	/// ```
 	async fn on_prefetched(
 		&mut self,
 		session: u64,
-		video_id: VideoId,
+		key: TrackKey,
 		result: Result<ResolvedStream, ResolveError>,
 	) {
 		if !self.is_current_session(session) {
@@ -1334,22 +1332,22 @@ impl GuildActor {
 			);
 			return;
 		}
-		let early = self.prefetch.take_early(&video_id);
-		if early && self.waiting_for(&video_id) {
+		let early = self.prefetch.take_early(&key);
+		if early && self.waiting_for(&key) {
 			if let Some(generation) = self.current.as_ref().map(|current| current.generation) {
-				self.on_resolved(generation, video_id, result).await;
+				self.on_resolved(generation, key, result).await;
 				return;
 			}
 		}
 		if let Err(error) = &result {
-			tracing::warn!(guild = self.guild.get(), video_id = %video_id.0, %error, "先読みに失敗しました");
+			tracing::warn!(guild = self.guild.get(), key = %key.0, %error, "先読みに失敗しました");
 		}
 		let succeeded = result.is_ok();
-		self.prefetch.complete(video_id.clone(), result);
-		if succeeded && self.waiting_for(&video_id) {
+		self.prefetch.complete(key.clone(), result);
+		if succeeded && self.waiting_for(&key) {
 			// 今の曲が同じ曲の解決を待っていれば、その解決を待たずに先読みの結果で始める。
 			// 遅れて届く今の曲の解決結果は、再生を始めた後なので捨てられる
-			if let Some(stream) = self.prefetch.take_stream(&video_id) {
+			if let Some(stream) = self.prefetch.take_stream(&key) {
 				self.play_resolved(stream).await;
 				return;
 			}
@@ -1362,16 +1360,16 @@ impl GuildActor {
 	/// - 準備中で、取り直しの指定 (曲の失敗の後の同じ形式での取り直し) が無いときだけ true
 	///
 	/// # 引数
-	/// - `video_id`: 先読みで解決した曲
+	/// - `key`: 先読みで解決した曲
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// if self.waiting_for(&video_id) { ... }
+	/// if self.waiting_for(&key) { ... }
 	/// ```
-	fn waiting_for(&self, video_id: &VideoId) -> bool {
+	fn waiting_for(&self, key: &TrackKey) -> bool {
 		self.voice.is_some()
 			&& self.current.as_ref().is_some_and(|current| {
-				current.is_preparing() && !current.refresh && current.item.video_id == *video_id
+				current.is_preparing() && !current.refresh && current.item.key == *key
 			})
 	}
 
@@ -1392,14 +1390,14 @@ impl GuildActor {
 		}
 		let guild = self.guild;
 		let depth = self.prefetch.depth();
-		let upcoming: Vec<VideoId> = match self
+		let upcoming: Vec<TrackKey> = match self
 			.deps
 			.db
 			.reader
 			.read(move |c| queue::peek(c, guild, depth))
 			.await
 		{
-			Ok(items) => items.into_iter().map(|q| q.item.video_id).collect(),
+			Ok(items) => items.into_iter().map(|q| q.item.key).collect(),
 			Err(error) => {
 				tracing::warn!(guild = guild.get(), %error, "先読みのためにキューを読めません");
 				return;
@@ -1433,7 +1431,7 @@ impl GuildActor {
 	/// ```ignore
 	/// self.prefetch_upcoming(upcoming).await;
 	/// ```
-	async fn prefetch_upcoming(&mut self, upcoming: Vec<VideoId>) {
+	async fn prefetch_upcoming(&mut self, upcoming: Vec<TrackKey>) {
 		if !self.prefetch_wanted() {
 			return;
 		}
@@ -1447,18 +1445,18 @@ impl GuildActor {
 		if let Some(stream) = plan.preload {
 			self.preload(stream).await;
 		}
-		if let Some(video_id) = plan.resolve {
+		if let Some(key) = plan.resolve {
 			let resolver = self.deps.resolver.clone();
 			let session = self.session;
 			let kind = TaskKind::Prefetch {
 				session,
-				video_id: video_id.clone(),
+				key: key.clone(),
 			};
 			self.spawn_task(kind, async move {
-				let result = resolver.resolve(&video_id, Priority::Prefetch).await;
+				let result = resolver.resolve(&key, Priority::Prefetch).await;
 				GuildMessage::Prefetched {
 					session,
-					video_id,
+					key,
 					result,
 				}
 			});
@@ -1472,28 +1470,28 @@ impl GuildActor {
 	/// - 結果は今のセッションの番号で照合する。退出やセッションの終わりの後の結果は捨てる
 	///
 	/// # 引数
-	/// - `video_id`: すぐ再生する曲 (キューの先頭、または復元の曲)
+	/// - `key`: すぐ再生する曲 (キューの先頭、または復元の曲)
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// self.spawn_early_resolve(item.video_id.clone());
+	/// self.spawn_early_resolve(item.key.clone());
 	/// ```
-	fn spawn_early_resolve(&mut self, video_id: VideoId) {
-		if !self.prefetch.begin_early(&video_id) {
+	fn spawn_early_resolve(&mut self, key: TrackKey) {
+		if !self.prefetch.begin_early(&key) {
 			return;
 		}
-		tracing::debug!(guild = self.guild.get(), video_id = %video_id.0, "接続を待つ間に解決を始めます");
+		tracing::debug!(guild = self.guild.get(), key = %key.0, "接続を待つ間に解決を始めます");
 		let resolver = self.deps.resolver.clone();
 		let session = self.session;
 		let kind = TaskKind::Prefetch {
 			session,
-			video_id: video_id.clone(),
+			key: key.clone(),
 		};
 		self.spawn_task(kind, async move {
-			let result = resolver.resolve(&video_id, Priority::Interactive).await;
+			let result = resolver.resolve(&key, Priority::Interactive).await;
 			GuildMessage::Prefetched {
 				session,
-				video_id,
+				key,
 				result,
 			}
 		});
@@ -1513,10 +1511,10 @@ impl GuildActor {
 	/// self.preload(stream).await;
 	/// ```
 	async fn preload(&mut self, stream: ResolvedStream) {
-		let video_id = stream.video_id.clone();
+		let key = stream.key.clone();
 		// ライブ配信と PipeInput の曲は準備しない (ライブ配信は play_stream で飛ばす)
 		if uses_pipe(&stream) {
-			self.prefetch.mark_preload_failed(video_id);
+			self.prefetch.mark_preload_failed(key);
 			return;
 		}
 		let format_id = stream.format_id.clone();
@@ -1527,10 +1525,10 @@ impl GuildActor {
 			.call_voice_within(limit, move |voice| voice.preload(request))
 			.await
 		{
-			Ok(track) => self.prefetch.mark_preloaded(video_id, track, format_id),
+			Ok(track) => self.prefetch.mark_preloaded(key, track, format_id),
 			Err(error) => {
 				tracing::warn!(guild = self.guild.get(), %error, "次の曲を準備できません");
-				self.prefetch.mark_preload_failed(video_id);
+				self.prefetch.mark_preload_failed(key);
 			}
 		}
 	}
@@ -1840,7 +1838,7 @@ impl GuildActor {
 	fn set_current(&mut self, item: Option<NewQueueItem>) {
 		// 前の曲の解決のやり直しの待ちは捨てる
 		let generation = self.advance_generation(RetryWait::Discard);
-		self.abort_stale_resolves(item.as_ref().map(|item| &item.video_id));
+		self.abort_stale_resolves(item.as_ref().map(|item| &item.key));
 		self.played_in_session |= item.is_some();
 		self.current = item.map(|item| CurrentTrack::new(item, generation));
 	}
@@ -2205,7 +2203,7 @@ fn play_request(
 ) -> PlayRequest {
 	let use_pipe = force_pipe || uses_pipe(&stream);
 	PlayRequest {
-		video_id: stream.video_id.clone(),
+		key: stream.key.clone(),
 		stream: Some(stream),
 		start_at,
 		volume,

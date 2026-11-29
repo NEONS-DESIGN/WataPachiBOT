@@ -7,7 +7,7 @@ use rusqlite::Connection;
 use watapachi_bot::config::{CacheConfig, DbConfig, DefaultsConfig, LimitsConfig};
 use watapachi_bot::db::queue::NewQueueItem;
 use watapachi_bot::db::{cache, history, settings, Database, DbError};
-use watapachi_bot::domain::{GuildId, PlaylistMeta, ResolvedStream, TrackMeta, UserId, VideoId};
+use watapachi_bot::domain::{GuildId, PlaylistMeta, ResolvedStream, TrackKey, TrackMeta, UserId};
 use watapachi_bot::lang::Lang;
 
 fn conn() -> Connection {
@@ -52,7 +52,7 @@ const DAY: i64 = cache::SECS_PER_DAY;
 
 fn item(n: u32) -> NewQueueItem {
 	NewQueueItem {
-		video_id: VideoId(format!("vid{n:08}")),
+		key: TrackKey(format!("vid{n:08}")),
 		title: format!("title {n}"),
 		duration_s: Some(n),
 		requester_id: UserId::new(7),
@@ -61,7 +61,7 @@ fn item(n: u32) -> NewQueueItem {
 
 fn meta(n: u32) -> TrackMeta {
 	TrackMeta {
-		video_id: VideoId(format!("vid{n:08}")),
+		key: TrackKey(format!("vid{n:08}")),
 		title: format!("title {n}"),
 		duration_s: Some(n),
 		thumbnail: Some(format!("https://example.invalid/{n}.jpg")),
@@ -72,7 +72,7 @@ fn stream(n: u32, expires_at: i64) -> ResolvedStream {
 	let mut headers = BTreeMap::new();
 	headers.insert("User-Agent".to_string(), "ua".to_string());
 	ResolvedStream {
-		video_id: VideoId(format!("vid{n:08}")),
+		key: TrackKey(format!("vid{n:08}")),
 		title: format!("title {n}"),
 		duration_s: Some(n),
 		url: format!("https://example.invalid/s/{n}"),
@@ -224,19 +224,17 @@ fn expired_stream_is_not_returned() {
 	let c = conn();
 	cache::put_stream(&c, &stream(1, 1000)).unwrap();
 	assert_eq!(
-		cache::get_stream(&c, &item(1).video_id, 500, 0).unwrap(),
+		cache::get_stream(&c, &item(1).key, 500, 0).unwrap(),
 		Some(stream(1, 1000))
 	);
-	assert!(cache::get_stream(&c, &item(1).video_id, 1000, 0)
+	assert!(cache::get_stream(&c, &item(1).key, 1000, 0)
 		.unwrap()
 		.is_none());
-	assert!(cache::get_stream(&c, &item(1).video_id, 2000, 0)
+	assert!(cache::get_stream(&c, &item(1).key, 2000, 0)
 		.unwrap()
 		.is_none());
-	cache::delete_stream(&c, &item(1).video_id).unwrap();
-	assert!(cache::get_stream(&c, &item(1).video_id, 0, 0)
-		.unwrap()
-		.is_none());
+	cache::delete_stream(&c, &item(1).key).unwrap();
+	assert!(cache::get_stream(&c, &item(1).key, 0, 0).unwrap().is_none());
 }
 
 #[test]
@@ -244,10 +242,10 @@ fn stream_within_margin_is_not_returned() {
 	let c = conn();
 	cache::put_stream(&c, &stream(1, 1000)).unwrap();
 	// 期限の 300 秒前までは使い、それ以降は余裕が足りないので返さない
-	assert!(cache::get_stream(&c, &item(1).video_id, 600, 300)
+	assert!(cache::get_stream(&c, &item(1).key, 600, 300)
 		.unwrap()
 		.is_some());
-	assert!(cache::get_stream(&c, &item(1).video_id, 701, 300)
+	assert!(cache::get_stream(&c, &item(1).key, 701, 300)
 		.unwrap()
 		.is_none());
 }
@@ -260,7 +258,7 @@ fn put_stream_overwrites_previous_entry() {
 	newer.url = "https://example.invalid/new".to_string();
 	cache::put_stream(&c, &newer).unwrap();
 	assert_eq!(
-		cache::get_stream(&c, &item(1).video_id, 0, 0).unwrap(),
+		cache::get_stream(&c, &item(1).key, 0, 0).unwrap(),
 		Some(newer)
 	);
 }
@@ -274,7 +272,7 @@ fn put_stream_keeps_entry_with_later_expiry() {
 	cache::put_stream(&c, &newer).unwrap();
 	cache::put_stream(&c, &stream(1, 1000)).unwrap();
 	assert_eq!(
-		cache::get_stream(&c, &item(1).video_id, 0, 0).unwrap(),
+		cache::get_stream(&c, &item(1).key, 0, 0).unwrap(),
 		Some(newer)
 	);
 }
@@ -285,9 +283,7 @@ fn live_stream_is_not_cached() {
 	let mut live = stream(1, 1000);
 	live.is_live = true;
 	cache::put_stream(&c, &live).unwrap();
-	assert!(cache::get_stream(&c, &item(1).video_id, 0, 0)
-		.unwrap()
-		.is_none());
+	assert!(cache::get_stream(&c, &item(1).key, 0, 0).unwrap().is_none());
 }
 
 #[test]
@@ -317,7 +313,7 @@ fn playlist(n: u32) -> PlaylistMeta {
 		title: Some("list".to_string()),
 		entries: (0..n)
 			.map(|i| TrackMeta {
-				video_id: VideoId(format!("p{i:010}")),
+				key: TrackKey(format!("p{i:010}")),
 				title: format!("p {i}"),
 				duration_s: if i % 2 == 0 { Some(i) } else { None },
 				thumbnail: None,
@@ -462,8 +458,8 @@ async fn purge_removes_only_expired_rows() {
 	let (expired, valid, search_rows, new_search, playlist_rows, item_rows, history_rows) =
 		read(&db, move |c| {
 			Ok((
-				cache::get_stream(c, &VideoId(format!("vid{:08}", 1)), 0, 0)?.is_none(),
-				cache::get_stream(c, &VideoId(format!("vid{:08}", 2)), 0, 0)?.is_some(),
+				cache::get_stream(c, &TrackKey(format!("vid{:08}", 1)), 0, 0)?.is_none(),
+				cache::get_stream(c, &TrackKey(format!("vid{:08}", 2)), 0, 0)?.is_some(),
 				row_count(c, "search_cache"),
 				cache::get_search(c, "new", now, DAY)?.is_some(),
 				row_count(c, "playlist_cache"),
@@ -625,11 +621,9 @@ fn stream_cache_keeps_available_at() {
 	let without = stream(2, now + 3600);
 	cache::put_stream(&c, &with).unwrap();
 	cache::put_stream(&c, &without).unwrap();
-	let got = cache::get_stream(&c, &with.video_id, now, 0)
-		.unwrap()
-		.unwrap();
+	let got = cache::get_stream(&c, &with.key, now, 0).unwrap().unwrap();
 	assert_eq!(got.available_at, Some(now + 5));
-	let got = cache::get_stream(&c, &without.video_id, now, 0)
+	let got = cache::get_stream(&c, &without.key, now, 0)
 		.unwrap()
 		.unwrap();
 	assert_eq!(got.available_at, None);

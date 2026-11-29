@@ -6,8 +6,7 @@
 
 use url::Url;
 
-use crate::domain::VideoId;
-use crate::resolver::cached::is_video_id;
+use crate::domain::{is_video_id, TrackKey};
 
 /// 動画とプレイリストの URL を受け付ける YouTube のホスト (小文字)。
 const YOUTUBE_HOSTS: &[&str] = &[
@@ -39,7 +38,7 @@ const SHORTS_PREFIX: &str = "/shorts/";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Query {
 	/// 動画 1 件。
-	Video(VideoId),
+	Video(TrackKey),
 	/// プレイリスト。`https://www.youtube.com/playlist?list=...` に組み立て直した URL を持つ。
 	Playlist(String),
 	/// 検索語 (前後の空白を除いたもの)。
@@ -164,7 +163,7 @@ fn param(url: &Url, name: &str) -> Option<String> {
 /// 分類の結果
 fn video(id: &str) -> Query {
 	if is_video_id(id) {
-		Query::Video(VideoId(id.to_owned()))
+		Query::Video(TrackKey(id.to_owned()))
 	} else {
 		Query::Unsupported
 	}
@@ -191,7 +190,7 @@ mod tests {
 	const ID: &str = "dQw4w9WgXcQ";
 
 	fn video_of(id: &str) -> Query {
-		Query::Video(VideoId(id.to_string()))
+		Query::Video(TrackKey(id.to_string()))
 	}
 
 	#[test]

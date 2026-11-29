@@ -13,7 +13,7 @@ use tokio::task::{Id, JoinError};
 
 use super::GuildActor;
 use crate::audio::backend::AudioError;
-use crate::domain::{ResolveError, VideoId};
+use crate::domain::{ResolveError, TrackKey};
 use crate::guild::message::{CommandContext, GuildMessage, LookupKind, VoiceLink};
 use crate::guild::voice_call::with_timeout;
 
@@ -28,11 +28,11 @@ pub(super) enum TaskKind {
 	Connect(u64),
 	Resolve {
 		generation: u64,
-		video_id: VideoId,
+		key: TrackKey,
 	},
 	Prefetch {
 		session: u64,
-		video_id: VideoId,
+		key: TrackKey,
 	},
 }
 
@@ -66,17 +66,14 @@ impl TaskKind {
 					"接続の処理が異常終了しました".to_owned(),
 				)),
 			},
-			Self::Resolve {
+			Self::Resolve { generation, key } => GuildMessage::Resolved {
 				generation,
-				video_id,
-			} => GuildMessage::Resolved {
-				generation,
-				video_id,
+				key,
 				result: Err(ResolveError::Unavailable),
 			},
-			Self::Prefetch { session, video_id } => GuildMessage::Prefetched {
+			Self::Prefetch { session, key } => GuildMessage::Prefetched {
 				session,
-				video_id,
+				key,
 				result: Err(ResolveError::Unavailable),
 			},
 		}
@@ -184,12 +181,12 @@ impl GuildActor {
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// self.abort_stale_resolves(Some(&item.video_id));
+	/// self.abort_stale_resolves(Some(&item.key));
 	/// ```
-	pub(super) fn abort_stale_resolves(&mut self, keep: Option<&VideoId>) {
+	pub(super) fn abort_stale_resolves(&mut self, keep: Option<&TrackKey>) {
 		for (kind, handle) in self.task_kinds.values() {
-			if let TaskKind::Resolve { video_id, .. } = kind {
-				if Some(video_id) != keep {
+			if let TaskKind::Resolve { key, .. } = kind {
+				if Some(key) != keep {
 					handle.abort();
 				}
 			}

@@ -18,19 +18,19 @@ use watapachi_bot::audio::backend::{
 	AudioBackend, AudioError, AudioEvent, DisconnectKind, PlayRequest, TrackId, VoiceHealth,
 };
 use watapachi_bot::domain::{
-	ChannelId, GuildId, Priority, ResolveError, ResolveErrorCode, ResolvedStream, VideoId,
+	ChannelId, GuildId, Priority, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey,
 };
 use watapachi_bot::guild::message::GuildMessage;
 use watapachi_bot::guild::notifier::{Notice, Notifier};
 use watapachi_bot::resolver::Resolver;
 
-fn video(id: &str) -> VideoId {
-	VideoId(id.to_string())
+fn video(id: &str) -> TrackKey {
+	TrackKey(id.to_string())
 }
 
 fn stream(id: &str) -> ResolvedStream {
 	ResolvedStream {
-		video_id: video(id),
+		key: video(id),
 		title: format!("title-{id}"),
 		duration_s: Some(10),
 		url: "http://localhost/audio".to_string(),
@@ -46,7 +46,7 @@ fn stream(id: &str) -> ResolvedStream {
 
 fn request(id: &str) -> PlayRequest {
 	PlayRequest {
-		video_id: video(id),
+		key: video(id),
 		stream: None,
 		start_at: Duration::ZERO,
 		volume: 1.0,

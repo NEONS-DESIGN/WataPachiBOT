@@ -13,10 +13,10 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use watapachi_bot::config::{CacheConfig, DbConfig, PlaybackConfig};
 use watapachi_bot::db::Database;
-use watapachi_bot::domain::{Priority, ResolveError, ResolveErrorCode, VideoId};
+use watapachi_bot::domain::{is_video_id, Priority, ResolveError, ResolveErrorCode, TrackKey};
 use watapachi_bot::resolver::cached::{
-	available_wait, is_video_id, normalize_query, parse_content_range_total, CachedResolver,
-	HttpStreamLength, StreamLength,
+	available_wait, normalize_query, parse_content_range_total, CachedResolver, HttpStreamLength,
+	StreamLength,
 };
 use watapachi_bot::resolver::protocol::WorkerRequest;
 use watapachi_bot::resolver::Resolver;
@@ -111,8 +111,8 @@ fn resolve_reply(expires_in: i64, filesize: Option<u64>) -> Result<Value, Resolv
 	Ok(v)
 }
 
-fn vid() -> VideoId {
-	VideoId("abcdefghijk".to_string())
+fn vid() -> TrackKey {
+	TrackKey("abcdefghijk".to_string())
 }
 
 /// 切り離したキャッシュの保存を待つ上限。
@@ -313,7 +313,7 @@ async fn search_cache_hit_skips_worker() {
 		.await
 		.unwrap();
 	assert_eq!(f.client.requests().len(), 1);
-	assert_eq!(a.video_id, b.video_id);
+	assert_eq!(a.key, b.key);
 	assert_eq!(b.duration_s, Some(200));
 }
 
@@ -483,7 +483,7 @@ async fn bad_playlist_entry_is_skipped() {
 		]
 	}))]);
 	let list = f.resolver.flat_playlist(PL, 10).await.unwrap();
-	let ids: Vec<&str> = list.entries.iter().map(|e| e.video_id.0.as_str()).collect();
+	let ids: Vec<&str> = list.entries.iter().map(|e| e.key.0.as_str()).collect();
 	assert_eq!(ids, ["aaaaaaaaaaa", "bbbbbbbbbbb"]);
 	settle().await;
 	// 捨てた要素があるので全件とは言えず、大きい上限では取り直す

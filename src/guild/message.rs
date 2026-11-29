@@ -7,7 +7,7 @@ use tokio::sync::oneshot;
 use crate::audio::backend::{AudioError, AudioEvent, VoiceSession};
 use crate::db::playback::PlaybackState;
 use crate::domain::{
-	ChannelId, PlaylistMeta, ResolveError, ResolvedStream, TrackMeta, UserId, VideoId,
+	ChannelId, PlaylistMeta, ResolveError, ResolvedStream, TrackKey, TrackMeta, UserId,
 };
 
 /// アクターのメールボックスに届くメッセージ。
@@ -23,7 +23,7 @@ pub enum GuildMessage {
 	/// 解決の完了。`generation` が古ければアクターが捨てる。
 	Resolved {
 		generation: u64,
-		video_id: VideoId,
+		key: TrackKey,
 		result: Result<ResolvedStream, ResolveError>,
 	},
 	/// ボイスチャンネルの聞き手 (Bot 以外) の人数の変化。
@@ -54,7 +54,7 @@ pub enum GuildMessage {
 	/// `session` が今のセッションの番号と違えば、アクターが捨てる。
 	Prefetched {
 		session: u64,
-		video_id: VideoId,
+		key: TrackKey,
 		result: Result<ResolvedStream, ResolveError>,
 	},
 }

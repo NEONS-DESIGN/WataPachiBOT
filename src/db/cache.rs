@@ -17,7 +17,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{now_secs, DbError, DbWriter};
 use crate::config::CacheConfig;
-use crate::domain::{PlaylistMeta, ResolvedStream, TrackMeta, VideoId};
+use crate::domain::{PlaylistMeta, ResolvedStream, TrackKey, TrackMeta};
 
 /// キャッシュできるプロトコル。
 /// - https 以外 (HLS など) は PipeInput で再生し、URL そのものを再利用しないため保存しない
@@ -39,7 +39,7 @@ fn json_error(e: serde_json::Error, column: usize) -> rusqlite::Error {
 /// `track_meta` を挿入または更新する。サムネイルは `thumbnail` が Some のときだけ更新する。
 fn upsert_track_meta(
 	c: &Connection,
-	video_id: &VideoId,
+	key: &TrackKey,
 	title: &str,
 	duration_s: Option<u32>,
 	thumbnail: Option<&str>,
@@ -54,16 +54,14 @@ fn upsert_track_meta(
 			thumbnail  = COALESCE(excluded.thumbnail, track_meta.thumbnail),
 			fetched_at = excluded.fetched_at",
 	)?
-	.execute(params![
-		video_id.0, title, duration_s, thumbnail, fetched_at
-	])?;
+	.execute(params![key.0, title, duration_s, thumbnail, fetched_at])?;
 	Ok(())
 }
 
 /// ストリームのキャッシュを返す。
 ///
 /// # 引数
-/// - `video_id`: 動画 ID
+/// - `key`: 曲の識別子
 /// - `now`: 現在の UNIX 秒
 /// - `margin_secs`: 期限までにこの秒数以上の余裕があるものだけ返す
 ///
@@ -75,11 +73,11 @@ fn upsert_track_meta(
 ///
 /// # 呼び出し例
 /// ```ignore
-/// let hit = cache::get_stream(c, &video_id, now, 300)?;
+/// let hit = cache::get_stream(c, &key, now, 300)?;
 /// ```
 pub fn get_stream(
 	c: &Connection,
-	video_id: &VideoId,
+	key: &TrackKey,
 	now: i64,
 	margin_secs: i64,
 ) -> Result<Option<ResolvedStream>, DbError> {
@@ -90,13 +88,13 @@ pub fn get_stream(
 			 WHERE r.video_id = ?1 AND r.expires_at > ?2",
 		)?
 		.query_row(
-			params![video_id.0, now.saturating_add(margin_secs)],
+			params![key.0, now.saturating_add(margin_secs)],
 			|r| {
 				let headers: String = r.get(1)?;
 				let http_headers: BTreeMap<String, String> =
 					serde_json::from_str(&headers).map_err(|e| json_error(e, 1))?;
 				Ok(ResolvedStream {
-					video_id: video_id.clone(),
+					key: key.clone(),
 					title: r.get(5)?,
 					duration_s: r.get(6)?,
 					url: r.get(0)?,
@@ -134,7 +132,7 @@ pub fn put_stream(c: &Connection, stream: &ResolvedStream) -> Result<(), DbError
 		.map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
 	upsert_track_meta(
 		c,
-		&stream.video_id,
+		&stream.key,
 		&stream.title,
 		stream.duration_s,
 		None,
@@ -154,7 +152,7 @@ pub fn put_stream(c: &Connection, stream: &ResolvedStream) -> Result<(), DbError
 		 WHERE excluded.expires_at >= resolve_cache.expires_at",
 	)?
 	.execute(params![
-		stream.video_id.0,
+		stream.key.0,
 		stream.url,
 		headers,
 		stream.filesize as i64,
@@ -169,9 +167,9 @@ pub fn put_stream(c: &Connection, stream: &ResolvedStream) -> Result<(), DbError
 ///
 /// # エラー
 /// - SQLite のエラー
-pub fn delete_stream(c: &Connection, video_id: &VideoId) -> Result<(), DbError> {
+pub fn delete_stream(c: &Connection, key: &TrackKey) -> Result<(), DbError> {
 	c.prepare_cached("DELETE FROM resolve_cache WHERE video_id = ?1")?
-		.execute([&video_id.0])?;
+		.execute([&key.0])?;
 	Ok(())
 }
 
@@ -201,7 +199,7 @@ pub fn get_search(
 		)?
 		.query_row(params![query, ttl_secs, now], |r| {
 			Ok(TrackMeta {
-				video_id: VideoId(r.get(0)?),
+				key: TrackKey(r.get(0)?),
 				title: r.get(1)?,
 				duration_s: r.get(2)?,
 				thumbnail: r.get(3)?,
@@ -223,7 +221,7 @@ pub fn get_search(
 pub fn put_search(c: &Connection, query: &str, meta: &TrackMeta, now: i64) -> Result<(), DbError> {
 	upsert_track_meta(
 		c,
-		&meta.video_id,
+		&meta.key,
 		&meta.title,
 		meta.duration_s,
 		meta.thumbnail.as_deref(),
@@ -232,7 +230,7 @@ pub fn put_search(c: &Connection, query: &str, meta: &TrackMeta, now: i64) -> Re
 	c.prepare_cached(
 		"INSERT OR REPLACE INTO search_cache (query, video_id, fetched_at) VALUES (?1, ?2, ?3)",
 	)?
-	.execute(params![query, meta.video_id.0, now])?;
+	.execute(params![query, meta.key.0, now])?;
 	Ok(())
 }
 
@@ -243,7 +241,7 @@ pub fn put_search(c: &Connection, query: &str, meta: &TrackMeta, now: i64) -> Re
 /// - `track_meta` は消さない (`resolve_cache` との結合にも使い、期限で消える)
 ///
 /// # 引数
-/// - `video_id`: 動画 ID
+/// - `key`: 曲の識別子
 ///
 /// # 戻り値
 /// 削除した行の数。
@@ -255,10 +253,10 @@ pub fn put_search(c: &Connection, query: &str, meta: &TrackMeta, now: i64) -> Re
 /// ```ignore
 /// let n = writer.run(move |c| cache::delete_search_by_video(c, &id)).await?;
 /// ```
-pub fn delete_search_by_video(c: &Connection, video_id: &VideoId) -> Result<usize, DbError> {
+pub fn delete_search_by_video(c: &Connection, key: &TrackKey) -> Result<usize, DbError> {
 	let removed = c
 		.prepare_cached("DELETE FROM search_cache WHERE video_id = ?1")?
-		.execute([&video_id.0])?;
+		.execute([&key.0])?;
 	Ok(removed)
 }
 
@@ -307,7 +305,7 @@ pub fn get_playlist(
 		)?
 		.query_map(params![url, i64::from(limit)], |r| {
 			Ok(TrackMeta {
-				video_id: VideoId(r.get(0)?),
+				key: TrackKey(r.get(0)?),
 				title: r.get(1)?,
 				duration_s: r.get(2)?,
 				thumbnail: None,
@@ -357,7 +355,7 @@ pub fn put_playlist(
 		stmt.execute(params![
 			url,
 			idx as i64,
-			entry.video_id.0,
+			entry.key.0,
 			entry.title,
 			entry.duration_s
 		])?;

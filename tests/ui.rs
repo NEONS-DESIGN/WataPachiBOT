@@ -7,7 +7,7 @@ use twilight_model::channel::message::Embed;
 use twilight_model::id::Id;
 
 use watapachi_bot::config::{Config, UiConfig};
-use watapachi_bot::domain::VideoId;
+use watapachi_bot::domain::TrackKey;
 use watapachi_bot::error::ConfigError;
 use watapachi_bot::gateway::requester::{requester_from, RequesterSource};
 use watapachi_bot::guild::notifier::{Card, Notice, PlaylistCard, TrackCard};
@@ -227,7 +227,7 @@ fn notice_embed_fills_prefix() {
 fn track_card() -> TrackCard {
 	TrackCard {
 		guild: Id::new(1),
-		video_id: VideoId("abcdefghijk".to_owned()),
+		key: TrackKey("abcdefghijk".to_owned()),
 		title: "曲名".to_owned(),
 		duration_s: Some(225),
 		requester: Id::new(30),
@@ -346,7 +346,7 @@ fn playlist_card() -> PlaylistCard {
 		guild: Id::new(1),
 		title: Some("名前".to_owned()),
 		url: "https://www.youtube.com/playlist?list=PLx".to_owned(),
-		first_video: Some(VideoId("abcdefghijk".to_owned())),
+		first_video: Some(TrackKey("abcdefghijk".to_owned())),
 		added: 25,
 		rejected: 0,
 		requester: Id::new(30),
@@ -439,13 +439,13 @@ fn track_page_lines() {
 	let lines = vec![
 		TrackLine {
 			number: 1,
-			video_id: VideoId("aaaaaaaaaaa".to_owned()),
+			key: TrackKey("aaaaaaaaaaa".to_owned()),
 			title: "一曲目".to_owned(),
 			duration_s: Some(125),
 		},
 		TrackLine {
 			number: 2,
-			video_id: VideoId("bbbbbbbbbbb".to_owned()),
+			key: TrackKey("bbbbbbbbbbb".to_owned()),
 			title: "い".repeat(60),
 			duration_s: None,
 		},
@@ -471,7 +471,7 @@ fn track_page_drops_links_near_limit() {
 	let lines: Vec<TrackLine> = (1..=PER_PAGE * 20)
 		.map(|n| TrackLine {
 			number: n,
-			video_id: VideoId("aaaaaaaaaaa".to_owned()),
+			key: TrackKey("aaaaaaaaaaa".to_owned()),
 			title: "x".repeat(45),
 			duration_s: Some(1),
 		})
@@ -488,7 +488,7 @@ fn track_page_plain_rows_are_escaped() {
 	let lines: Vec<TrackLine> = (1..=10)
 		.map(|n| TrackLine {
 			number: n,
-			video_id: VideoId("aaaaaaaaaaa".to_owned()),
+			key: TrackKey("aaaaaaaaaaa".to_owned()),
 			title: "*x*\nsecond".to_owned(),
 			duration_s: Some(1),
 		})

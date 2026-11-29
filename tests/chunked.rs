@@ -19,7 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use watapachi_bot::audio::chunked::{
 	ChunkConfig, ChunkError, ChunkedRequest, ChunkedStream, UrlRefresher, EXPIRY_RECHECK_INTERVAL,
 };
-use watapachi_bot::domain::{ResolveError, ResolvedStream, VideoId};
+use watapachi_bot::domain::{ResolveError, ResolvedStream, TrackKey};
 
 use range_server::RangeServer;
 
@@ -40,7 +40,7 @@ fn now() -> i64 {
 
 fn resolved(url: String, filesize: u64, expires_at: Option<i64>) -> ResolvedStream {
 	ResolvedStream {
-		video_id: VideoId("dQw4w9WgXcQ".to_owned()),
+		key: TrackKey("dQw4w9WgXcQ".to_owned()),
 		title: "title".to_owned(),
 		duration_s: Some(10),
 		url,
@@ -99,7 +99,7 @@ impl FakeRefresher {
 impl UrlRefresher for FakeRefresher {
 	async fn refresh(
 		&self,
-		_video_id: &VideoId,
+		_key: &TrackKey,
 		format_id: &str,
 	) -> Result<ResolvedStream, ResolveError> {
 		self.calls.fetch_add(1, Ordering::SeqCst);

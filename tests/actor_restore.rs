@@ -25,7 +25,7 @@ use watapachi_bot::audio::backend::{
 use watapachi_bot::db::playback::{self, PlaybackState};
 use watapachi_bot::db::queue::{self, NewQueueItem};
 use watapachi_bot::domain::{
-	ChannelId, GuildId, Priority, ResolveError, ResolveErrorCode, UserId, VideoId,
+	ChannelId, GuildId, Priority, ResolveError, ResolveErrorCode, TrackKey, UserId,
 };
 use watapachi_bot::guild::message::{GuildCommand, GuildMessage, RestoreRequest};
 use watapachi_bot::guild::restore::restore_all;
@@ -43,9 +43,9 @@ fn saved_text() -> ChannelId {
 	ChannelId::new(SAVED_TEXT)
 }
 
-fn item(id: &VideoId) -> NewQueueItem {
+fn item(id: &TrackKey) -> NewQueueItem {
 	NewQueueItem {
-		video_id: id.clone(),
+		key: id.clone(),
 		title: title(id),
 		duration_s: Some(10),
 		requester_id: UserId::new(USER),
@@ -57,7 +57,7 @@ fn millis(position: Duration) -> u64 {
 }
 
 /// 保存されていた再生状態。ボイスチャンネルは `voice()`、通知先は `saved_text()`。
-fn saved_state(guild: GuildId, id: &VideoId, position: Duration, paused: bool) -> PlaybackState {
+fn saved_state(guild: GuildId, id: &TrackKey, position: Duration, paused: bool) -> PlaybackState {
 	PlaybackState {
 		guild_id: guild,
 		voice_channel_id: voice(),
@@ -74,7 +74,7 @@ async fn save_state(env: &Env, state: PlaybackState) {
 }
 
 /// ギルドのキューの末尾へ曲を入れる。
-async fn enqueue(env: &Env, guild: GuildId, ids: &[&VideoId]) {
+async fn enqueue(env: &Env, guild: GuildId, ids: &[&TrackKey]) {
 	let items: Vec<NewQueueItem> = ids.iter().map(|id| item(id)).collect();
 	env.write(move |c| queue::append(c, guild, &items, QUEUE_LIMIT).map(|_| ()))
 		.await;
@@ -112,7 +112,7 @@ fn last_play(audio: &FakeAudio) -> PlayRequest {
 }
 
 /// 動画 URL の `?p` で 1 曲を再生し、再生の開始まで処理させる。
-async fn play_one(env: &Env, id: &VideoId) {
+async fn play_one(env: &Env, id: &TrackKey) {
 	env.set_videos(&[id]);
 	env.play(&watch_url(id));
 	wait_until("再生の開始", || started(&env.audio, id)).await;
@@ -162,16 +162,16 @@ async fn block_writer(
 }
 
 /// ギルドのキューの動画 ID を順に返す。
-fn queue_of(env: &Env, guild: GuildId) -> Vec<VideoId> {
+fn queue_of(env: &Env, guild: GuildId) -> Vec<TrackKey> {
 	queue::list(&env.conn(), guild, 0, QUEUE_LIMIT)
 		.unwrap()
 		.into_iter()
-		.map(|q| q.item.video_id)
+		.map(|q| q.item.key)
 		.collect()
 }
 
 /// 今の曲の失敗を音声バックエンドから知らせる。
-async fn fail_current(env: &Env, id: &VideoId) {
+async fn fail_current(env: &Env, id: &TrackKey) {
 	let track = track_for(&env.audio, id).unwrap();
 	env.audio
 		.emit(AudioEvent::TrackFailed {
@@ -275,7 +275,7 @@ async fn restore_seeks_to_saved_position() {
 	assert_eq!(plays(&env.audio), vec![expected]);
 	assert_eq!(pauses(&env.audio), 0);
 	// 再生状態は残り、以後の操作も通る
-	assert_eq!(env.playback()[0].item.video_id, a);
+	assert_eq!(env.playback()[0].item.key, a);
 	env.send(GuildCommand::Pause);
 	wait_until("一時停止の通知", || env.has_notice("control.paused")).await;
 }
@@ -472,7 +472,7 @@ async fn restore_resolve_failure_skips_to_next() {
 	assert!(!env.has_notice("play.restored"));
 	assert!(!env.has_notice("play.restored_paused"));
 	let state = &env.playback()[0];
-	assert_eq!(state.item.video_id, b);
+	assert_eq!(state.item.key, b);
 	assert_eq!((state.position_ms, state.paused), (0, false));
 	assert!(env.queue_ids().is_empty());
 }
@@ -487,7 +487,7 @@ async fn shutdown_saves_position_keeps_state_and_disconnects() {
 	env.shutdown_all().await;
 	wait_saved(&env, (33_000, false)).await;
 	assert!(disconnected(&env.audio));
-	assert_eq!(env.playback()[0].item.video_id, a);
+	assert_eq!(env.playback()[0].item.key, a);
 	assert!(!env.registry.contains(guild()));
 
 	// 一時停止中は一時停止のまま保存する
@@ -527,7 +527,7 @@ async fn restart_round_trip() {
 	};
 	assert_eq!(plays(&env.audio), vec![expected]);
 	assert_eq!(env.queue_ids(), vec![b.clone()]);
-	assert_eq!(env.playback()[0].item.video_id, a);
+	assert_eq!(env.playback()[0].item.key, a);
 	assert!(env.has_notice("play.restored"));
 	end_track(&env, &a).await;
 	wait_until("2 曲目の再生", || started(&env.audio, &b)).await;
@@ -555,7 +555,7 @@ async fn restore_while_session_active_requeues_track() {
 	env.barrier().await;
 	assert_eq!(connects(&env.audio), 1);
 	assert_eq!(plays(&env.audio).len(), 1);
-	assert_eq!(env.playback()[0].item.video_id, b);
+	assert_eq!(env.playback()[0].item.key, b);
 }
 
 /// 再生中に届いた復元 (別のチャンネル、聞き手 0 人) の聴者の数で、今のセッションの聴者の数を上書きしないこと。
@@ -672,7 +672,7 @@ async fn restore_keeps_state_when_mailbox_full() {
 	env.write(|_| Ok(())).await;
 	assert!(finished, "復元が書き込みを待った");
 	assert_eq!(env.queue_ids(), vec![b]);
-	assert_eq!(env.playback()[0].item.video_id, a);
+	assert_eq!(env.playback()[0].item.key, a);
 	assert_eq!(connects(&env.audio), 1);
 }
 
@@ -686,7 +686,7 @@ async fn restore_without_listeners_keeps_active_session_state() {
 	// 読み込むのは今のセッションの行。聞き手が 0 人でも、セッション中のアクターの行を消さない
 	restore(&env, Some(0)).await;
 	env.barrier().await;
-	assert_eq!(env.playback()[0].item.video_id, a);
+	assert_eq!(env.playback()[0].item.key, a);
 	// 今再生中の曲をキューへ重ねて入れない
 	assert_eq!(env.queue_ids(), vec![b]);
 	assert_eq!(connects(&env.audio), 1);
