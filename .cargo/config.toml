@@ -1,0 +1,12 @@
+# ビルドの設定
+# - 手元だけの設定 (手元の複製への path の patch など) は config.local.toml に書く。このファイルからは読み込むだけで、config.local.toml は Git に載せない
+# - config.local.toml が無くても、そのままビルドできる
+include = [{ path = "config.local.toml", optional = true }]
+
+# CPU の命令を有効にしてビルドする
+# - AES-GCM (aes・ghash) が実行時の CPU の判定を通らず、AES-NI・PCLMULQDQ を直接使う
+# - x86-64-v3 は AVX2・BMI2・FMA などを含む (Intel の Haswell・AMD の Zen 以降)。AES・PCLMULQDQ は含まないので別に足す
+# - 注意: これらの命令に対応しない CPU では、起動の直後に不正な命令で落ちる
+# - 注意: 環境変数 RUSTFLAGS を設定すると、この指定は使われない
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "target-feature=+aes,+pclmulqdq"]

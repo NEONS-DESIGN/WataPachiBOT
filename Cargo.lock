@@ -687,7 +687,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 [[package]]
 name = "davey"
 version = "0.2.0"
-source = "git+https://github.com/NEONS-DESIGN/davey?branch=watapachi#c88895e1bdf6ca25b8695ecfa44f7e21e9e4367a"
+source = "git+https://github.com/NEONS-DESIGN/davey?branch=watapachi#f697706950d97f631fe214cd6791507da1a21eab"
 dependencies = [
  "aead 0.5.2",
  "aes 0.8.4",

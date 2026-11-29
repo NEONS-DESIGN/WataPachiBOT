@@ -71,6 +71,11 @@ tokio = { version = "1", features = ["test-util"] }
 lto = "fat"
 codegen-units = 1
 
+# tls_codec は debug assertion が有効だと、切り詰められた入力で誤りを返さずに panic する
+# - 壊れた MLS のメッセージが届いたときも、debug ビルドで release と同じく誤りを返させる
+[profile.dev.package.tls_codec]
+debug-assertions = false
+
 # Songbird はフォーク (DAVE 送信統計、シークの修正、serenity の削除などを加えたもの) のブランチを使う
 # - 使うコミットは Cargo.lock が決める。取り込むときは `cargo update -p songbird` を走らせる
 [patch.crates-io]
