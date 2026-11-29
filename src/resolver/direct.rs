@@ -39,6 +39,8 @@ const DOCUMENT_TYPES: [&str; 5] = [
 	"application/javascript",
 	"application/pdf",
 ];
+/// 転送の回数が上限を超えたときの文言。
+const MSG_TOO_MANY_REDIRECTS: &str = "転送が多すぎます";
 /// RFC 5987 の `filename*` の値で、文字集合と言語と値を分ける区切り。
 const EXT_VALUE_SEPARATOR: char = '\'';
 /// 題名に使える文字集合 (`filename*` の先頭の指定)。
@@ -126,13 +128,32 @@ impl DirectResolver {
 			.map_err(|_| ResolveError::Timeout)?
 			.map_err(|e| send_error(&url, e))?;
 
+		let content_type = response
+			.headers()
+			.get(CONTENT_TYPE)
+			.and_then(|v| v.to_str().ok());
+		// Range を無視して 200 で返す貼り付けのページは、Range の誤りより先に種類で断る
+		let is_body_status = matches!(
+			response.status(),
+			StatusCode::OK | StatusCode::PARTIAL_CONTENT
+		);
+		if is_body_status && content_type.is_some_and(is_document_type) {
+			return Err(coded(ResolveErrorCode::NotAudio, "not an audio file"));
+		}
 		let total = match response.status() {
-			StatusCode::PARTIAL_CONTENT => response
-				.headers()
-				.get(CONTENT_RANGE)
-				.and_then(|v| v.to_str().ok())
-				.and_then(parse_content_range_total)
-				.ok_or_else(|| coded(ResolveErrorCode::NoRange, "no content length"))?,
+			StatusCode::PARTIAL_CONTENT => {
+				let total = response
+					.headers()
+					.get(CONTENT_RANGE)
+					.and_then(|v| v.to_str().ok())
+					.and_then(parse_content_range_total)
+					.ok_or_else(|| coded(ResolveErrorCode::NoRange, "no content length"))?;
+				// 空のファイルは再生できない
+				if total == 0 {
+					return Err(coded(ResolveErrorCode::NotAudio, "empty file"));
+				}
+				total
+			}
 			StatusCode::OK => return Err(coded(ResolveErrorCode::NoRange, "range ignored")),
 			StatusCode::NOT_FOUND | StatusCode::GONE => {
 				return Err(coded(ResolveErrorCode::NotFound, "not found"))
@@ -148,13 +169,6 @@ impl DirectResolver {
 			}
 		};
 
-		let content_type = response
-			.headers()
-			.get(CONTENT_TYPE)
-			.and_then(|v| v.to_str().ok());
-		if content_type.is_some_and(is_document_type) {
-			return Err(coded(ResolveErrorCode::NotAudio, "not an audio file"));
-		}
 		let disposition = response
 			.headers()
 			.get(CONTENT_DISPOSITION)
@@ -219,6 +233,9 @@ fn send_error(url: &Url, error: reqwest::Error) -> ResolveError {
 	}
 	if error.is_timeout() {
 		return ResolveError::Timeout;
+	}
+	if error.is_redirect() {
+		return coded(ResolveErrorCode::UnsupportedUrl, MSG_TOO_MANY_REDIRECTS);
 	}
 	coded(
 		ResolveErrorCode::Internal,
@@ -327,15 +344,31 @@ fn disposition_filename(value: &str) -> Option<String> {
 		};
 		let raw = raw.trim();
 		match name.trim().to_ascii_lowercase().as_str() {
-			"filename*" => extended = decode_ext_value(raw),
-			"filename" => plain = Some(raw.trim_matches('"').to_owned()),
+			"filename*" => extended = decode_ext_value(raw).and_then(|n| sanitize_name(&n)),
+			"filename" => plain = sanitize_name(raw.trim_matches('"')),
 			_ => {}
 		}
 	}
-	extended
-		.or(plain)
-		.map(|name| name.trim().to_owned())
-		.filter(|name| !name.is_empty())
+	extended.or(plain)
+}
+
+/// ファイル名を表示に使える形にする。
+///
+/// - `/` と `\` までの前の部分を捨てて基本名だけにし、制御文字を除く
+///
+/// # 引数
+/// - `name`: ヘッダーから取り出したファイル名
+///
+/// # 戻り値
+/// 整えた名前。空になれば None
+///
+/// # 例
+/// `assert_eq!(sanitize_name("../../x.mp3"), Some("x.mp3".to_owned()));`
+fn sanitize_name(name: &str) -> Option<String> {
+	let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+	let cleaned: String = base.chars().filter(|c| !c.is_control()).collect();
+	let cleaned = cleaned.trim().to_owned();
+	(!cleaned.is_empty()).then_some(cleaned)
 }
 
 /// RFC 5987 の拡張値 (`UTF-8''%E6%9B%B2.flac`) を復号する。

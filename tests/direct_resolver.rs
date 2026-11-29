@@ -6,6 +6,11 @@
 #[path = "support/range_server.rs"]
 mod range_server;
 
+use std::time::Duration;
+
+use axum::http::{header, StatusCode};
+use axum::response::Response;
+use axum::Router;
 use tempfile::TempDir;
 use watapachi_bot::config::{DbConfig, DirectConfig, PlaybackConfig};
 use watapachi_bot::db::Database;
@@ -219,4 +224,168 @@ fn title_falls_back_in_order() {
 	);
 	let root: reqwest::Url = "https://cdn.example.com/".parse().unwrap();
 	assert_eq!(title_from(None, &root), "cdn.example.com");
+}
+
+/// 決まった応答を返すだけの小さなサーバーを起動し、URL を返す。
+async fn canned_server(status: StatusCode, headers: Vec<(&'static str, String)>) -> String {
+	let app = Router::new().fallback(move || {
+		let headers = headers.clone();
+		async move {
+			let mut builder = Response::builder().status(status);
+			for (name, value) in headers {
+				builder = builder.header(name, value);
+			}
+			builder.body(axum::body::Body::empty()).unwrap()
+		}
+	});
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
+	tokio::spawn(async move {
+		let _ = axum::serve(listener, app).await;
+	});
+	format!("http://{addr}/a.mp3")
+}
+
+/// loopback だけを通すフィルタ。
+fn loopback_only() -> AddressFilter {
+	AddressFilter::new(|ip| !ip.is_loopback() && is_blocked_ip(ip))
+}
+
+#[tokio::test]
+async fn partial_content_without_a_usable_length_is_no_range() {
+	let f = resolver();
+	for range in [None, Some("bytes 0-0/*"), Some("garbage")] {
+		let headers = range
+			.map(|v| vec![(header::CONTENT_RANGE.as_str(), v.to_owned())])
+			.unwrap_or_default();
+		let url = canned_server(StatusCode::PARTIAL_CONTENT, headers).await;
+		let result = f.resolver.resolve_direct(&key(&url)).await;
+		assert_eq!(code_of(result), ResolveErrorCode::NoRange, "{range:?}");
+	}
+}
+
+#[tokio::test]
+async fn empty_file_is_not_audio() {
+	let f = resolver();
+	let url = canned_server(
+		StatusCode::PARTIAL_CONTENT,
+		vec![(header::CONTENT_RANGE.as_str(), "bytes 0-0/0".to_owned())],
+	)
+	.await;
+	let result = f.resolver.resolve_direct(&key(&url)).await;
+	assert_eq!(code_of(result), ResolveErrorCode::NotAudio);
+}
+
+#[tokio::test]
+async fn redirect_to_a_blocked_address_is_blocked() {
+	let f = resolver();
+	let url = canned_server(
+		StatusCode::FOUND,
+		vec![(header::LOCATION.as_str(), "http://10.1.2.3/x".to_owned())],
+	)
+	.await;
+	let result = f.resolver.resolve_direct(&key(&url)).await;
+	assert_eq!(code_of(result), ResolveErrorCode::Blocked);
+}
+
+#[tokio::test]
+async fn too_many_redirects_is_a_distinct_error() {
+	let config = DirectConfig {
+		max_redirects: 2,
+		..DirectConfig::default()
+	};
+	let f = build(loopback_only(), config);
+	// 自分自身へ転送し続ける。Location は相対にして、どのポートでも同じ形にする
+	let url = canned_server(
+		StatusCode::FOUND,
+		vec![(header::LOCATION.as_str(), "/a.mp3".to_owned())],
+	)
+	.await;
+	match f.resolver.resolve_direct(&key(&url)).await {
+		Err(ResolveError::Worker { code, message }) => {
+			assert_eq!(code, ResolveErrorCode::UnsupportedUrl);
+			assert!(message.contains("転送が多すぎます"), "{message}");
+		}
+		other => panic!("想定外: {other:?}"),
+	}
+}
+
+#[tokio::test]
+async fn slow_server_times_out() {
+	let server = RangeServer::start(vec![0u8; 100]).await;
+	server.set_delay(Duration::from_secs(3));
+	let config = DirectConfig {
+		probe_timeout_secs: 1,
+		..DirectConfig::default()
+	};
+	let f = build(loopback_only(), config);
+	let result = f.resolver.resolve_direct(&key(&server.url("/a.mp3"))).await;
+	assert_eq!(result.unwrap_err(), ResolveError::Timeout);
+}
+
+#[tokio::test]
+async fn content_type_is_normalized_before_checking() {
+	let f = resolver();
+	let server = RangeServer::start(vec![0u8; 100]).await;
+	server.set_content_type(Some(" Audio/MPEG ; x=1"));
+	let result = f.resolver.resolve_direct(&key(&server.url("/a.mp3"))).await;
+	assert!(result.is_ok(), "{result:?}");
+	assert!(is_document_type("  TEXT/HTML ; charset=x"));
+}
+
+#[tokio::test]
+async fn ignored_range_html_is_not_audio_but_audio_is_no_range() {
+	let f = resolver();
+	let server = RangeServer::start(vec![0u8; 100]).await;
+	server.set_ignore_range(true);
+	server.set_content_type(Some("text/html"));
+	let result = f.resolver.resolve_direct(&key(&server.url("/a"))).await;
+	assert_eq!(code_of(result), ResolveErrorCode::NotAudio);
+	server.set_content_type(Some("audio/mpeg"));
+	let result = f.resolver.resolve_direct(&key(&server.url("/a"))).await;
+	assert_eq!(code_of(result), ResolveErrorCode::NoRange);
+}
+
+#[test]
+fn title_edge_cases() {
+	let url: reqwest::Url = "https://cdn.example.com/dir/".parse().unwrap();
+	// 末尾が / のパスは最後の部分が空のため、ホストになる
+	assert_eq!(title_from(None, &url), "cdn.example.com");
+	// filename* が不正な UTF-8 なら filename を使う
+	assert_eq!(
+		title_from(
+			Some("attachment; filename=\"plain.ogg\"; filename*=UTF-8''%FF%FE.ogg"),
+			&url
+		),
+		"plain.ogg"
+	);
+	// 不正な % はそのまま残す
+	let odd: reqwest::Url = "https://a.test/50%25%zz%.mp3".parse().unwrap();
+	assert_eq!(title_from(None, &odd), "50%%zz%.mp3");
+	// 引用符つきで空白を含む名前
+	assert_eq!(
+		title_from(Some("attachment; filename=\"a b.mp3\""), &url),
+		"a b.mp3"
+	);
+}
+
+#[test]
+fn title_is_sanitized() {
+	let url: reqwest::Url = "https://cdn.example.com/dir/".parse().unwrap();
+	assert_eq!(
+		title_from(Some("attachment; filename=\"../../x.mp3\""), &url),
+		"x.mp3"
+	);
+	assert_eq!(
+		title_from(Some("attachment; filename=\"C:\\music\\y.mp3\""), &url),
+		"y.mp3"
+	);
+	assert_eq!(
+		title_from(Some("attachment; filename=\"a\u{7}b.mp3\""), &url),
+		"ab.mp3"
+	);
+	assert_eq!(
+		title_from(Some("attachment; filename*=UTF-8''..%2F..%2Fz.mp3"), &url),
+		"z.mp3"
+	);
 }
