@@ -3530,7 +3530,7 @@ dependencies = [
 [[package]]
 name = "songbird"
 version = "0.6.1"
-source = "git+https://github.com/NEONS-DESIGN/songbird?rev=0d5dcbef3b3be7e23d7f4b11f8214c4647b53b73#0d5dcbef3b3be7e23d7f4b11f8214c4647b53b73"
+source = "git+https://github.com/NEONS-DESIGN/songbird?rev=b18cbe4901921471c94e15b87ae32931a987c677#b18cbe4901921471c94e15b87ae32931a987c677"
 dependencies = [
  "aead 0.6.1",
  "aes-gcm 0.11.1",
