@@ -2,6 +2,8 @@
 //! - キューの先頭から `playback.prefetch_tracks` 曲を、1 曲ずつ順に解決する (`Priority::Prefetch`)
 //! - 先頭の 1 曲は解決が済んだら `preload` で準備する。2 曲目以降は解決までにとどめる
 //! - ここは状態と次の一手の判断だけを持つ。解決と `preload` の呼び出しはアクターが行う
+//! - 接続を待つ間に、すぐ再生する曲を先に解決する (先行の解決、`Priority::Interactive`)。
+//!   結果は先読みの結果と同じく預かり、接続の後の再生で使う。解決中なら、再生はその結果を待つ
 //! - 呼び出し: `let plan = prefetcher.plan(&upcoming);` の後に、`plan.preload` を準備し `plan.resolve` を解決する
 
 use std::collections::{HashMap, HashSet};
@@ -33,6 +35,8 @@ pub(crate) struct Prefetcher {
 	preloaded: Option<(VideoId, TrackId, String)>,
 	/// `preload` に失敗した曲。同じ曲で繰り返さない。
 	preload_failed: Option<VideoId>,
+	/// 先行の解決 (接続を待つ間に始めた、すぐ再生する曲の解決) の最中の曲。同時に 1 曲まで。
+	early: Option<VideoId>,
 }
 
 impl Prefetcher {
@@ -56,6 +60,7 @@ impl Prefetcher {
 			in_flight: None,
 			preloaded: None,
 			preload_failed: None,
+			early: None,
 		}
 	}
 
@@ -168,6 +173,64 @@ impl Prefetcher {
 		self.preloaded.is_some()
 	}
 
+	/// 先行の解決を始めてよいかを決め、よければ解決中として記録する。
+	///
+	/// - すでに解決済み、または同じ曲の先行の解決の最中なら始めない
+	///
+	/// # 引数
+	/// - `video_id`: すぐ再生する曲
+	///
+	/// # 戻り値
+	/// 始めるなら true (呼び出し側が解決を起動する)
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// if prefetcher.begin_early(&item.video_id) { /* 解決を起動する */ }
+	/// ```
+	pub fn begin_early(&mut self, video_id: &VideoId) -> bool {
+		if self.resolved.contains_key(video_id) || self.early.as_ref() == Some(video_id) {
+			return false;
+		}
+		self.early = Some(video_id.clone());
+		true
+	}
+
+	/// 曲の先行の解決の最中か。再生を始めるときに、解決を重ねずに結果を待つかを決める。
+	///
+	/// # 引数
+	/// - `video_id`: 再生を始める曲
+	///
+	/// # 戻り値
+	/// 先行の解決の最中なら true
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// if prefetcher.is_early(&video_id) { return Next::Stay; }
+	/// ```
+	pub fn is_early(&self, video_id: &VideoId) -> bool {
+		self.early.as_ref() == Some(video_id)
+	}
+
+	/// 解決結果が先行の解決のものなら、その記録を消して true を返す。
+	///
+	/// # 引数
+	/// - `video_id`: 解決した曲
+	///
+	/// # 戻り値
+	/// 先行の解決の結果なら true
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// let early = prefetcher.take_early(&video_id);
+	/// ```
+	pub fn take_early(&mut self, video_id: &VideoId) -> bool {
+		let early = self.is_early(video_id);
+		if early {
+			self.early = None;
+		}
+		early
+	}
+
 	/// 先読みの解決結果を受け取る。
 	///
 	/// # 引数
@@ -198,7 +261,7 @@ impl Prefetcher {
 	///
 	/// - 並びに無い曲の解決結果と失敗の記録を捨てる
 	/// - 先頭の曲が解決済みで、まだ何も `preload` していなければ、`preload` を求める
-	/// - 解決中の曲が無ければ、並びの順で最初の未解決の曲を解決中にして返す
+	/// - 解決中の曲が無ければ、並びの順で最初の未解決の曲を解決中にして返す。先行の解決の最中の曲は除く
 	///
 	/// # 引数
 	/// - `upcoming`: キューの先頭から `depth` 曲の動画 ID (並び順)
@@ -226,7 +289,11 @@ impl Prefetcher {
 		} else {
 			upcoming
 				.iter()
-				.find(|id| !self.resolved.contains_key(*id) && !self.failed.contains(*id))
+				.find(|id| {
+					!self.resolved.contains_key(*id)
+						&& !self.failed.contains(*id)
+						&& self.early.as_ref() != Some(*id)
+				})
 				.cloned()
 		};
 		if let Some(id) = &resolve {
@@ -350,5 +417,26 @@ mod tests {
 
 		p.mark_preloaded(id('b'), TrackId(8), FORMAT.to_owned());
 		assert_eq!(p.take_stale_preload(None), Some(TrackId(8)));
+	}
+
+	#[test]
+	fn early_resolve_is_tracked_once_and_not_planned() {
+		let mut p = Prefetcher::new(2);
+		assert!(p.begin_early(&id('a')));
+		assert!(!p.begin_early(&id('a')), "同じ曲の先行の解決を重ねない");
+		assert!(p.is_early(&id('a')));
+		assert_eq!(
+			p.plan(&[id('a'), id('b')]).resolve,
+			Some(id('b')),
+			"先行の解決の最中の曲は先読みで解決しない"
+		);
+		assert!(!p.take_early(&id('b')));
+		assert!(p.take_early(&id('a')));
+		assert!(!p.is_early(&id('a')));
+
+		p.complete(id('c'), Ok(stream('c')));
+		assert!(!p.begin_early(&id('c')), "解決済みの曲は解決しない");
+		p.clear();
+		assert!(!p.is_early(&id('a')));
 	}
 }

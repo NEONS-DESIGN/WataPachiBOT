@@ -136,6 +136,7 @@ impl GuildActor {
 	///   接続を別タスクで始める。接続の結果は `Connected` で届き、成功なら `start_restored` で再生する。
 	///   失敗なら `on_restore_connect_failed` がキューを残して案内する
 	/// - 準備中の通知は送らない (復元の通知は再生を始めたときに送る)
+	/// - 接続を待つ間に、保存されていた曲の解決を始める (`spawn_early_resolve`。接続の後の再生を待たせない)
 	///
 	/// # 引数
 	/// - `request`: 読み込んだときの再生状態と、聞き手の人数 (チャンネルが無ければ 0)
@@ -182,6 +183,7 @@ impl GuildActor {
 			voice: saved.voice_channel_id,
 			text: saved.text_channel_id,
 		});
+		self.spawn_early_resolve(saved.item.video_id.clone());
 		self.pending_restore = Some(saved);
 	}
 
@@ -281,8 +283,10 @@ impl GuildActor {
 		self.notify(channels.text, notice);
 	}
 
-	/// 復元の接続ができた。保存されていた曲を今の曲にし、解決を別タスクで始める。
+	/// 復元の接続ができた。保存されていた曲を今の曲にし、解決が済んでいれば再生を始める。
 	///
+	/// - 接続を待つ間に始めた解決 (`spawn_early_resolve`) が済んでいればその結果で再生し、最中ならその結果を待つ。
+	///   どちらでもなければ (先行の解決が失敗した) 解決を別タスクで始める
 	/// - 解決が終わると、保存した位置から再生する (`PlayRequest::start_at`。バックエンドが開いた後にシークする)
 	/// - 一時停止していた曲は、一時停止のまま載せる (`pause_on_start` を立て、`play_stream` が `PlayRequest::paused` にする)
 	/// - 解決の失敗は通常の曲と同じく、エラーコードごとにやり直すか飛ばして次の曲へ進む
@@ -292,9 +296,9 @@ impl GuildActor {
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// self.start_restored(saved);
+	/// self.start_restored(saved).await;
 	/// ```
-	pub(super) fn start_restored(&mut self, saved: PlaybackState) {
+	pub(super) async fn start_restored(&mut self, saved: PlaybackState) {
 		let position = Duration::from_millis(saved.position_ms);
 		let video_id = saved.item.video_id.clone();
 		self.set_current(Some(saved.item));
@@ -305,7 +309,13 @@ impl GuildActor {
 			current.restored = true;
 		}
 		self.state = PlayerState::Preparing;
-		self.spawn_resolve(video_id);
+		if let Some(stream) = self.prefetch.take_stream(&video_id) {
+			self.play_resolved(stream).await;
+			return;
+		}
+		if !self.prefetch.is_early(&video_id) {
+			self.spawn_resolve(video_id);
+		}
 	}
 
 	/// 再生を始めた曲を通知する (曲ごとに最初の再生で 1 回)。

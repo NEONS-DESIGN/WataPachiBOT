@@ -278,6 +278,41 @@ async fn restore_seeks_to_saved_position() {
 	wait_until("一時停止の通知", || env.has_notice("control.paused")).await;
 }
 
+/// 復元は、接続を待つ間に保存されていた曲の解決を始め、接続の後にその結果で保存した位置から再生すること。
+#[tokio::test]
+async fn restore_resolves_while_connecting() {
+	let env = Env::new();
+	let a = vid('a');
+	env.set_videos(&[&a]);
+	save_state(&env, saved_state(guild(), &a, SAVED_AT, false)).await;
+	env.audio.hold_connect();
+
+	restore(&env, Some(1)).await;
+	wait_until("接続を待つ間の解決", || {
+		env.resolver
+			.resolve_calls()
+			.contains(&(a.clone(), Priority::Interactive))
+	})
+	.await;
+	env.barrier().await;
+	assert!(plays(&env.audio).is_empty());
+
+	env.audio.release_connect();
+	wait_until("復元の再生", || started(&env.audio, &a)).await;
+	env.barrier().await;
+	let expected = PlayRequest {
+		start_at: SAVED_AT,
+		..expected_request(&env, &a)
+	};
+	assert_eq!(plays(&env.audio), vec![expected]);
+	assert_eq!(
+		env.resolver.resolve_count(&a),
+		1,
+		"接続の後に解決し直さない"
+	);
+	assert!(env.has_notice("play.restored"));
+}
+
 #[tokio::test]
 async fn restore_keeps_paused_state() {
 	let env = Env::new();

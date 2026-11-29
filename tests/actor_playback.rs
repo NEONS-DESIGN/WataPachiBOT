@@ -512,6 +512,66 @@ async fn stale_resolve_result_is_ignored() {
 	assert_eq!(plays(&env.audio), vec![expected_request(&env, &a)]);
 }
 
+/// 接続を待つ間に検索で入った曲は、接続の完了を待たずに解決を始め、接続の後にその結果で再生すること。
+#[tokio::test]
+async fn search_resolves_while_connecting() {
+	let env = Env::new();
+	let a = vid('a');
+	env.set_videos(&[&a]);
+	env.resolver.set_search("song", Ok(meta(&a)));
+	env.audio.hold_connect();
+
+	env.play("song");
+	wait_until("接続を待つ間の解決", || {
+		env.resolver
+			.resolve_calls()
+			.contains(&(a.clone(), Priority::Interactive))
+	})
+	.await;
+	env.barrier().await;
+	assert!(plays(&env.audio).is_empty(), "接続の前には再生しない");
+
+	env.audio.release_connect();
+	wait_until("再生の開始", || started(&env.audio, &a)).await;
+	env.barrier().await;
+	assert_eq!(plays(&env.audio), vec![expected_request(&env, &a)]);
+	assert_eq!(
+		env.resolver.resolve_count(&a),
+		1,
+		"接続の後に解決し直さない"
+	);
+}
+
+/// 接続を待つ間に始めた解決が接続の後も終わっていなければ、解決を重ねずにその結果を待って再生すること。
+#[tokio::test]
+async fn playlist_first_track_waits_for_resolve_started_while_connecting() {
+	let env = Env::new();
+	let (a, b) = (vid('a'), vid('b'));
+	env.set_playlist(&[&a, &b]);
+	env.resolver.hold(&a);
+	env.audio.hold_connect();
+
+	env.play(PLAYLIST_URL);
+	wait_until("接続を待つ間の解決", || {
+		env.resolver
+			.resolve_calls()
+			.contains(&(a.clone(), Priority::Interactive))
+	})
+	.await;
+	env.audio.release_connect();
+	// 接続の後に 1 曲目を今の曲にした (再生状態を書いた)
+	wait_until("1 曲目の取り出し", || !env.playback().is_empty()).await;
+	env.barrier().await;
+	assert!(plays(&env.audio).is_empty());
+	assert_eq!(env.resolver.resolve_count(&a), 1, "解決を重ねない");
+
+	env.resolver.release(&a);
+	wait_until("1 曲目の再生", || started(&env.audio, &a)).await;
+	env.barrier().await;
+	assert_eq!(plays(&env.audio), vec![expected_request(&env, &a)]);
+	assert_eq!(env.resolver.resolve_count(&a), 1);
+}
+
 #[tokio::test]
 async fn full_mailbox_returns_busy_without_blocking() {
 	let env = Env::new();

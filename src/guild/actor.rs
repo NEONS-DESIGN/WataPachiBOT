@@ -718,6 +718,8 @@ impl GuildActor {
 	/// - プレイリストは追加数と断った数を通知する。1 曲ならすぐ再生しない場合だけ追加を通知する。
 	///   復元の接続を待つ間 (`pending_restore`) は、保存されていた曲を先に再生するため、すぐ再生しない扱いにする
 	/// - 動画 URL の解決結果は先読みの状態へ預け、再生時に解決し直さない
+	/// - 接続を待つ間 (音声セッションが無い間) にすぐ再生する曲 (検索、プレイリストの 1 曲目) は、
+	///   接続の完了を待たずに解決を始める (`spawn_early_resolve`)
 	/// - 動画 URL がライブ配信なら、キューに入れずに `error.live_unsupported` を通知する
 	///
 	/// # 引数
@@ -773,11 +775,22 @@ impl GuildActor {
 			}
 		};
 		let before = appended.before;
+		let stashed = stash.is_some();
 		if let (Some(stream), true) = (stash, appended.added > 0) {
 			self.prefetch.stash(stream);
 		}
 		// 復元の接続を待つ間は、接続の後に保存されていた曲を先に再生するため、すぐには再生しない
 		let starts_now = self.current.is_none() && before == 0 && self.pending_restore.is_none();
+		// 接続を待つ間は、すぐ再生する曲の解決を先に始める (接続の後の最初の音を早める)
+		if let (true, true, false, None, Some(item)) = (
+			starts_now,
+			appended.added > 0,
+			stashed,
+			self.voice.as_ref(),
+			first_item.as_ref(),
+		) {
+			self.spawn_early_resolve(item.video_id.clone());
+		}
 		let notice = if appended.added == 0 {
 			with_args(keys::QUEUE_FULL, [(keys::ARG_LIMIT, limit.to_string())])
 		} else if is_playlist {
@@ -852,7 +865,7 @@ impl GuildActor {
 				} else {
 					self.state = PlayerState::Preparing;
 					match self.pending_restore.take() {
-						Some(saved) => self.start_restored(saved),
+						Some(saved) => self.start_restored(saved).await,
 						None => self.start_next().await,
 					}
 				}
@@ -1010,7 +1023,8 @@ impl GuildActor {
 
 	/// 曲を今の曲にして再生を始める。世代を 1 つ進める。
 	///
-	/// - 準備済み (`preload`) の曲、解決済みの曲の順に使う。どちらも無ければ解決を別タスクで始める
+	/// - 準備済み (`preload`) の曲、解決済みの曲の順に使う。どちらも無ければ解決を別タスクで始める。
+	///   接続を待つ間に始めた解決 (`spawn_early_resolve`) の最中なら、解決を重ねずにその結果を待つ
 	/// - 準備済みの曲を始められなければ、バックエンドから捨ててから解決済みのストリームで作り直す
 	/// - `playback_state` は呼び出し側が書いておく
 	///
@@ -1037,7 +1051,10 @@ impl GuildActor {
 		if let Some(stream) = self.prefetch.take_stream(&video_id) {
 			return self.play_stream(stream).await;
 		}
-		self.spawn_resolve(video_id);
+		// 接続を待つ間に始めた解決の最中なら、重ねて解決せずにその結果を待つ (`on_prefetched`)
+		if !self.prefetch.is_early(&video_id) {
+			self.spawn_resolve(video_id);
+		}
 		if self.slow.is_none() {
 			self.slow = Some(Instant::now() + self.slow_threshold());
 		}
@@ -1348,6 +1365,8 @@ impl GuildActor {
 	///
 	/// - 前のセッションの結果なら捨てる (今のセッションの解決中の記録を消したり、失敗の記録を残したりしない)
 	/// - 失敗した曲は再生するときに通常の優先度で解決し直す
+	/// - 先行の解決 (`spawn_early_resolve`) の結果で、今の曲がその結果を待っていれば、今の曲の解決の結果として
+	///   扱う (`on_resolved`。失敗もエラーコードごとの手順に乗る)。待っていなければ先読みの結果として預ける
 	///
 	/// # 引数
 	/// - `session`: 先読みを起動したときのセッションの番号
@@ -1371,6 +1390,13 @@ impl GuildActor {
 				"前のセッションの先読みの結果を捨てます"
 			);
 			return;
+		}
+		let early = self.prefetch.take_early(&video_id);
+		if early && self.waiting_for(&video_id) {
+			if let Some(generation) = self.current.as_ref().map(|current| current.generation) {
+				self.on_resolved(generation, video_id, result).await;
+				return;
+			}
 		}
 		if let Err(error) = &result {
 			tracing::warn!(guild = self.guild.get(), video_id = %video_id.0, %error, "先読みに失敗しました");
@@ -1494,6 +1520,40 @@ impl GuildActor {
 				}
 			});
 		}
+	}
+
+	/// 接続を待つ間に、すぐ再生する曲の解決を別タスクで始める (先行の解決)。結果は `Prefetched` で届く。
+	///
+	/// - 優先度は `Priority::Interactive` (利用者が最初の音を待っているため)
+	/// - 同じ曲の先行の解決の最中、または解決済みなら始めない (`Prefetcher::begin_early`)
+	/// - 結果は今のセッションの番号で照合する。退出やセッションの終わりの後の結果は捨てる
+	///
+	/// # 引数
+	/// - `video_id`: すぐ再生する曲 (キューの先頭、または復元の曲)
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// self.spawn_early_resolve(item.video_id.clone());
+	/// ```
+	fn spawn_early_resolve(&mut self, video_id: VideoId) {
+		if !self.prefetch.begin_early(&video_id) {
+			return;
+		}
+		tracing::debug!(guild = self.guild.get(), video_id = %video_id.0, "接続を待つ間に解決を始めます");
+		let resolver = self.deps.resolver.clone();
+		let session = self.session;
+		let kind = TaskKind::Prefetch {
+			session,
+			video_id: video_id.clone(),
+		};
+		self.spawn_task(kind, async move {
+			let result = resolver.resolve(&video_id, Priority::Interactive).await;
+			GuildMessage::Prefetched {
+				session,
+				video_id,
+				result,
+			}
+		});
 	}
 
 	/// 次の曲を `preload` で準備する。失敗したらその曲では繰り返さない。
