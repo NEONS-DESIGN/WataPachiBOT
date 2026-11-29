@@ -2,11 +2,17 @@
 //! - `Resolver` が上位層から見た解決の入口
 //! - 実装は `cached::CachedResolver`。SQLite のキャッシュを見てから `WorkerPool` へ渡す
 //! - 添付と直リンクは `direct::DirectResolver` が Rust の中で解決する。`routing::RoutingResolver` が
-//!   音源の種類で両者へ振り分ける
+//!   音源の種類で振り分ける
+//! - SoundCloud は `soundcloud::SoundCloudResolver` がワーカーで解決し、断片の目録を付ける。
+//!   短縮リンクは `soundcloud::ShortLinkExpander` が行き先を問い合わせる
 
 use async_trait::async_trait;
+use url::Url;
 
-use crate::domain::{PlaylistMeta, Priority, ResolveError, ResolvedStream, TrackKey, TrackMeta};
+use crate::domain::{
+	PlaylistMeta, Priority, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey, TrackMeta,
+};
+use crate::guild::query::Query;
 
 pub mod cached;
 pub mod direct;
@@ -14,6 +20,10 @@ pub mod pool;
 pub mod process;
 pub mod protocol;
 pub mod routing;
+pub mod soundcloud;
+
+/// 短縮リンクを扱わない解決器が返すエラーの文言。
+const SHORT_LINK_UNSUPPORTED_MESSAGE: &str = "短縮リンクの展開には対応していません";
 
 /// 動画の解決。再生経路とコマンド処理が使う。
 ///
@@ -79,4 +89,29 @@ pub trait Resolver: Send + Sync {
 	/// # エラー
 	/// ワーカーの失敗など
 	async fn flat_playlist(&self, url: &str, limit: u32) -> Result<PlaylistMeta, ResolveError>;
+
+	/// SoundCloud の短縮リンク (`https://on.soundcloud.com/<コード>`) の行き先を得る。
+	///
+	/// - 既定の実装は対応外として `UnsupportedUrl` を返す。短縮リンクを直すのは `RoutingResolver` だけ
+	///
+	/// # 引数
+	/// - `url`: `query::classify` が `Query::SoundCloudShortLink` として返した URL
+	///
+	/// # 戻り値
+	/// 行き先の分類。SoundCloud の曲 (`Query::Track`) かプレイリスト (`Query::Playlist`) だけ
+	///
+	/// # エラー
+	/// 行き先が SoundCloud の曲でもプレイリストでもない、転送でない応答は `UnsupportedUrl`、短縮リンクが無い (404・410) なら
+	/// `NotFound`、送受信の失敗・429・5xx は `Internal`、上限時間を過ぎたら `Timeout`、SoundCloud の再生が無効なら
+	/// `SoundCloudDisabled`。既定の実装は常に `UnsupportedUrl`
+	///
+	/// # 例
+	/// `let query = resolver.expand_short_link(&url).await?;`
+	async fn expand_short_link(&self, url: &Url) -> Result<Query, ResolveError> {
+		let _ = url;
+		Err(ResolveError::Worker {
+			code: ResolveErrorCode::UnsupportedUrl,
+			message: SHORT_LINK_UNSUPPORTED_MESSAGE.to_owned(),
+		})
+	}
 }

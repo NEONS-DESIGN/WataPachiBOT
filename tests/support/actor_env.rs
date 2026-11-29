@@ -84,6 +84,7 @@ pub fn stream(id: &TrackKey) -> ResolvedStream {
 		protocol: "https".to_string(),
 		thumbnail: None,
 		webpage_url: None,
+		hls: None,
 	}
 }
 

@@ -364,6 +364,7 @@ impl DirectResolver {
 			protocol: PROTOCOL.to_owned(),
 			thumbnail: None,
 			webpage_url: None,
+			hls: None,
 		})
 	}
 }

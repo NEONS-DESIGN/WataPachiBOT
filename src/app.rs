@@ -75,6 +75,7 @@ use crate::resolver::cached::{CachedResolver, HttpStreamLength};
 use crate::resolver::direct::DirectResolver;
 use crate::resolver::pool::{WorkerClient, WorkerPool};
 use crate::resolver::routing::RoutingResolver;
+use crate::resolver::soundcloud::SoundCloudResolver;
 use crate::resolver::Resolver;
 use crate::scheduler::{self, SchedulerDeps};
 
@@ -405,6 +406,7 @@ struct Connected {
 /// Discord に接続し、再生と振り分けの部品を作って Shard の受信を始める (起動順の 8〜9)。
 ///
 /// - 解決は `RoutingResolver` が音源の種類で振り分ける。YouTube と Bandcamp は `CachedResolver`、
+///   SoundCloud は `SoundCloudResolver` (ワーカーの解決に断片の目録を付ける。転送をたどらない Client)、
 ///   添付と直リンクは `DirectResolver` (LAN などのアドレスを断る Client と、添付を取り直す `DiscordAttachments`)
 ///
 /// # 引数
@@ -452,6 +454,12 @@ async fn connect(
 		media_http.clone(),
 		Duration::from_secs(config.playback.chunk_fetch_timeout_secs),
 	);
+	// SoundCloud の一覧・断片・短縮リンクの取得に使う。転送はたどらない (許可の外のホストへ要求を送らないため)。
+	// 上限は要求ごとに付ける
+	let hls_http = reqwest::Client::builder()
+		.redirect(reqwest::redirect::Policy::none())
+		.build()
+		.context("SoundCloud の取得に使う HTTP クライアントを作れません")?;
 	let cached = Arc::new(CachedResolver::new(
 		Arc::clone(pool) as Arc<dyn WorkerClient>,
 		database.handles.clone(),
@@ -511,7 +519,12 @@ async fn connect(
 		database.handles.clone(),
 		Arc::clone(&attachments),
 	));
-	let resolver = Arc::new(RoutingResolver::new(cached, direct));
+	let soundcloud = Arc::new(SoundCloudResolver::new(
+		Arc::clone(&cached),
+		hls_http,
+		config.soundcloud.clone(),
+	));
+	let resolver = Arc::new(RoutingResolver::new(cached, direct, soundcloud));
 
 	let inputs = Arc::new(InputFactory {
 		client: media_http,

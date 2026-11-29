@@ -87,6 +87,7 @@ fn resolved(url: String, filesize: u64) -> ResolvedStream {
 		protocol: "https".to_owned(),
 		thumbnail: None,
 		webpage_url: None,
+		hls: None,
 	}
 }
 

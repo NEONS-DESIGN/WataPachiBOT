@@ -415,6 +415,7 @@ mod tests {
 			protocol: "https".to_string(),
 			thumbnail: None,
 			webpage_url: None,
+			hls: None,
 		}
 	}
 

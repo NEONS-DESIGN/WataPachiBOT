@@ -11,6 +11,10 @@ use reqwest::StatusCode;
 use url::Url;
 
 use super::{HlsError, RedactedUrl};
+use crate::config::SoundCloudConfig;
+
+/// 本番で一覧と断片に https を求めるか。試験は `HostPolicy::new(.., false)` を直接渡す。
+const REQUIRE_HTTPS: bool = true;
 
 /// 一覧の本文の大きさの上限 (バイト)。
 /// - 断片の数の上限 (10000) と署名付きの URL の長さ (1 件 1KiB 未満) から余裕を見た値
@@ -75,6 +79,24 @@ impl HostPolicy {
 			hosts,
 			require_https,
 		}
+	}
+
+	/// 本番の判定を設定から作る。目録を作るときと一覧を取り直すときで同じものを使う。
+	///
+	/// - ホストは `soundcloud.segment_hosts`、https だけを許す
+	///
+	/// # 引数
+	/// - `config`: `[soundcloud]` の設定
+	///
+	/// # 戻り値
+	/// 判定の器
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// let policy = HostPolicy::from_soundcloud(&config.soundcloud);
+	/// ```
+	pub fn from_soundcloud(config: &SoundCloudConfig) -> Self {
+		Self::new(config.segment_hosts.clone(), REQUIRE_HTTPS)
 	}
 
 	/// URL に要求を送ってよいか判定する。

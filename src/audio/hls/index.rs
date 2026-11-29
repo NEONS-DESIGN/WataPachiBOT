@@ -241,14 +241,18 @@ async fn build_index_inner(
 	let concurrency = config.index_concurrency.max(1) as usize;
 	let mut fetched: Vec<Option<FetchedFragment>> = Vec::new();
 	fetched.resize_with(playlist.segments().len(), || None);
-	let mut results = stream::iter(playlist.segments().iter().enumerate())
-		.map(|(index, segment)| {
-			let init = &init;
-			async move {
-				fetch_fragment(client, segment.url(), init, header_bytes)
-					.await
-					.map(|fragment| (index, fragment))
-			}
+	let segments = playlist.segments();
+	let init = &init;
+	// 閉包の引数を番号 (借用でない型) にする。借用を引数に取る閉包は、呼び出し側の async_trait の
+	// Send の判定で寿命の一般化が通らないため
+	let mut results = stream::iter(0..segments.len())
+		.map(|index| async move {
+			let segment = segments
+				.get(index)
+				.ok_or(HlsError::UnexpectedShape("fragment missing"))?;
+			fetch_fragment(client, segment.url(), init, header_bytes)
+				.await
+				.map(|fragment| (index, fragment))
 		})
 		.buffer_unordered(concurrency);
 	while let Some(result) = results.next().await {
@@ -265,7 +269,7 @@ async fn build_index_inner(
 		.ok_or(HlsError::UnexpectedShape("fragment missing"))?
 		.into_iter()
 		.unzip();
-	assemble(&init, playlist.into_segments(), &infos, &file_lens)
+	assemble(init, playlist.into_segments(), &infos, &file_lens)
 }
 
 /// 取った断片から見出しを組み、目録にまとめる。

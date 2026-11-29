@@ -1,10 +1,12 @@
 //! 層をまたいで共有する型。
-//! - 他モジュールへの依存を持たない（twilight-model の ID 型と添付の型、tokio の Instant のみ使う）
+//! - 他モジュールへの依存を持たない（twilight-model の ID 型と添付の型、tokio の Instant のみ使う）。
+//!   例外は `ResolvedStream::hls` の断片の目録 (`audio::hls::HlsIndex`) で、直列化せずに持ち回るだけ
 //! - ワーカーのプロトコルで受け渡す型は serde の Serialize / Deserialize を実装する
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use twilight_model::channel::Attachment;
@@ -13,6 +15,8 @@ use twilight_model::id::marker::{
 };
 use twilight_model::id::Id;
 use url::Url;
+
+use crate::audio::hls::HlsIndex;
 
 /// サーバー ID。
 pub type GuildId = Id<GuildMarker>;
@@ -680,6 +684,7 @@ impl AttachmentRef {
 			protocol: ATTACHMENT_PROTOCOL.to_owned(),
 			thumbnail: None,
 			webpage_url: None,
+			hls: None,
 		}
 	}
 }
@@ -709,7 +714,8 @@ pub struct PlaylistMeta {
 ///   この時刻までは取得を始めない。None は待たない
 /// - `http_headers` はチャンク取得時にそのまま付ける
 /// - `thumbnail` はワーカーが返した画像の URL。無ければ None (以前に保存した値を `track_meta` が残す)
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// - `hls` は SoundCloud の HLS の曲の断片の目録。直列化せず、比較 (`==`) にも含めない
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedStream {
 	#[serde(rename = "video_id")]
 	pub key: TrackKey,
@@ -728,7 +734,53 @@ pub struct ResolvedStream {
 	/// ワーカーが返す曲のページの URL。無ければ None
 	#[serde(default)]
 	pub webpage_url: Option<String>,
+	/// 断片の目録。SoundCloud の HLS の曲で目録を作れたときだけ Some。DB にもワーカーとのやり取りにも載せない
+	#[serde(skip)]
+	pub hls: Option<Arc<HlsIndex>>,
 }
+
+impl PartialEq for ResolvedStream {
+	/// `hls` を除いた欄で比べる。
+	///
+	/// - 目録は解決のたびに作り直す付属物で、同じ曲の同じ形式かの判断には使わない
+	/// - 欄を足したら比べ忘れないよう、分解して全欄を名前で挙げる
+	///
+	/// # 例
+	/// `assert_eq!(cached_stream, fresh_stream);`
+	fn eq(&self, other: &Self) -> bool {
+		let Self {
+			key,
+			title,
+			duration_s,
+			url,
+			http_headers,
+			filesize,
+			format_id,
+			expires_at,
+			available_at,
+			is_live,
+			protocol,
+			thumbnail,
+			webpage_url,
+			hls: _,
+		} = self;
+		*key == other.key
+			&& *title == other.title
+			&& *duration_s == other.duration_s
+			&& *url == other.url
+			&& *http_headers == other.http_headers
+			&& *filesize == other.filesize
+			&& *format_id == other.format_id
+			&& *expires_at == other.expires_at
+			&& *available_at == other.available_at
+			&& *is_live == other.is_live
+			&& *protocol == other.protocol
+			&& *thumbnail == other.thumbnail
+			&& *webpage_url == other.webpage_url
+	}
+}
+
+impl Eq for ResolvedStream {}
 
 /// ワーカーが返す解決エラーの分類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -4,58 +4,44 @@
 //!   (ワーカー)、添付と直リンクは `DirectResolver` (ワーカーを使わない) へ渡す
 //! - 添付の `resolve` はキャッシュを使い、`refresh` はキャッシュを使わずに取り直す
 //! - 直リンクは `resolve` も `refresh` も毎回確かめ直す (形式の指定は使わない)
-//! - SoundCloud は解決器を組み込むまで、ワーカーにもキャッシュにも触れず対応外として返す
-//! - `search` と `flat_playlist` は常に `CachedResolver` へ渡す
+//! - SoundCloud は `SoundCloudResolver` へ渡す。`resolve` と `Resolver::refresh` は断片の目録を付け、
+//!   再生中の取り直し (`UrlRefresher::refresh`) は目録を作らずに一覧の URL だけを取り直す
+//! - `search` と `flat_playlist` は `CachedResolver` へ渡す。SoundCloud のプレイリストは、SoundCloud の再生が
+//!   無効ならワーカーに渡さずに断る
+//! - 短縮リンクの展開 (`expand_short_link`) は `SoundCloudResolver` へ渡す
 //!
 //! 呼び出し方:
 //! ```ignore
-//! let routing = Arc::new(RoutingResolver::new(cached, direct));
+//! let routing = Arc::new(RoutingResolver::new(cached, direct, soundcloud));
 //! let stream = routing.resolve(&key, Priority::Interactive).await?;
 //! ```
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use url::Url;
 
 use crate::audio::chunked::UrlRefresher;
 use crate::domain::{
-	PlaylistMeta, Priority, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey, TrackKind,
-	TrackMeta,
+	PlaylistMeta, Priority, ResolveError, ResolvedStream, TrackKey, TrackKind, TrackMeta,
 };
+use crate::guild::query::Query;
 use crate::resolver::cached::CachedResolver;
 use crate::resolver::direct::DirectResolver;
+use crate::resolver::soundcloud::{is_soundcloud_page_url, SoundCloudResolver};
 use crate::resolver::Resolver;
-
-/// SoundCloud の解決を断るときのエラーの文言。
-const SOUNDCLOUD_UNSUPPORTED_MESSAGE: &str = "SoundCloud の解決には未対応です";
-
-/// SoundCloud の曲を解決できないときのエラーを作る。
-///
-/// - SoundCloud の解決器を組み込むまでは対応外として返す。ワーカーにもキャッシュにも触れない
-///   (SoundCloud の解決結果は `resolve_cache` に書かない)
-///
-/// # 戻り値
-/// `UnsupportedUrl` のエラー
-///
-/// # 例
-/// `return Err(soundcloud_unsupported());`
-fn soundcloud_unsupported() -> ResolveError {
-	ResolveError::Worker {
-		code: ResolveErrorCode::UnsupportedUrl,
-		message: SOUNDCLOUD_UNSUPPORTED_MESSAGE.to_owned(),
-	}
-}
 
 /// 音源の種類ごとに解決を振り分ける解決器。
 ///
 /// 呼び出し方:
 /// ```ignore
-/// let routing = RoutingResolver::new(cached, direct);
+/// let routing = RoutingResolver::new(cached, direct, soundcloud);
 /// let fresh = Resolver::refresh(&routing, &key, Some("251")).await?;
 /// ```
 pub struct RoutingResolver {
 	cached: Arc<CachedResolver>,
 	direct: Arc<DirectResolver>,
+	soundcloud: Arc<SoundCloudResolver>,
 }
 
 impl RoutingResolver {
@@ -64,14 +50,23 @@ impl RoutingResolver {
 	/// # 引数
 	/// - `cached`: YouTube と Bandcamp の解決器 (ワーカーとキャッシュ)。検索とプレイリストもこちら
 	/// - `direct`: 添付と直リンクの解決器
+	/// - `soundcloud`: SoundCloud の曲の解決器 (`cached` と同じ `CachedResolver` を持つもの)
 	///
 	/// # 戻り値
 	/// 振り分け役
 	///
 	/// # 例
-	/// `let routing = RoutingResolver::new(Arc::new(cached), Arc::new(direct));`
-	pub fn new(cached: Arc<CachedResolver>, direct: Arc<DirectResolver>) -> Self {
-		Self { cached, direct }
+	/// `let routing = RoutingResolver::new(cached, Arc::new(direct), Arc::new(soundcloud));`
+	pub fn new(
+		cached: Arc<CachedResolver>,
+		direct: Arc<DirectResolver>,
+		soundcloud: Arc<SoundCloudResolver>,
+	) -> Self {
+		Self {
+			cached,
+			direct,
+			soundcloud,
+		}
 	}
 }
 
@@ -98,7 +93,7 @@ impl Resolver for RoutingResolver {
 	) -> Result<ResolvedStream, ResolveError> {
 		match key.kind() {
 			TrackKind::YouTube | TrackKind::Bandcamp => self.cached.resolve(key, priority).await,
-			TrackKind::SoundCloud => Err(soundcloud_unsupported()),
+			TrackKind::SoundCloud => self.soundcloud.resolve(key, priority).await,
 			TrackKind::Attachment => self.direct.resolve_attachment(key, false).await,
 			TrackKind::Direct => self.direct.resolve_direct(key).await,
 		}
@@ -108,10 +103,10 @@ impl Resolver for RoutingResolver {
 	///
 	/// # 引数
 	/// - `key`: 曲の識別子
-	/// - `format_id`: YouTube と Bandcamp で固定する形式 (添付と直リンクでは使わない)
+	/// - `format_id`: YouTube・Bandcamp・SoundCloud で固定する形式 (添付と直リンクでは使わない)
 	///
 	/// # 戻り値
-	/// 新しい解決結果
+	/// 新しい解決結果。SoundCloud の HLS は断片の目録付き
 	///
 	/// # エラー
 	/// 振り分け先の解決器の失敗
@@ -127,7 +122,7 @@ impl Resolver for RoutingResolver {
 			TrackKind::YouTube | TrackKind::Bandcamp => {
 				Resolver::refresh(self.cached.as_ref(), key, format_id).await
 			}
-			TrackKind::SoundCloud => Err(soundcloud_unsupported()),
+			TrackKind::SoundCloud => self.soundcloud.refresh(key, format_id).await,
 			TrackKind::Attachment => self.direct.resolve_attachment(key, true).await,
 			TrackKind::Direct => self.direct.resolve_direct(key).await,
 		}
@@ -161,18 +156,42 @@ impl Resolver for RoutingResolver {
 	/// プレイリストの一覧
 	///
 	/// # エラー
-	/// `CachedResolver::flat_playlist` と同じ
+	/// SoundCloud のプレイリストで SoundCloud の再生が無効なら `SoundCloudDisabled` (ワーカーに渡さない)。
+	/// そのほか `CachedResolver::flat_playlist` と同じ
 	///
 	/// # 例
 	/// `let list = routing.flat_playlist(url, 50).await?;`
 	async fn flat_playlist(&self, url: &str, limit: u32) -> Result<PlaylistMeta, ResolveError> {
+		if is_soundcloud_page_url(url) {
+			self.soundcloud.ensure_enabled()?;
+		}
 		self.cached.flat_playlist(url, limit).await
+	}
+
+	/// 短縮リンクの展開を `SoundCloudResolver` へ渡す。
+	///
+	/// # 引数
+	/// - `url`: 短縮リンクの URL
+	///
+	/// # 戻り値
+	/// SoundCloud の曲かプレイリストの分類
+	///
+	/// # エラー
+	/// `SoundCloudResolver::expand_short_link` と同じ
+	///
+	/// # 例
+	/// `let query = routing.expand_short_link(&url).await?;`
+	async fn expand_short_link(&self, url: &Url) -> Result<Query, ResolveError> {
+		self.soundcloud.expand_short_link(url).await
 	}
 }
 
 #[async_trait]
 impl UrlRefresher for RoutingResolver {
-	/// 再生中の取り直しを `Resolver::refresh` へ委譲する (種類ごとの振り分けも同じ)。
+	/// 再生中の取り直しを振り分ける。
+	///
+	/// - SoundCloud は `SoundCloudResolver::refresh_url_only` (目録を作らず、一覧の URL だけを得る)
+	/// - それ以外は `Resolver::refresh` (種類ごとの振り分けも同じ)
 	///
 	/// # 引数
 	/// - `key`: 曲の識別子
@@ -182,7 +201,7 @@ impl UrlRefresher for RoutingResolver {
 	/// 新しい解決結果
 	///
 	/// # エラー
-	/// `Resolver::refresh` と同じ
+	/// `Resolver::refresh` または `SoundCloudResolver::refresh_url_only` と同じ
 	///
 	/// # 例
 	/// `let fresh = UrlRefresher::refresh(&routing, &key, "251").await?;`
@@ -191,6 +210,9 @@ impl UrlRefresher for RoutingResolver {
 		key: &TrackKey,
 		format_id: &str,
 	) -> Result<ResolvedStream, ResolveError> {
-		Resolver::refresh(self, key, Some(format_id)).await
+		match key.kind() {
+			TrackKind::SoundCloud => self.soundcloud.refresh_url_only(key, format_id).await,
+			_ => Resolver::refresh(self, key, Some(format_id)).await,
+		}
 	}
 }

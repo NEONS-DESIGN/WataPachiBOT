@@ -73,9 +73,6 @@ use crate::config::Config;
 use crate::db::now_secs;
 use crate::domain::{ResolveError, ResolvedStream, TrackKey};
 
-/// 本番で一覧と断片に https を求めるか。試験は `HostPolicy::new(.., false)` を直接渡す。
-const REQUIRE_HTTPS: bool = true;
-
 /// 一覧の取り直しの設定。
 #[derive(Debug, Clone)]
 pub struct HlsRefreshConfig {
@@ -105,7 +102,7 @@ impl HlsRefreshConfig {
 	/// `let hls = HlsRefreshConfig::from_config(&cfg);`
 	pub fn from_config(config: &Config) -> Self {
 		Self {
-			policy: HostPolicy::new(config.soundcloud.segment_hosts.clone(), REQUIRE_HTTPS),
+			policy: HostPolicy::from_soundcloud(&config.soundcloud),
 			max_segments: config.soundcloud.max_segments,
 			playlist_timeout: Duration::from_secs(config.playback.chunk_fetch_timeout_secs),
 		}

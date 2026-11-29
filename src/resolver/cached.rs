@@ -13,6 +13,8 @@
 //! - `filesize` が無い応答は `StreamLength` で全長を取る。`available_at` が先なら、その時刻
 //!   (今から `playback.available_wait_max_secs` までに抑える) まで待ってから取る。それまで URL は 403 で拒まれるため
 //! - ミスのときのキャッシュの保存は切り離して行い、結果を待たずに返す。保存の失敗は警告ログだけにする
+//! - SoundCloud の曲は `resolve_cache` を読まず、書かない (一覧の URL が短い時間で切れ、目録も毎回作るため)。
+//!   題名・長さ・画像の `track_meta` だけを書く。進んだ取得の MP3 (`https`) の結果も同じに扱う
 //!
 //! 呼び出し方:
 //! ```ignore
@@ -738,6 +740,7 @@ impl CachedResolver {
 
 	/// ワーカーに解決させ、全長を補完し、キャッシュの保存を切り離して始める。
 	///
+	/// - SoundCloud の曲は `resolve_cache` に書かず、`track_meta` だけを書く
 	/// - 全長の補完が要り、`available_at` が先なら、その時刻 (上限は `playback.available_wait_max_secs`) まで待つ
 	/// - ワーカーが動画を使えない (削除済み、非公開、地域制限) と返したら、その動画を指す検索のキャッシュの
 	///   削除を切り離して始める。削除は待たない
@@ -762,7 +765,7 @@ impl CachedResolver {
 		priority: Priority,
 	) -> Result<ResolvedStream, ResolveError> {
 		let is_youtube = key.kind() == TrackKind::YouTube;
-		// YouTube 以外 (Bandcamp) の鍵は URL そのもの
+		// YouTube 以外 (Bandcamp・SoundCloud) の鍵は URL そのもの
 		let url = if is_youtube {
 			format!("{WATCH_URL_PREFIX}{}", key.0)
 		} else {
@@ -817,11 +820,18 @@ impl CachedResolver {
 			protocol: parsed.protocol,
 			thumbnail: parsed.thumbnail,
 			webpage_url: parsed.webpage_url,
+			hls: None,
 		};
 		let to_store = stream.clone();
-		store_detached(&self.db.writer, "ストリーム", move |c| {
-			cache::put_stream(c, &to_store)
-		});
+		if key.kind() == TrackKind::SoundCloud {
+			store_detached(&self.db.writer, "曲の情報", move |c| {
+				cache::put_track_meta(c, &to_store)
+			});
+		} else {
+			store_detached(&self.db.writer, "ストリーム", move |c| {
+				cache::put_stream(c, &to_store)
+			});
+		}
 		Ok(stream)
 	}
 
@@ -851,6 +861,10 @@ impl Resolver for CachedResolver {
 		key: &TrackKey,
 		priority: Priority,
 	) -> Result<ResolvedStream, ResolveError> {
+		// SoundCloud の曲は resolve_cache を使わない (書かないので読んでも当たらず、読み取りの分だけ遅れる)
+		if key.kind() == TrackKind::SoundCloud {
+			return self.fetch_stream(key, None, priority).await;
+		}
 		let id = key.clone();
 		let margin = i64::try_from(self.playback.url_refresh_margin_secs).unwrap_or(i64::MAX);
 		let hit = self

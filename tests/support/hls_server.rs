@@ -496,6 +496,7 @@ pub fn soundcloud_stream(playlist_url: &str) -> ResolvedStream {
 		protocol: "m3u8_native".to_owned(),
 		thumbnail: None,
 		webpage_url: None,
+		hls: None,
 	}
 }
 

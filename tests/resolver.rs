@@ -16,7 +16,9 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use twilight_model::id::Id;
-use watapachi_bot::config::{CacheConfig, DbConfig, DirectConfig, PlaybackConfig};
+use watapachi_bot::config::{
+	CacheConfig, DbConfig, DirectConfig, PlaybackConfig, SoundCloudConfig,
+};
 use watapachi_bot::db::Database;
 use watapachi_bot::domain::{
 	is_video_id, AttachmentParts, AttachmentRef, ChannelId, Priority, ResolveError,
@@ -31,6 +33,7 @@ use watapachi_bot::resolver::cached::{
 use watapachi_bot::resolver::direct::DirectResolver;
 use watapachi_bot::resolver::protocol::WorkerRequest;
 use watapachi_bot::resolver::routing::RoutingResolver;
+use watapachi_bot::resolver::soundcloud::SoundCloudResolver;
 use watapachi_bot::resolver::Resolver;
 
 use fake_worker_client::{FakeLength, FakeWorkerClient};
@@ -922,7 +925,17 @@ async fn routing_sends_each_kind_to_its_resolver() {
 		db.handles.clone(),
 		attachments.clone(),
 	);
-	let routing = RoutingResolver::new(Arc::new(cached), Arc::new(direct));
+	let cached = Arc::new(cached);
+	// SoundCloud は無効にして、振り分けがワーカーにもネットワークにも触れずに断ることを確かめる
+	let soundcloud = SoundCloudResolver::new(
+		Arc::clone(&cached),
+		http_client::new_client(),
+		SoundCloudConfig {
+			enabled: false,
+			..SoundCloudConfig::default()
+		},
+	);
+	let routing = RoutingResolver::new(cached, Arc::new(direct), Arc::new(soundcloud));
 
 	// YouTube と Bandcamp はワーカーへ 1 件ずつ
 	routing
@@ -980,16 +993,18 @@ async fn routing_sends_each_kind_to_its_resolver() {
 	assert_eq!(attachments.fetches.load(Ordering::SeqCst), 3);
 	assert_eq!(worker.requests().len(), 2);
 
-	// SoundCloud は対応外として返し、ワーカーにもキャッシュにも触れない
+	// SoundCloud は SoundCloudResolver へ。無効の設定なので、ワーカーに渡さずに断る
 	let soundcloud = TrackKey("https://soundcloud.com/forss/flickermood".to_owned());
 	for result in [
 		routing.resolve(&soundcloud, Priority::Interactive).await,
 		routing.refresh(&soundcloud, None).await,
+		watapachi_bot::audio::chunked::UrlRefresher::refresh(&routing, &soundcloud, "hls_aac_160k")
+			.await,
 	] {
 		assert!(matches!(
 			result,
 			Err(ResolveError::Worker {
-				code: ResolveErrorCode::UnsupportedUrl,
+				code: ResolveErrorCode::SoundCloudDisabled,
 				..
 			})
 		));
@@ -1132,4 +1147,49 @@ async fn soundcloud_playlist_entries_become_keys() {
 		.await
 		.unwrap_err();
 	assert_eq!(f.client.requests().len(), 2);
+}
+
+/// SoundCloud の HLS の resolve の成功応答 (`filesize` と `expires_at` は None)。
+fn soundcloud_hls_reply() -> Result<Value, ResolveError> {
+	Ok(json!({
+		"id": "1", "title": "Real Title", "duration": 32,
+		"url": "https://playback.media-streaming.soundcloud.cloud/a/playlist.m3u8?expires=1",
+		"http_headers": {}, "format_id": "hls_aac_160k", "expires_at": null, "filesize": null,
+		"protocol": "m3u8_native", "is_live": false, "thumbnail": "https://i1.sndcdn.com/a.jpg"
+	}))
+}
+
+/// 表の行数。
+async fn table_rows(db: &Database, table: &'static str) -> i64 {
+	db.handles
+		.reader
+		.read(move |c| Ok(c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?))
+		.await
+		.unwrap()
+}
+
+#[tokio::test]
+async fn soundcloud_streams_skip_resolve_cache_but_keep_track_meta() {
+	let f = fixture(vec![soundcloud_hls_reply(), soundcloud_hls_reply()]);
+	let key = TrackKey("https://soundcloud.com/forss/flickermood".to_owned());
+	let first = f
+		.resolver
+		.resolve(&key, Priority::Interactive)
+		.await
+		.unwrap();
+	assert_eq!(first.filesize, 0, "HLS は全長を補完しない");
+	assert_eq!(f.length.calls(), 0);
+	settle().await;
+	assert_eq!(table_rows(&f._db, "resolve_cache").await, 0);
+	assert_eq!(table_rows(&f._db, "track_meta").await, 1);
+	// 2 回目もワーカーへ送る (resolve_cache を読まない)
+	f.resolver
+		.resolve(&key, Priority::Interactive)
+		.await
+		.unwrap();
+	assert_eq!(f.client.requests().len(), 2);
+	assert!(matches!(
+		f.client.requests().first(),
+		Some(WorkerRequest::Resolve { url, format_id: None }) if url == &key.0
+	));
 }

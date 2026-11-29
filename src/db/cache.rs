@@ -107,6 +107,7 @@ pub fn get_stream(
 					protocol: CACHEABLE_PROTOCOL.to_string(),
 					thumbnail: r.get(8)?,
 					webpage_url: None,
+					hls: None,
 				})
 			},
 		)
@@ -163,6 +164,31 @@ pub fn put_stream(c: &Connection, stream: &ResolvedStream) -> Result<(), DbError
 		stream.available_at,
 	])?;
 	Ok(())
+}
+
+/// 解決結果の題名・長さ・画像だけを `track_meta` に保存する。`resolve_cache` には書かない。
+///
+/// - URL を再利用しない解決結果 (SoundCloud の曲) に使う。`fetched_at` は現在時刻
+///
+/// # 引数
+/// - `stream`: 解決結果。題名・長さ・画像だけを使う
+///
+/// # エラー
+/// - SQLite のエラー
+///
+/// # 呼び出し例
+/// ```ignore
+/// writer.run(move |c| cache::put_track_meta(c, &stream)).await?;
+/// ```
+pub fn put_track_meta(c: &Connection, stream: &ResolvedStream) -> Result<(), DbError> {
+	upsert_track_meta(
+		c,
+		&stream.key,
+		&stream.title,
+		stream.duration_s,
+		stream.thumbnail.as_deref(),
+		now_secs(),
+	)
 }
 
 /// ストリームのキャッシュを削除する（再生に失敗した URL を捨てる用途）。無ければ何もしない。
