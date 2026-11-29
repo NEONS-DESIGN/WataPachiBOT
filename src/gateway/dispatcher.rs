@@ -174,7 +174,11 @@ impl Dispatcher {
 				tokio::spawn(Arc::clone(self).on_ready(guilds));
 			}
 			Event::GuildCreate(guild) => {
-				self.lock_ready().on_guild_create(guild.id());
+				let guild = guild.id();
+				self.lock_ready().on_guild_create(guild);
+				// 再開できない再接続ではキャッシュが作り直され、その間のボイスの更新は届かない。
+				// 作り直した聴者の数をアクターへ送り直す (Bot がボイスにいなければ送らない)
+				self.send_listeners(guild, false);
 				let this = Arc::clone(self);
 				tokio::spawn(async move { this.check_ready().await });
 			}
@@ -848,7 +852,7 @@ impl Dispatcher {
 		}
 	}
 
-	/// ボイスの状態が変わった。Bot がいるチャンネルの聴者の数をアクターへ送る。
+	/// ボイスの状態が変わった。Bot がいるチャンネルの聴者の数をアクターへ送る (`send_listeners`)。
 	///
 	/// - Bot がいるギルドでは、誰の更新でも送る (更新の前のチャンネルは分からないため、
 	///   Bot のチャンネルから出た人を取りこぼさないよう、すべての更新で数え直す)
@@ -868,7 +872,24 @@ impl Dispatcher {
 	/// self.on_voice_state(guild, state.user_id);
 	/// ```
 	fn on_voice_state(self: &Arc<Self>, guild: GuildId, user: UserId) {
-		let own = user == self.bot_id;
+		self.send_listeners(guild, user == self.bot_id);
+	}
+
+	/// Bot がいるチャンネルの聴者の数をアクターへ送る。混んでいれば送り直しのタスクを起動する。
+	///
+	/// - Bot が接続していなければ、`own` が真のときだけ 0 人として送る。偽なら何もしない
+	/// - アクターが動いていなければ送らない
+	/// - 送り直しの扱いは `on_voice_state` と同じ (ギルドごとに 1 本、期限は `gateway.event_send_timeout_secs`)
+	///
+	/// # 引数
+	/// - `guild`: 対象のギルド
+	/// - `own`: Bot 自身の更新を含むか
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// self.send_listeners(guild, false);
+	/// ```
+	fn send_listeners(self: &Arc<Self>, guild: GuildId, own: bool) {
 		// 印の確認・最初の送信・印の登録を 1 つのロックの中で行い、送り直しのタスクが 2 本にならないようにする
 		{
 			let mut resends = self.lock_voice_resends();
