@@ -146,6 +146,16 @@ enum Next {
 	Stay,
 }
 
+/// 終えた曲の記録 (履歴、ループのときのキューの末尾への追加) に要る値。
+struct FinishedRecord {
+	/// 終えた曲
+	item: NewQueueItem,
+	/// 再生を始めた UNIX 秒。再生を始めていなければ None (履歴に記録しない)
+	played_at: Option<i64>,
+	/// ループ中ならキューの上限。ループしていなければ None
+	loop_limit: Option<u32>,
+}
+
 /// 世代を進めるときの、`rate_limited` の解決のやり直しの待ち (`retry_at`) の扱い。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RetryWait {
@@ -836,11 +846,54 @@ impl GuildActor {
 		let Some(channels) = self.channels else {
 			return;
 		};
-		let guild = self.guild;
-		let popped = self
-			.write(move |c| store::pop_next(c, guild, channels))
-			.await;
+		let popped = self.pop_next(channels).await;
 		self.start_popped(popped).await;
+	}
+
+	/// キューの先頭を取り出し、`playback_state` を書く (1 トランザクション。`store::pop_next`)。
+	///
+	/// - アクターを借りない future を返す (`write` が返すもの)
+	///
+	/// # 引数
+	/// - `channels`: `playback_state` に書くセッションの宛先
+	///
+	/// # 戻り値
+	/// 取り出した曲。キューが空なら None
+	///
+	/// # エラー
+	/// 書き込みの失敗 (やり直しても失敗したとき)
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// let popped = self.pop_next(channels).await;
+	/// ```
+	fn pop_next(
+		&self,
+		channels: SessionChannels,
+	) -> impl Future<Output = Result<Option<NewQueueItem>, DbError>> + Send + 'static {
+		let guild = self.guild;
+		self.write(move |c| store::pop_next(c, guild, channels))
+	}
+
+	/// 終えた曲の記録に要る値を集める (ギルドの設定のループの上限を読む)。
+	///
+	/// # 引数
+	/// - `finished`: 今の曲から外した曲
+	///
+	/// # 戻り値
+	/// 記録に要る値
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// let record = self.finished_record(finished).await;
+	/// ```
+	async fn finished_record(&mut self, finished: CurrentTrack) -> FinishedRecord {
+		let loop_limit = self.settings().await.loop_limit();
+		FinishedRecord {
+			item: finished.item,
+			played_at: finished.started_at,
+			loop_limit,
+		}
 	}
 
 	/// 終えた曲 (終了、または `?skip` で飛ばした曲) を記録し、次の曲を始める。
@@ -862,11 +915,12 @@ impl GuildActor {
 			self.record_finished(finished).await;
 			return;
 		};
-		let settings = self.settings().await;
+		let FinishedRecord {
+			item,
+			played_at,
+			loop_limit,
+		} = self.finished_record(finished).await;
 		let guild = self.guild;
-		let played_at = finished.started_at;
-		let loop_limit = settings.loop_limit();
-		let item = finished.item;
 		let popped = self
 			.write(move |c| {
 				store::finish_and_pop_next(c, guild, &item, played_at, loop_limit, channels)
@@ -908,10 +962,7 @@ impl GuildActor {
 			let Some(channels) = self.channels else {
 				return;
 			};
-			let guild = self.guild;
-			popped = self
-				.write(move |c| store::pop_next(c, guild, channels))
-				.await;
+			popped = self.pop_next(channels).await;
 		}
 	}
 
@@ -1553,11 +1604,12 @@ impl GuildActor {
 	/// self.record_finished(finished).await;
 	/// ```
 	pub(super) async fn record_finished(&mut self, finished: CurrentTrack) {
-		let settings = self.settings().await;
+		let FinishedRecord {
+			item,
+			played_at,
+			loop_limit,
+		} = self.finished_record(finished).await;
 		let guild = self.guild;
-		let played_at = finished.started_at;
-		let loop_limit = settings.loop_limit();
-		let item = finished.item;
 		if let Err(error) = self
 			.write(move |c| store::finish(c, guild, &item, played_at, loop_limit))
 			.await
