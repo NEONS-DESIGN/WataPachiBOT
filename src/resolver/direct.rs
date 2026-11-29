@@ -27,18 +27,29 @@ use crate::resolver::cached::parse_content_range_total;
 const FORMAT_ID: &str = "direct";
 /// 解決結果の `protocol`。
 const PROTOCOL: &str = "https";
-/// 先頭 1 バイトだけを求める Range。
-const RANGE_FIRST_BYTE: &str = "bytes=0-0";
-/// 音声ではない文書の型の接頭辞。
-const DOCUMENT_TYPE_PREFIXES: [&str; 2] = ["text/", "image/"];
-/// 音声ではない文書の型 (完全一致)。
-const DOCUMENT_TYPES: [&str; 5] = [
-	"application/json",
-	"application/xml",
-	"application/xhtml+xml",
-	"application/javascript",
-	"application/pdf",
+/// 先頭の `SNIFF_BYTES` バイトだけを求める Range。
+const RANGE_HEAD: &str = "bytes=0-15";
+/// 型が不明なときの判定に読む先頭のバイト数の上限。
+const SNIFF_BYTES: usize = 16;
+/// 音声と見なす `Content-Type` の接頭辞。
+const AUDIO_TYPE_PREFIXES: [&str; 2] = ["audio/", "video/"];
+/// 音声と見なす `Content-Type` (完全一致)。
+const AUDIO_TYPES: [&str; 1] = ["application/ogg"];
+/// 型が汎用のため先頭のバイトで判定する `Content-Type`。
+const GENERIC_TYPE: &str = "application/octet-stream";
+/// 音声の入れ物の署名。各要素は (先頭からの位置, 一致すべきバイト列) で、すべて一致すれば合格。
+const AUDIO_SIGNATURES: [&[(usize, &[u8])]; 6] = [
+	&[(0, b"ID3")],
+	&[(0, b"fLaC")],
+	&[(0, b"OggS")],
+	&[(0, b"RIFF"), (8, b"WAVE")],
+	&[(4, b"ftyp")],
+	&[(0, &[0x1A, 0x45, 0xDF, 0xA3])],
 ];
+/// MPEG 音声のフレーム同期の先頭バイト。
+const MPEG_SYNC_FIRST: u8 = 0xFF;
+/// MPEG 音声のフレーム同期の 2 バイト目で見る上位 3 ビットの印。
+const MPEG_SYNC_SECOND_MASK: u8 = 0xE0;
 /// 転送の回数が上限を超えたときの文言。
 const MSG_TOO_MANY_REDIRECTS: &str = "転送が多すぎます";
 /// RFC 5987 の `filename*` の値で、文字集合と言語と値を分ける区切り。
@@ -121,23 +132,26 @@ impl DirectResolver {
 			.client
 			.get(&url)
 			.map_err(|e| guard_error(&url, e))?
-			.header(RANGE, RANGE_FIRST_BYTE);
+			.header(RANGE, RANGE_HEAD);
 		let limit = Duration::from_secs(self.config.probe_timeout_secs);
-		let response = tokio::time::timeout(limit, request.send())
+		let deadline = tokio::time::Instant::now() + limit;
+		let mut response = tokio::time::timeout_at(deadline, request.send())
 			.await
 			.map_err(|_| ResolveError::Timeout)?
 			.map_err(|e| send_error(&url, e))?;
 
-		let content_type = response
-			.headers()
-			.get(CONTENT_TYPE)
-			.and_then(|v| v.to_str().ok());
+		let class = classify_type(
+			response
+				.headers()
+				.get(CONTENT_TYPE)
+				.and_then(|v| v.to_str().ok()),
+		);
 		// Range を無視して 200 で返す貼り付けのページは、Range の誤りより先に種類で断る
 		let is_body_status = matches!(
 			response.status(),
 			StatusCode::OK | StatusCode::PARTIAL_CONTENT
 		);
-		if is_body_status && content_type.is_some_and(is_document_type) {
+		if is_body_status && class == TypeClass::Other {
 			return Err(coded(ResolveErrorCode::NotAudio, "not an audio file"));
 		}
 		let total = match response.status() {
@@ -168,6 +182,15 @@ impl DirectResolver {
 				))
 			}
 		};
+		if class == TypeClass::Sniff {
+			let head = tokio::time::timeout_at(deadline, read_head(&mut response))
+				.await
+				.map_err(|_| ResolveError::Timeout)?
+				.map_err(|e| send_error(&url, e))?;
+			if !has_audio_signature(&head) {
+				return Err(coded(ResolveErrorCode::NotAudio, "not an audio file"));
+			}
+		}
 
 		let disposition = response
 			.headers()
@@ -277,27 +300,98 @@ fn warn_blocked(url: &Url, ip: &str) {
 	);
 }
 
-/// 文書の型 (音声ではないと分かる型) かを返す。
+/// `Content-Type` の扱いの分類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeClass {
+	/// 音声の型。そのまま受け付ける
+	Audio,
+	/// 型が無い、または汎用。先頭のバイトで判定する
+	Sniff,
+	/// 音声ではない型
+	Other,
+}
+
+/// `Content-Type` を分類する。
+///
+/// - パラメータを除き、前後の空白を除いて小文字にした上で判定する
 ///
 /// # 引数
-/// - `content_type`: `Content-Type` の値 (パラメータ付きでもよい)
+/// - `content_type`: `Content-Type` の値 (無ければ None)
 ///
 /// # 戻り値
-/// 文書の型なら true。`application/octet-stream` などは false
+/// `audio/` `video/` `application/ogg` なら Audio、型なしと `application/octet-stream` は Sniff、他は Other
 ///
 /// # 例
-/// `assert!(is_document_type("text/html; charset=utf-8"));`
-pub fn is_document_type(content_type: &str) -> bool {
-	let essence = content_type
+/// `assert_eq!(classify_type(Some(" Audio/MPEG ; x=1")), TypeClass::Audio);`
+pub fn classify_type(content_type: Option<&str>) -> TypeClass {
+	let Some(value) = content_type else {
+		return TypeClass::Sniff;
+	};
+	let essence = value
 		.split(';')
 		.next()
 		.unwrap_or("")
 		.trim()
 		.to_ascii_lowercase();
-	DOCUMENT_TYPE_PREFIXES
+	if essence.is_empty() || essence == GENERIC_TYPE {
+		TypeClass::Sniff
+	} else if AUDIO_TYPE_PREFIXES
 		.iter()
 		.any(|prefix| essence.starts_with(prefix))
-		|| DOCUMENT_TYPES.contains(&essence.as_str())
+		|| AUDIO_TYPES.contains(&essence.as_str())
+	{
+		TypeClass::Audio
+	} else {
+		TypeClass::Other
+	}
+}
+
+/// 先頭のバイトが音声の入れ物の署名に合うかを返す。
+///
+/// # 引数
+/// - `head`: ファイルの先頭のバイト列
+///
+/// # 戻り値
+/// ID3・MPEG 音声のフレーム同期・FLAC・Ogg・WAV・MP4 系・Matroska/WebM のどれかに合えば true
+///
+/// # 例
+/// `assert!(has_audio_signature(b"fLaC    "));`
+pub fn has_audio_signature(head: &[u8]) -> bool {
+	let sync = matches!(
+		head,
+		[MPEG_SYNC_FIRST, second, ..] if second & MPEG_SYNC_SECOND_MASK == MPEG_SYNC_SECOND_MASK
+	);
+	sync || AUDIO_SIGNATURES.iter().any(|parts| {
+		parts.iter().all(|(offset, bytes)| {
+			head.get(*offset..*offset + bytes.len())
+				.is_some_and(|slice| slice == *bytes)
+		})
+	})
+}
+
+/// 応答の本文の先頭を `SNIFF_BYTES` バイトまで読む。それ以上は読まない。
+///
+/// # 引数
+/// - `response`: 応答
+///
+/// # 戻り値
+/// 読めたバイト列 (最大 `SNIFF_BYTES`)
+///
+/// # エラー
+/// 本文の受信の失敗
+///
+/// # 例
+/// `let head = read_head(&mut response).await?;`
+async fn read_head(response: &mut reqwest::Response) -> Result<Vec<u8>, reqwest::Error> {
+	let mut head = Vec::with_capacity(SNIFF_BYTES);
+	while head.len() < SNIFF_BYTES {
+		let Some(chunk) = response.chunk().await? else {
+			break;
+		};
+		let room = SNIFF_BYTES - head.len();
+		head.extend_from_slice(&chunk[..chunk.len().min(room)]);
+	}
+	Ok(head)
 }
 
 /// 曲の題名を決める。
