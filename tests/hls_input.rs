@@ -38,9 +38,6 @@ async fn wait_until(limit: Duration, mut condition: impl FnMut() -> bool) -> boo
 	condition()
 }
 
-/// 先読みの取得が落ち着くまで待つ時間 (同期の文脈で使う)。
-const SETTLE: Duration = Duration::from_millis(300);
-
 #[tokio::test]
 async fn reads_whole_file_identical_to_remuxed_layout() {
 	let (server, index) = fixture_index().await;
@@ -125,7 +122,7 @@ async fn symphonia_seek_far_reads_only_target_segment_body() {
 	tokio::task::block_in_place(|| {
 		let (mut format, track) = open_with_symphonia(req, total);
 		// 開くときに始めた取得 (中身の先頭) が落ち着くのを待ってから数える
-		std::thread::sleep(SETTLE);
+		assert!(wait_for_quiet(&server), "開いた後の取得が落ち着かない");
 		let before = server.body_bytes_served();
 		let mark = server.requests().len();
 		let seeked = format
@@ -140,7 +137,8 @@ async fn symphonia_seek_far_reads_only_target_segment_body() {
 		let actual = seconds_of(format.as_ref(), track, seeked.actual_ts);
 		assert!((actual - 25.0).abs() < 0.1, "シークの先 {actual}");
 		decode_one_packet(&mut format);
-		std::thread::sleep(SETTLE);
+		// 読んだ後に始めた先読みも数に入れる
+		assert!(wait_for_quiet(&server), "シークの後の取得が落ち着かない");
 		let target = segment_containing(&index, Duration::from_secs(25));
 		let target_index = index_of(&index, target);
 		let served = server.body_bytes_served() - before;
@@ -284,18 +282,95 @@ async fn refresh_with_changed_segment_count_fails_input() {
 	);
 }
 
+/// 目録の期限が今から margin 以内なら、先読みの前に一覧を取り直すこと。最初の読み取りは取り直しを待たずに今の URL で取ること。
 #[tokio::test]
 async fn refresh_before_expiry_margin() {
-	// 目録の期限が今から margin 以内なら、最初の中身の取得の前に一覧を取り直す
 	let (server, index) = fixture_index_expiring_in(Duration::from_secs(10)).await;
 	let mark = server.requests().len();
 	let refresher = server.fresh_refresher();
-	let _ =
+	let bytes =
 		read_some(request_with_refresher(&server, &index, refresher.clone()).into_stream()).await;
+	assert_eq!(
+		bytes[..],
+		expected_virtual_bytes(&server, &index)[..bytes.len()]
+	);
+	// 読み取りは先読みの結果を待つため、読み終えた時点で先読みの前の取り直しは済んでいる
 	assert_eq!(server.playlist_fetches(), 1);
 	assert_eq!(refresher.calls(), 1);
 	let requests = &server.requests()[mark..];
+	assert_ne!(
+		requests[0].path, "/playlist.m3u8",
+		"最初の読み取りが取り直しを待った: {requests:?}"
+	);
+	let playlist_at = requests
+		.iter()
+		.position(|r| r.path == "/playlist.m3u8")
+		.unwrap();
+	assert!(playlist_at >= 1, "{requests:?}");
+}
+
+/// 期限の余裕の内側でも、まだ期限を過ぎていない URL なら、読み手が待つ取得は取り直し (ワーカーの解決) を待たないこと。
+#[tokio::test]
+async fn blocking_read_inside_margin_does_not_wait_for_refresh() {
+	let refresh_delay = Duration::from_secs(3);
+	let (server, index) = fixture_index_expiring_in(Duration::from_secs(10)).await;
+	let refresher = server.slow_fresh_refresher(refresh_delay);
+	let mut stream = request_with_refresher(&server, &index, refresher.clone()).into_stream();
+	let head_len = index.head().len() as u64;
+	stream.seek(SeekFrom::Start(head_len)).await.unwrap();
+	let began = Instant::now();
+	let mut out = vec![0u8; 10];
+	stream.read_exact(&mut out).await.unwrap();
+	let elapsed = began.elapsed();
+	assert!(
+		elapsed < refresh_delay / 2,
+		"読み取りが取り直しを待った: {elapsed:?}"
+	);
+	assert_eq!(
+		out,
+		expected_virtual_bytes(&server, &index)[head_len as usize..head_len as usize + 10]
+	);
+	// 半分まで読んでいないため先読みも始まっておらず、取り直しはまだ起きていない
+	assert_eq!(refresher.calls(), 0);
+	assert_eq!(server.playlist_fetches(), 0);
+}
+
+/// 期限を過ぎた URL なら、読み手が待つ取得の前に一覧を取り直し、新しい URL で取ること。
+#[tokio::test]
+async fn blocking_read_with_expired_urls_refreshes_first() {
+	let (server, index) = fixture_index_expiring_in(Duration::ZERO).await;
+	let refresher = server.fresh_refresher();
+	let mut stream = request_with_refresher(&server, &index, refresher.clone()).into_stream();
+	let head_len = index.head().len() as u64;
+	let mark = server.requests().len();
+	stream.seek(SeekFrom::Start(head_len)).await.unwrap();
+	let mut out = vec![0u8; 10];
+	stream.read_exact(&mut out).await.unwrap();
+	assert_eq!(refresher.calls(), 1);
+	let requests = &server.requests()[mark..];
 	assert_eq!(requests[0].path, "/playlist.m3u8", "{requests:?}");
+	assert_eq!(requests[1].path, server.segment_path(0), "{requests:?}");
+}
+
+/// 取り直した URL も 403 を返し続けるとき、取り直しの数は試行回数の内に収まり、入力を失敗させること。
+#[tokio::test]
+async fn refreshed_urls_still_forbidden_fails_after_bounded_refreshes() {
+	let (server, index) = fixture_index().await;
+	server.forbid_all_after(1);
+	let mark = server.requests().len();
+	let refresher = server.fresh_refresher();
+	let failure = read_until_error(request_with_refresher(&server, &index, refresher.clone()))
+		.await
+		.expect("失敗が記録されていない");
+	assert!(
+		matches!(*failure, ChunkError::Forbidden),
+		"想定外のエラー: {failure:?}"
+	);
+	let attempts = chunk_config().attempts as usize;
+	// 最後の試行の 403 では取り直さない
+	assert_eq!(refresher.calls() as usize, attempts - 1);
+	assert_eq!(server.playlist_fetches(), attempts - 1);
+	assert_eq!(server.segments_requested_since(mark).len(), attempts);
 }
 
 /// 断片の全長が目録と違えば失敗にすること (取り直しで中身が差し替わったときなど)。
@@ -367,6 +442,39 @@ async fn cancel_unblocks_reader_and_is_not_failure() {
 	);
 	assert!(failure.get().is_none(), "取り消しを失敗として記録した");
 	assert!(cancel.is_cancelled());
+}
+
+/// 一覧の取り直しの途中で取り消すと、読み手がすぐに解放され、失敗として記録しないこと。
+#[tokio::test]
+async fn cancel_during_playlist_refresh_unblocks_reader() {
+	let (server, index) = fixture_index().await;
+	server.forbid_after(1);
+	server.set_playlist_delay(Duration::from_secs(30));
+	let req = request_with_refresher(&server, &index, server.fresh_refresher());
+	let cancel = req.cancel_handle();
+	let failure = req.failure();
+	let mut stream = req.into_stream();
+	let head_len = index.head().len() as u64;
+	let reader = tokio::spawn(async move {
+		stream.seek(SeekFrom::Start(head_len)).await?;
+		let mut out = vec![0u8; 10];
+		stream.read_exact(&mut out).await.map(|_| ())
+	});
+	let refreshing = wait_until(Duration::from_secs(3), || server.playlist_fetches() > 0).await;
+	assert!(refreshing, "一覧の取り直しが始まらない");
+	let began = Instant::now();
+	cancel.cancel();
+	let result = tokio::time::timeout(Duration::from_secs(3), reader)
+		.await
+		.expect("取り消しても取り直しが終わらない")
+		.unwrap();
+	assert!(began.elapsed() < Duration::from_secs(1));
+	let error = result.unwrap_err();
+	assert!(
+		matches!(chunk_error(&error), Some(ChunkError::Cancelled)),
+		"想定外のエラー: {error:?}"
+	);
+	assert!(failure.get().is_none(), "取り消しを失敗として記録した");
 }
 
 /// 取り消した後も、見出しはメモリから読めること。中身は新しい取得を始めずに `Cancelled` で終わること。

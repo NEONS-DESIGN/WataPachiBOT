@@ -12,9 +12,11 @@
 //! - 現在のチャンクを半分読んだら次のチャンクを先読みする。断片の終わりに届いたら次の断片の中身の先頭から取る
 //! - 再試行するのは一時的な失敗 (`ChunkError::is_transient`) だけ。恒久的な 4xx・転送 (3xx) はその場で入力を失敗させる。
 //!   転送はたどらない (渡す client は `redirect::Policy::none()` にする。たどる client で URL が変わったときも断る)
-//! - 断片の URL は `ArcSwap` に持つ。目録の期限までの残りが `refresh_margin` 以下のとき (中身の取得の前)、
-//!   または 403 を受けたとき、`UrlRefresher` で一覧の URL を得て一覧を取り直し、断片の URL だけを差し替える。
-//!   見出しは取り直さない
+//! - 断片の URL は `ArcSwap` に持つ。先読みの前に目録の期限までの残りが `refresh_margin` 以下のとき、
+//!   読み手が待つ取得の前に期限を過ぎているとき、または 403 を受けたとき、`UrlRefresher` で一覧の URL を得て
+//!   一覧を取り直し、断片の URL だけを差し替える。見出しは取り直さない
+//! - 読み手が待つ取得 (再生の開始、シークの直後) では、期限の前の取り直しをしない。まだ使える URL で先に取り、
+//!   取り直し (ワーカーの解決と一覧の取得) の分だけ音を遅らせないため。続く先読みが取り直す
 //! - 取り直した一覧の断片の数か `EXTINF` が目録と違えば、バイト位置が使えないため入力を失敗させる (`PlaylistChanged`)。
 //!   応答の `Content-Range` の全長が目録の断片の全長と違うときも失敗させる (`SegmentLengthChanged`)
 //! - 取り直した一覧の URL も `HostPolicy` で確かめる (`fetch_playlist`)。断片の要求の前にも URL を確かめ直す
@@ -180,6 +182,15 @@ impl HlsFetcher {
 
 	/// 仮想のファイルの位置を含む断片の中身の終わり (含まない) を返す。
 	///
+	/// # 引数
+	/// - `pos`: 仮想のファイルの位置
+	///
+	/// # 戻り値
+	/// 断片の中身の終わりの仮想のファイルの位置 (含まない)。`pos` が見出しの範囲、全長以降なら None
+	///
+	/// # エラー
+	/// なし (中身の外は None で表す)
+	///
 	/// # 例
 	/// `let end = (start + size).min(self.segment_end(start)?);`
 	fn segment_end(&self, pos: u64) -> Option<u64> {
@@ -203,16 +214,26 @@ impl HlsFetcher {
 		}
 	}
 
-	/// 期限前の取り直しが要るかを判定する。要るときは次の確認を `expiry_recheck_interval` 後に延ばす。
+	/// 取得の前の取り直しが要るかを判定する。要るときは次の確認を `expiry_recheck_interval` 後に延ばす。
+	///
+	/// - 先読みは期限までの残りが `refresh_margin` 以下なら取り直す
+	/// - 読み手が待つ取得は期限を過ぎたときだけ取り直す (まだ使える URL で取り、音を遅らせないため)
+	///
+	/// # 引数
+	/// - `prefetch`: 先読みの取得か
 	///
 	/// # 戻り値
 	/// 取り直すべきなら今の URL の期限 (UNIX 秒)。期限が不明 (None)、余裕がある、前回の試みから間が無いときは None
 	///
 	/// # 例
-	/// `if let Some(expires_at) = self.early_refresh_due() { ... }`
-	fn early_refresh_due(&self) -> Option<i64> {
+	/// `if let Some(expires_at) = self.refresh_due(prefetch) { ... }`
+	fn refresh_due(&self, prefetch: bool) -> Option<i64> {
 		let expires_at = self.sources.load().expires_at?;
-		let margin = i64::try_from(self.chunk.refresh_margin.as_secs()).unwrap_or(i64::MAX);
+		let margin = if prefetch {
+			i64::try_from(self.chunk.refresh_margin.as_secs()).unwrap_or(i64::MAX)
+		} else {
+			0
+		};
 		let now = now_secs();
 		if now.saturating_add(margin) < expires_at {
 			return None;
@@ -242,7 +263,7 @@ impl HlsFetcher {
 	///
 	/// # エラー
 	/// - `Refresh`: `UrlRefresher` の失敗。打ち切りは `Refresh(ResolveError::Timeout)`
-	/// - `Hls`: 一覧の URL が読めない・許可の外、一覧の取得や読み取りの失敗
+	/// - `Hls`: 一覧の URL が読めない (`UnexpectedShape`)・許可の外 (`HostNotAllowed`)、一覧の取得や読み取りの失敗
 	/// - `PlaylistChanged`: 断片の数か `EXTINF` が目録と違う。URL は差し替えない
 	///
 	/// # 例
@@ -255,7 +276,8 @@ impl HlsFetcher {
 		.await
 		.map_err(|_| ChunkError::Refresh(ResolveError::Timeout))?
 		.map_err(ChunkError::Refresh)?;
-		let url = Url::parse(&fresh.url).map_err(|_| ChunkError::Hls(HlsError::HostNotAllowed))?;
+		let url = Url::parse(&fresh.url)
+			.map_err(|_| ChunkError::Hls(HlsError::UnexpectedShape("invalid playlist url")))?;
 		let playlist = fetch_playlist(
 			&self.client,
 			&url,
@@ -390,6 +412,7 @@ impl HlsFetcher {
 	/// # 引数
 	/// - `start`: 仮想のファイルの開始バイト。断片の中身の中にあること
 	/// - `end`: 終了バイト (含まない)。`start` と同じ断片の中身の終わり以下で、`start < end` であること
+	/// - `prefetch`: 先読みか。期限の前の取り直しは先読みだけが行う
 	///
 	/// # 戻り値
 	/// 取得したバイト列 (長さは `end - start`)
@@ -398,18 +421,24 @@ impl HlsFetcher {
 	/// `fetch_with_retry` のエラー、取り消しは `Cancelled`
 	///
 	/// # 例
-	/// `let data = Arc::clone(&fetcher).fetch(start, end).await?;`
-	async fn fetch(self: Arc<Self>, start: u64, end: u64) -> Result<Bytes, ChunkError> {
+	/// `let data = Arc::clone(&fetcher).fetch(start, end, false).await?;`
+	async fn fetch(
+		self: Arc<Self>,
+		start: u64,
+		end: u64,
+		prefetch: bool,
+	) -> Result<Bytes, ChunkError> {
 		tokio::select! {
 			biased;
 			() = self.cancel.cancelled() => Err(ChunkError::Cancelled),
-			result = self.fetch_with_retry(start, end) => result,
+			result = self.fetch_with_retry(start, end, prefetch) => result,
 		}
 	}
 
 	/// 仮想のファイルの範囲を取得する。再試行と URL の取り直しを含む。
 	///
-	/// - 試行の前に期限を確認し、近ければ先に一覧を取り直す (`expiry_recheck_interval` に 1 回まで)。
+	/// - 試行の前に期限を確認する (`refresh_due`。`expiry_recheck_interval` に 1 回まで)。先読みは期限が近ければ、
+	///   読み手が待つ取得は期限を過ぎていれば、先に一覧を取り直す。
 	///   期限前に取り直しが失敗したら警告して今の URL を使い続ける (まだ使えるため)。期限を過ぎていれば失敗を返す
 	/// - 403 なら取り直して同じ範囲を待たずに要求する。一時的な失敗 (`is_transient`) は `RETRY_DELAY` 待つ
 	/// - 恒久的な失敗 (3xx・404 などの状態、長さの不一致、断片の全長の変化)、取り直しの失敗は再試行せずに返す
@@ -417,6 +446,7 @@ impl HlsFetcher {
 	/// # 引数
 	/// - `start`: 仮想のファイルの開始バイト
 	/// - `end`: 終了バイト (含まない)
+	/// - `prefetch`: 先読みか
 	///
 	/// # 戻り値
 	/// 取得したバイト列 (長さは `end - start`)
@@ -425,8 +455,13 @@ impl HlsFetcher {
 	/// 試行回数を使い切ったときは最後の失敗。範囲が 1 つの断片の中身に収まらなければ `Hls(UnexpectedShape)`
 	///
 	/// # 例
-	/// `let data = self.fetch_with_retry(start, end).await?;`
-	async fn fetch_with_retry(&self, start: u64, end: u64) -> Result<Bytes, ChunkError> {
+	/// `let data = self.fetch_with_retry(start, end, true).await?;`
+	async fn fetch_with_retry(
+		&self,
+		start: u64,
+		end: u64,
+		prefetch: bool,
+	) -> Result<Bytes, ChunkError> {
 		let (segment, file_start, file_end) =
 			self.file_range(start, end)
 				.ok_or(ChunkError::Hls(HlsError::UnexpectedShape(
@@ -439,7 +474,7 @@ impl HlsFetcher {
 			if attempt > 0 && !matches!(last_error, ChunkError::Forbidden) {
 				sleep(RETRY_DELAY).await;
 			}
-			if let Some(expires_at) = self.early_refresh_due() {
+			if let Some(expires_at) = self.refresh_due(prefetch) {
 				if let Err(error) = self.refresh().await {
 					if now_secs() >= expires_at {
 						return Err(error);
@@ -470,8 +505,15 @@ impl HlsFetcher {
 
 	/// 仮想のファイルの範囲を、断片の番号とそのファイルの中の範囲に直す。
 	///
+	/// # 引数
+	/// - `start`: 仮想のファイルの開始バイト
+	/// - `end`: 仮想のファイルの終了バイト (含まない)
+	///
 	/// # 戻り値
 	/// (断片の番号, 開始バイト, 終了バイト (含まない))。範囲が空、または 1 つの断片の中身に収まらなければ None
+	///
+	/// # エラー
+	/// なし (直せない範囲は None で表す)
 	///
 	/// # 例
 	/// `let (segment, start, end) = self.file_range(vstart, vend)?;`
@@ -552,7 +594,7 @@ impl HlsStream {
 			self.fetcher.blocking_size()
 		};
 		let end = start.saturating_add(size).min(segment_end);
-		let task = tokio::spawn(Arc::clone(&self.fetcher).fetch(start, end));
+		let task = tokio::spawn(Arc::clone(&self.fetcher).fetch(start, end, prefetch));
 		self.pending = Some(Pending {
 			start,
 			end,

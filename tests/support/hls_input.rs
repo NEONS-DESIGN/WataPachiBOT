@@ -49,8 +49,14 @@ pub const CHUNK_SLACK: u64 = CHUNK_SIZE;
 pub const REFRESH_MARGIN: Duration = Duration::from_secs(300);
 /// 期限に余裕のある目録の、今からの期限
 pub const FAR_EXPIRY: Duration = Duration::from_secs(7200);
-/// `read_some` で読む量 (試験の見出しは数 KiB のため、中身まで届く)
+/// `read_some` で読む量 (試験の見出しは数 KiB のため、中身まで届き、先読みも起きる)
 const READ_SOME_BYTES: usize = 32 * 1024;
+/// `wait_for_quiet` の確かめの間隔
+const QUIET_POLL: Duration = Duration::from_millis(20);
+/// `wait_for_quiet` で落ち着いたとみなす、続けて変わらなかった回数
+const QUIET_ROUNDS: usize = 5;
+/// `wait_for_quiet` の確かめの回数の上限 (約 3 秒)
+const QUIET_MAX_ROUNDS: usize = 150;
 
 /// 今の UNIX 秒。
 pub fn now() -> i64 {
@@ -189,6 +195,29 @@ pub async fn read_some(mut stream: HlsStream) -> Vec<u8> {
 		out.extend_from_slice(&buf[..n]);
 	}
 	out
+}
+
+/// 配信が落ち着くまで待つ。同期の文脈 (`block_in_place` の中) で使う。
+///
+/// - 応答の途中の要求が無く、受けた要求の数が `QUIET_ROUNDS` 回続けて変わらなければ落ち着いたとみなす
+/// - `QUIET_MAX_ROUNDS` 回で落ち着かなければ false
+pub fn wait_for_quiet(server: &HlsServer) -> bool {
+	let mut last = server.requests().len();
+	let mut stable = 0;
+	for _ in 0..QUIET_MAX_ROUNDS {
+		std::thread::sleep(QUIET_POLL);
+		let now = server.requests().len();
+		if server.in_flight() == 0 && now == last {
+			stable += 1;
+			if stable >= QUIET_ROUNDS {
+				return true;
+			}
+		} else {
+			stable = 0;
+		}
+		last = now;
+	}
+	false
 }
 
 /// 終わりまで読み、記録された失敗を返す。

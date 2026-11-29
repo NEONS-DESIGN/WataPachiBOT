@@ -4,7 +4,8 @@
 //!   Range が無ければ 200 で全体を返す
 //! - 一覧 (`.m3u8`) は、断片の行 (印でない行) に `?expires=<値>` を付けて返せる
 //! - 失敗の注入: 断片ごとの転送 (302)、全応答の遅れ、ファイルの中身の差し替え、
-//!   古い URL の断片への 403 (`forbid_after`)、次に返す一覧の `EXTINF` の書き換え
+//!   古い URL の断片への 403 (`forbid_after`)、取り直した URL も含めた 403 (`forbid_all_after`)、
+//!   一覧の応答だけの遅れ (`set_playlist_delay`)、次に返す一覧の `EXTINF` の書き換え
 //! - 受けた要求のパス・問い合わせ・Range、一覧の取得の数、断片の本文として返したバイト数を記録する
 //! - `fresh_refresher` は、この配信の一覧の URL を返す `UrlRefresher` (取り直しの試験に使う)
 //!
@@ -73,6 +74,12 @@ struct Faults {
 	forbid_from: Option<usize>,
 	/// `forbid_after` を仕掛けた後の断片の要求の数
 	segment_requests_since_forbid: usize,
+	/// 取り直した URL (取り直しの回数の問い合わせが有る URL) も 403 にするか
+	forbid_fresh: bool,
+	/// 一覧の応答だけに足す遅れ
+	playlist_delay: Duration,
+	/// 応答を返し終えていない要求の数
+	in_flight: usize,
 	/// HTTP で返した一覧の数
 	playlist_fetches: usize,
 	/// 次に返す一覧の 1 つ目の `EXTINF` を書き換えるか
@@ -160,8 +167,19 @@ fn served_playlist(text: &[u8], generation: Option<usize>, alter: bool) -> Bytes
 	Bytes::from(lines.join("\n"))
 }
 
+/// 応答を返し終えていない要求を数える印。破棄 (応答を返した、または接続が切れて処理が捨てられた) で数を戻す。
+struct InFlight(Arc<Shared>);
+
+impl Drop for InFlight {
+	fn drop(&mut self) {
+		self.0.faults.lock().unwrap().in_flight -= 1;
+	}
+}
+
 /// すべてのパスを受ける処理。
 async fn handle(State(shared): State<Arc<Shared>>, uri: Uri, headers: HeaderMap) -> Response {
+	shared.faults.lock().unwrap().in_flight += 1;
+	let _in_flight = InFlight(Arc::clone(&shared));
 	let path = uri.path().to_owned();
 	let mut data = shared.files.lock().unwrap().get(&path).cloned();
 	let is_playlist = path == shared.playlist_path;
@@ -182,7 +200,8 @@ async fn handle(State(shared): State<Arc<Shared>>, uri: Uri, headers: HeaderMap)
 		if is_segment {
 			if let Some(from) = faults.forbid_from {
 				faults.segment_requests_since_forbid += 1;
-				forbidden = faults.segment_requests_since_forbid >= from && !is_fresh;
+				forbidden = faults.segment_requests_since_forbid >= from
+					&& (!is_fresh || faults.forbid_fresh);
 			}
 		}
 		let len = data.as_ref().map_or(0, |d| d.len() as u64);
@@ -196,8 +215,13 @@ async fn handle(State(shared): State<Arc<Shared>>, uri: Uri, headers: HeaderMap)
 			range,
 			at: SystemTime::now(),
 		});
+		let delay = if is_playlist {
+			faults.delay + faults.playlist_delay
+		} else {
+			faults.delay
+		};
 		(
-			faults.delay,
+			delay,
 			faults.redirects.get(&path).cloned(),
 			forbidden,
 			range,
@@ -398,6 +422,23 @@ impl HlsServer {
 		let mut faults = self.shared.faults.lock().unwrap();
 		faults.forbid_from = Some(n);
 		faults.segment_requests_since_forbid = 0;
+		faults.forbid_fresh = false;
+	}
+
+	/// `forbid_after` と同じだが、取り直した URL (`gen=<n>` 付き) も 403 にする (取り直しても直らない URL の試験に使う)。
+	pub fn forbid_all_after(&self, n: usize) {
+		self.forbid_after(n);
+		self.shared.faults.lock().unwrap().forbid_fresh = true;
+	}
+
+	/// 一覧の応答だけを `delay` だけ遅らせる (全応答の遅れに足す)。
+	pub fn set_playlist_delay(&self, delay: Duration) {
+		self.shared.faults.lock().unwrap().playlist_delay = delay;
+	}
+
+	/// 応答を返し終えていない要求の数。
+	pub fn in_flight(&self) -> usize {
+		self.shared.faults.lock().unwrap().in_flight
 	}
 
 	/// 次に HTTP で返す一覧の 1 つ目の `EXTINF` を書き換える (1 回だけ)。
@@ -426,9 +467,15 @@ impl HlsServer {
 
 	/// この配信の一覧の URL を返す `UrlRefresher`。
 	pub fn fresh_refresher(&self) -> Arc<FreshRefresher> {
+		self.slow_fresh_refresher(Duration::ZERO)
+	}
+
+	/// 応答の前に `delay` 待つ、この配信の一覧の URL を返す `UrlRefresher` (ワーカーの解決の遅さを真似る)。
+	pub fn slow_fresh_refresher(&self, delay: Duration) -> Arc<FreshRefresher> {
 		Arc::new(FreshRefresher {
 			playlist_url: self.playlist_url().to_string(),
 			calls: AtomicU32::new(0),
+			delay,
 		})
 	}
 }
@@ -456,6 +503,8 @@ pub fn soundcloud_stream(playlist_url: &str) -> ResolvedStream {
 pub struct FreshRefresher {
 	playlist_url: String,
 	calls: AtomicU32,
+	/// 応答の前に待つ時間
+	delay: Duration,
 }
 
 impl FreshRefresher {
@@ -474,6 +523,9 @@ impl UrlRefresher for FreshRefresher {
 		_format_id: &str,
 	) -> Result<ResolvedStream, ResolveError> {
 		self.calls.fetch_add(1, Ordering::SeqCst);
+		if !self.delay.is_zero() {
+			tokio::time::sleep(self.delay).await;
+		}
 		Ok(soundcloud_stream(&self.playlist_url))
 	}
 }
