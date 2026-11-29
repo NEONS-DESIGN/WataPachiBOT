@@ -2,22 +2,21 @@
 //!
 //! - 利用者が渡した URL (直リンク・添付) を取りに行くときに使い、Bot の動く機械の LAN の機器や
 //!   機械自身のサービスへ要求が届かないようにする
+//! - 入口: `GuardedClient::get` が最初の URL に必ず `check_url` を当ててから要求を作る。
+//!   reqwest は IP の直書きの URL (`http://192.168.0.10/`) では名前の解決を呼ばないため、
+//!   入口で確かめないと直書きの LAN のアドレスへ届いてしまう
 //! - 名前の解決: `tokio::net::lookup_host` の結果から断るアドレスを捨て、残りだけに接続させる。
 //!   接続は確かめたアドレスへ直接行うため、確かめた後に名前の解決の結果が変わっても漏れない
 //! - 転送 (3xx): 行き先ごとに `check_url` を当て、`max_redirects` を超えたら止める
 //! - 代理 (proxy): 環境変数やシステムの代理を使わない。代理を通すと代理の側で名前を解決するため、
 //!   ここでの確かめを素通りする
-//! - 注意: reqwest は IP の直書きの URL (`http://192.168.0.10/`) では名前の解決を呼ばない。
-//!   呼び出し側は最初の要求の前に必ず `check_url` を呼ぶ (転送の行き先はこの Client が確かめる)
 //! - 断る範囲は設定で外せない。試験だけ `AddressFilter::new` でフィルタを注入する
 //!
 //! 呼び出し方:
 //! ```ignore
-//! let filter = AddressFilter::production();
-//! let client = guarded_client(filter.clone(), 5)?;
+//! let client = guarded_client(AddressFilter::production(), 5)?;
 //! let url: reqwest::Url = "https://example.com/a.mp3".parse()?;
-//! check_url(&url, &filter)?;
-//! let response = tokio::time::timeout(limit, client.get(url).send()).await??;
+//! let response = tokio::time::timeout(limit, client.get(&url)?.send()).await??;
 //! ```
 
 use std::fmt;
@@ -38,7 +37,8 @@ const RESOLVE_PORT: u16 = 0;
 /// 断る IPv4 の範囲 (先頭のアドレスと接頭辞の長さ)。
 ///
 /// - 私用・CGNAT・loopback・リンクローカル・マルチキャスト・予約のほか、
-///   インターネットで経路を持たない IETF の割り当て・文書用・ベンチマーク用も断る
+///   インターネットで経路を持たない IETF の割り当て・文書用・ベンチマーク用・
+///   廃止された 6to4 の中継のエニーキャストも断る
 const BLOCKED_V4: &[(Ipv4Addr, u8)] = &[
 	// この網 (0.0.0.0 を含む)
 	(Ipv4Addr::new(0, 0, 0, 0), 8),
@@ -56,6 +56,8 @@ const BLOCKED_V4: &[(Ipv4Addr, u8)] = &[
 	(Ipv4Addr::new(192, 0, 0, 0), 24),
 	// 文書用 (TEST-NET-1)
 	(Ipv4Addr::new(192, 0, 2, 0), 24),
+	// 6to4 の中継のエニーキャスト (廃止)
+	(Ipv4Addr::new(192, 88, 99, 0), 24),
 	// 私用
 	(Ipv4Addr::new(192, 168, 0, 0), 16),
 	// ベンチマーク用
@@ -73,13 +75,19 @@ const BLOCKED_V4: &[(Ipv4Addr, u8)] = &[
 /// 断る IPv6 の範囲 (先頭のアドレスと接頭辞の長さ)。
 ///
 /// - IPv4 射影 (`::ffff:0:0/96`) は表に載せず、IPv4 に戻して `BLOCKED_V4` で判定する
+/// - SIIT の IPv4 翻訳 (`::ffff:0:0:0/96`) は、埋め込んだ IPv4 に関わらず範囲ごと断る。
+///   翻訳の装置の中でだけ使う形で、公開の名前の解決の結果には出ないため
 const BLOCKED_V6: &[(Ipv6Addr, u8)] = &[
 	// 未指定 (::)・loopback (::1)・IPv4 互換 (廃止。`::a.b.c.d`)
 	(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0), 96),
+	// SIIT の IPv4 翻訳 (`::ffff:0:a.b.c.d`)
+	(Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0, 0), 96),
 	// NAT64 のローカル用
 	(Ipv6Addr::new(0x64, 0xff9b, 1, 0, 0, 0, 0, 0), 48),
 	// 破棄用
 	(Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 0), 64),
+	// IETF のプロトコルの割り当て (Teredo の 2001::/32、ORCHID の 2001:10::/28 などを含む)
+	(Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 23),
 	// 文書用
 	(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0), 32),
 	// 文書用
@@ -109,6 +117,9 @@ const SIX_TO_FOUR_PREFIX: (Ipv6Addr, u8) = (Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0,
 /// - `base`: 範囲の先頭のアドレス
 /// - `prefix`: 接頭辞の長さ (0〜32)。0 ならすべてのアドレスが入る
 ///
+/// # 戻り値
+/// 範囲に入れば true
+///
 /// # 例
 /// `v4_in(ip, Ipv4Addr::new(10, 0, 0, 0), 8)`
 fn v4_in(ip: Ipv4Addr, base: Ipv4Addr, prefix: u8) -> bool {
@@ -126,6 +137,9 @@ fn v4_in(ip: Ipv4Addr, base: Ipv4Addr, prefix: u8) -> bool {
 /// - `base`: 範囲の先頭のアドレス
 /// - `prefix`: 接頭辞の長さ (0〜128)。0 ならすべてのアドレスが入る
 ///
+/// # 戻り値
+/// 範囲に入れば true
+///
 /// # 例
 /// `v6_in(ip, Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7)`
 fn v6_in(ip: Ipv6Addr, base: Ipv6Addr, prefix: u8) -> bool {
@@ -138,6 +152,12 @@ fn v6_in(ip: Ipv6Addr, base: Ipv6Addr, prefix: u8) -> bool {
 
 /// IPv4 のアドレスを断るかを返す。
 ///
+/// # 引数
+/// - `ip`: 調べるアドレス
+///
+/// # 戻り値
+/// `BLOCKED_V4` のどれかに入れば true
+///
 /// # 例
 /// `is_blocked_v4(Ipv4Addr::new(192, 168, 0, 10))` は true
 fn is_blocked_v4(ip: Ipv4Addr) -> bool {
@@ -149,6 +169,9 @@ fn is_blocked_v4(ip: Ipv4Addr) -> bool {
 /// NAT64 や 6to4 の IPv6 に埋め込まれた IPv4 を取り出す。
 ///
 /// - 変換の装置を通すと、埋め込んだ IPv4 のアドレスへ届くことがあるため、その IPv4 でも判定する
+///
+/// # 引数
+/// - `ip`: 調べるアドレス
 ///
 /// # 戻り値
 /// 埋め込みの形なら IPv4、そうでなければ None
@@ -170,10 +193,32 @@ fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
 	None
 }
 
+/// IPv6 のアドレスが `BLOCKED_V6` のどれかに入るかを返す。埋め込みの IPv4 は見ない。
+///
+/// # 引数
+/// - `ip`: 調べるアドレス
+///
+/// # 戻り値
+/// 表のどれかに入れば true
+///
+/// # 例
+/// `in_blocked_v6_table("fc00::1".parse()?)` は true
+fn in_blocked_v6_table(ip: Ipv6Addr) -> bool {
+	BLOCKED_V6
+		.iter()
+		.any(|&(base, prefix)| v6_in(ip, base, prefix))
+}
+
 /// IPv6 のアドレスを断るかを返す。
 ///
 /// - IPv4 射影 (`::ffff:a.b.c.d`) は IPv4 に戻して判定する
 /// - NAT64 と 6to4 は埋め込まれた IPv4 も判定する
+///
+/// # 引数
+/// - `ip`: 調べるアドレス
+///
+/// # 戻り値
+/// 要求を送ってはいけないアドレスなら true
 ///
 /// # 例
 /// `is_blocked_v6("fe80::1".parse()?)` は true
@@ -184,9 +229,7 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
 	if embedded_ipv4(ip).is_some_and(is_blocked_v4) {
 		return true;
 	}
-	BLOCKED_V6
-		.iter()
-		.any(|&(base, prefix)| v6_in(ip, base, prefix))
+	in_blocked_v6_table(ip)
 }
 
 /// 公開されていないアドレス (LAN・loopback・リンクローカル・マルチキャスト・予約など) かを返す。
@@ -289,9 +332,9 @@ pub enum GuardError {
 
 /// URL のスキーム・利用者情報・IP の直書きのホストを確かめる。
 ///
-/// - 最初の要求の前に呼び出し側が必ず呼ぶ。IP の直書きの URL は名前の解決を通らないため、
-///   これを呼ばないと Client の側では断れない
-/// - 転送の行き先には `guarded_client` の Client が自動で当てる
+/// - `GuardedClient::get` と `GuardedClient::check` が最初の URL に当てる。
+///   IP の直書きの URL は名前の解決を通らないため、これを当てないと断れない
+/// - 転送の行き先には `guarded_client` の Client の転送の方針が当てる
 /// - ホストが名前なら通す (名前の解決のときに解決の結果を確かめる)
 ///
 /// # 引数
@@ -330,7 +373,7 @@ pub fn check_url(url: &Url, filter: &AddressFilter) -> Result<(), GuardError> {
 	Ok(())
 }
 
-/// 名前の解決の結果から断るアドレスを捨てる。
+/// 名前の解決の結果から断るアドレスを捨てる。並びは保つ。
 ///
 /// # 引数
 /// - `found`: 名前の解決の結果
@@ -394,10 +437,19 @@ struct GuardedResolver {
 }
 
 impl Resolve for GuardedResolver {
-	/// 名前を解決し、断るアドレスを捨てた結果を返す。
+	/// 名前を解決し、断るアドレスを捨てた結果を返す。reqwest が接続の前に呼ぶ。
+	///
+	/// # 引数
+	/// - `name`: 解決する名前 (IP の直書きのホストでは reqwest は呼ばない)
+	///
+	/// # 戻り値
+	/// 接続してよいアドレスを返す Future
 	///
 	/// # エラー
 	/// 名前の解決の失敗、または `GuardError` (`Blocked`・`NoAddress`)。reqwest の誤りの `source` に入る
+	///
+	/// # 例
+	/// `let addrs = GuardedResolver { filter }.resolve("example.com".parse()?).await?;`
 	fn resolve(&self, name: Name) -> Resolving {
 		Box::pin(resolve_guarded(
 			name.as_str().to_owned(),
@@ -428,20 +480,92 @@ fn redirect_policy(filter: AddressFilter, max_redirects: u32) -> Policy {
 	})
 }
 
+/// 公開されていないアドレスへ要求を送らない HTTP の Client。`guarded_client` で作る。
+///
+/// - 要求は `get` で作る。`get` は最初の URL に `check_url` を当て、断るなら要求を作らない
+/// - 転送の行き先は転送の方針が、名前は名前の解決が確かめる
+/// - 複製は中の reqwest の Client を共有する (接続を使い回す)
+///
+/// # 例
+/// ```ignore
+/// let client = guarded_client(AddressFilter::production(), 5)?;
+/// let response = client.get(&url)?.send().await?;
+/// ```
+#[derive(Clone, Debug)]
+pub struct GuardedClient {
+	inner: reqwest::Client,
+	filter: AddressFilter,
+}
+
+impl GuardedClient {
+	/// 最初の URL を確かめてから GET の要求を作る。
+	///
+	/// # 引数
+	/// - `url`: 取りに行く URL
+	///
+	/// # 戻り値
+	/// 送る前の要求。タイムアウトは呼び出し側が付ける
+	///
+	/// # エラー
+	/// `check_url` の誤り (`Scheme`・`Credentials`・`Blocked`・`NoAddress`)。このときは何も送らない
+	///
+	/// # 例
+	/// ```ignore
+	/// let response = tokio::time::timeout(limit, client.get(&url)?.send()).await??;
+	/// ```
+	pub fn get(&self, url: &Url) -> Result<reqwest::RequestBuilder, GuardError> {
+		self.check(url)?;
+		Ok(self.inner.get(url.clone()))
+	}
+
+	/// この Client のフィルタで URL を確かめる。要求を作らずに確かめだけが要る呼び出し側が使う。
+	///
+	/// # 引数
+	/// - `url`: 確かめる URL
+	///
+	/// # 戻り値
+	/// 要求を送ってよければ `Ok(())`
+	///
+	/// # エラー
+	/// `check_url` と同じ
+	///
+	/// # 例
+	/// `client.check(&url)?;`
+	pub fn check(&self, url: &Url) -> Result<(), GuardError> {
+		check_url(url, &self.filter)
+	}
+
+	/// 中の reqwest の Client を返す。`check` か `check_url` を通った URL を取りに行く
+	/// ストリームの取得の部品だけが使う。
+	///
+	/// - 転送の行き先は転送の方針が、名前は名前の解決が引き続き確かめる
+	/// - 確かめていない URL をこの Client に渡すと、IP の直書きの LAN のアドレスへ届く
+	///
+	/// # 戻り値
+	/// 守りの設定の付いた reqwest の Client (接続を共有する複製)
+	///
+	/// # 例
+	/// `let http = client.prechecked_client();`
+	// 直リンクの取得の部品から使う。使う側ができるまでの未使用の警告を抑える
+	#[allow(dead_code)]
+	pub(crate) fn prechecked_client(&self) -> reqwest::Client {
+		self.inner.clone()
+	}
+}
+
 /// 公開されていないアドレスへ要求を送らない HTTP の Client を作る。
 ///
 /// - 名前の解決で断るアドレスを捨て、転送の行き先ごとに `check_url` を当てる
 /// - 環境変数やシステムの代理を使わない
 /// - タイムアウトは付けない。呼び出し側が要求ごとに付ける
 /// - rustls の暗号プロバイダを入れた後に呼ぶ (入れる前に呼ぶと reqwest が panic する)
-/// - 最初の要求の URL は Client の側では確かめきれないため、呼び出し側が `check_url` を呼ぶ
 ///
 /// # 引数
 /// - `filter`: アドレスの判定。本番は `AddressFilter::production()`
 /// - `max_redirects`: 追う転送の回数の上限
 ///
 /// # 戻り値
-/// reqwest の Client
+/// 最初の URL を必ず確かめる `GuardedClient`
 ///
 /// # エラー
 /// `Build`: Client を作れない (TLS の初期化の失敗など)
@@ -453,15 +577,16 @@ fn redirect_policy(filter: AddressFilter, max_redirects: u32) -> Policy {
 pub fn guarded_client(
 	filter: AddressFilter,
 	max_redirects: u32,
-) -> Result<reqwest::Client, GuardError> {
-	reqwest::Client::builder()
+) -> Result<GuardedClient, GuardError> {
+	let inner = reqwest::Client::builder()
 		.dns_resolver(GuardedResolver {
 			filter: filter.clone(),
 		})
-		.redirect(redirect_policy(filter, max_redirects))
+		.redirect(redirect_policy(filter.clone(), max_redirects))
 		.no_proxy()
 		.build()
-		.map_err(|error| GuardError::Build(error.to_string()))
+		.map_err(|error| GuardError::Build(error.to_string()))?;
+	Ok(GuardedClient { inner, filter })
 }
 
 /// reqwest の誤りの原因をたどり、名前の解決か転送で断ったアドレスを返す。
@@ -485,4 +610,58 @@ pub fn blocked_cause(error: &reqwest::Error) -> Option<IpAddr> {
 		current = cause.source();
 	}
 	None
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// 文字列からソケットのアドレスを作る (ポートは 0)。
+	fn addr(ip: &str) -> SocketAddr {
+		SocketAddr::new(ip.parse().unwrap(), 0)
+	}
+
+	#[test]
+	fn keep_allowed_drops_only_blocked_addresses_in_order() {
+		let found = vec![
+			addr("1.1.1.1"),
+			addr("192.168.0.1"),
+			addr("::1"),
+			addr("2606:4700::1111"),
+		];
+		let allowed = keep_allowed(found, &AddressFilter::production()).unwrap();
+		assert_eq!(allowed, vec![addr("1.1.1.1"), addr("2606:4700::1111")]);
+	}
+
+	#[test]
+	fn keep_allowed_reports_first_address_when_all_blocked() {
+		let found = vec![addr("::1"), addr("127.0.0.1")];
+		let error = keep_allowed(found, &AddressFilter::production()).unwrap_err();
+		let first: IpAddr = "::1".parse().unwrap();
+		assert!(matches!(error, GuardError::Blocked(ip) if ip == first));
+	}
+
+	#[test]
+	fn keep_allowed_reports_no_address_for_empty_answer() {
+		let error = keep_allowed(Vec::new(), &AddressFilter::production()).unwrap_err();
+		assert!(matches!(error, GuardError::NoAddress));
+	}
+
+	#[test]
+	fn v6_table_boundaries() {
+		// SIIT の IPv4 翻訳 (::ffff:0:0:0/96) の両端は入り、両隣は入らない
+		for ip in ["::ffff:0:0:0", "::ffff:0:ffff:ffff"] {
+			assert!(in_blocked_v6_table(ip.parse().unwrap()), "{ip}");
+		}
+		for ip in ["::fffe:ffff:ffff:ffff", "::ffff:1:0:0"] {
+			assert!(!in_blocked_v6_table(ip.parse().unwrap()), "{ip}");
+		}
+		// IETF のプロトコルの割り当て (2001::/23) の両端は入り、両隣は入らない
+		for ip in ["2001::", "2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff"] {
+			assert!(in_blocked_v6_table(ip.parse().unwrap()), "{ip}");
+		}
+		for ip in ["2000:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "2001:200::"] {
+			assert!(!in_blocked_v6_table(ip.parse().unwrap()), "{ip}");
+		}
+	}
 }

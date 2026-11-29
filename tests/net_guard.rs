@@ -3,6 +3,7 @@
 //! - アドレスの判定と URL の確認は通信なしで試す
 //! - 名前の解決と転送は 127.0.0.1 の小さな axum のサーバーで試す
 //! - 試験のサーバーは 127.0.0.1 にあるため、転送の試験では 127.0.0.1 だけを通すフィルタを注入する
+//! - 要求はすべて `GuardedClient::get` で作る (最初の URL の確かめを通す)
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -15,6 +16,7 @@ use axum::Router;
 use tokio::task::JoinHandle;
 use watapachi_bot::net::guard::{
 	blocked_cause, check_url, guarded_client, is_blocked_ip, AddressFilter, GuardError,
+	GuardedClient,
 };
 
 /// 試験のサーバーのアドレス (127.0.0.1)。
@@ -24,7 +26,7 @@ const LOOPBACK: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
 ///
 /// - reqwest は暗号プロバイダを持たない設定のため、入れずに作ると panic する
 /// - 2 回目以降の登録の失敗は、入っていることに変わりがないため無視する
-fn client(filter: AddressFilter, max_redirects: u32) -> reqwest::Client {
+fn client(filter: AddressFilter, max_redirects: u32) -> GuardedClient {
 	let _ = rustls::crypto::ring::default_provider().install_default();
 	guarded_client(filter, max_redirects).unwrap()
 }
@@ -32,6 +34,20 @@ fn client(filter: AddressFilter, max_redirects: u32) -> reqwest::Client {
 /// 127.0.0.1 だけを通し、ほかは本番と同じに判定するフィルタ。
 fn loopback_server_only() -> AddressFilter {
 	AddressFilter::new(|ip| ip != LOOPBACK && is_blocked_ip(ip))
+}
+
+/// 最初の 1 回の判定 (`get` の中の最初の URL の確かめ) だけ通し、その後は本番と同じに判定するフィルタ。
+///
+/// - IP の直書きの試験のサーバーへの最初の要求は名前の解決を通らないため、判定はその 1 回だけになる
+/// - 転送先の名前の解決の結果は本番の判定で断られる
+fn first_check_only() -> AddressFilter {
+	let calls = AtomicU32::new(0);
+	AddressFilter::new(move |ip| calls.fetch_add(1, Ordering::SeqCst) > 0 && is_blocked_ip(ip))
+}
+
+/// 文字列から URL を作る。例: `parse("http://localhost:9/")`
+fn parse(url: &str) -> reqwest::Url {
+	url.parse().unwrap()
 }
 
 /// 転送の試験のサーバーの状態。
@@ -178,6 +194,21 @@ fn reserved_and_embedded_ranges() {
 		"::192.168.0.1",
 		"64:ff9b::a00:1",
 		"2002:c0a8:1::1",
+		// 6to4 の中継のエニーキャスト (192.88.99.0/24) の両端
+		"192.88.99.0",
+		"192.88.99.255",
+		// IETF のプロトコルの割り当て (2001::/23) の両端、Teredo、ORCHID
+		"2001::",
+		"2001::1",
+		"2001:0:4136:e378::1",
+		"2001:10::1",
+		"2001:20::1",
+		"2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff",
+		// SIIT の IPv4 翻訳 (::ffff:0:0:0/96) は埋め込みが公開のアドレスでも断る
+		"::ffff:0:0:0",
+		"::ffff:0:808:808",
+		"::ffff:0:a00:1",
+		"::ffff:0:ffff:ffff",
 		// NAT64 のローカル用・破棄用・文書用・サイトローカル (廃止)
 		"64:ff9b:1::1",
 		"100::1",
@@ -202,6 +233,12 @@ fn reserved_and_embedded_ranges() {
 		"198.17.255.255",
 		"198.20.0.1",
 		"223.255.255.255",
+		// 192.88.99.0/24 の両隣
+		"192.88.98.255",
+		"192.88.100.0",
+		// 2001::/23 のすぐ上 (APNIC の割り当て)
+		"2001:200::1",
+		// SIIT の範囲のすぐ隣の IPv4 射影 (公開のアドレス)
 		"::ffff:8.8.8.8",
 		"64:ff9b::808:808",
 		"2002:808:808::1",
@@ -272,10 +309,46 @@ fn check_url_details() {
 }
 
 #[tokio::test]
+async fn get_rejects_ip_literals_without_sending() {
+	let client = client(AddressFilter::production(), 5);
+	for url in ["http://192.168.0.10/a.mp3", "http://[::1]/"] {
+		assert!(
+			matches!(client.get(&parse(url)), Err(GuardError::Blocked(_))),
+			"{url}"
+		);
+		assert!(
+			matches!(client.check(&parse(url)), Err(GuardError::Blocked(_))),
+			"{url}"
+		);
+	}
+	// 試験のサーバー (127.0.0.1) へも、本番の判定では要求を作らず何も届かない
+	let server = RedirectServer::looping(0).await;
+	let result = client.get(&parse(&server.url()));
+	assert!(
+		matches!(result, Err(GuardError::Blocked(ip)) if ip == LOOPBACK),
+		"{result:?}"
+	);
+	assert!(matches!(
+		client.get(&parse("ftp://example.com/a")),
+		Err(GuardError::Scheme)
+	));
+	assert!(matches!(
+		client.get(&parse("https://u:p@example.com/a")),
+		Err(GuardError::Credentials)
+	));
+	assert_eq!(server.hits(), 0);
+}
+
+#[tokio::test]
 async fn name_resolving_to_a_blocked_address_fails() {
 	// localhost は 127.0.0.1 に解決される。本番のフィルタでは送られない
 	let client = client(AddressFilter::production(), 5);
-	let error = client.get("http://localhost:9/").send().await.unwrap_err();
+	let error = client
+		.get(&parse("http://localhost:9/"))
+		.unwrap()
+		.send()
+		.await
+		.unwrap_err();
 	assert!(blocked_cause(&error).is_some());
 }
 
@@ -285,7 +358,7 @@ async fn name_resolving_to_an_allowed_address_is_sent() {
 	let server = RedirectServer::looping(0).await;
 	let client = client(loopback_server_only(), 5);
 	let url = server.url().replace("127.0.0.1", "localhost");
-	let response = client.get(url).send().await.unwrap();
+	let response = client.get(&parse(&url)).unwrap().send().await.unwrap();
 	assert_eq!(response.status(), StatusCode::OK);
 	assert_eq!(server.hits(), 1);
 }
@@ -295,7 +368,12 @@ async fn redirect_to_a_blocked_address_fails() {
 	// 試験のサーバー (127.0.0.1) だけを通すフィルタ。転送先の 10.1.2.3 は断る
 	let server = RedirectServer::start("http://10.1.2.3/x").await;
 	let client = client(loopback_server_only(), 5);
-	let error = client.get(server.url()).send().await.unwrap_err();
+	let error = client
+		.get(&parse(&server.url()))
+		.unwrap()
+		.send()
+		.await
+		.unwrap_err();
 	assert_eq!(blocked_cause(&error), Some("10.1.2.3".parse().unwrap()));
 	assert_eq!(server.hits(), 1);
 }
@@ -303,11 +381,15 @@ async fn redirect_to_a_blocked_address_fails() {
 #[tokio::test]
 async fn redirect_to_a_name_resolving_to_a_blocked_address_fails() {
 	// 転送先の名前を解決した結果も確かめる (localhost は ::1 か 127.0.0.1 で、本番の判定で断る)
-	// - 最初の URL は IP の直書きで名前の解決を通らないため、本番のフィルタでも試験のサーバーへ届く
-	//   (本番では呼び出し側が最初に check_url で断る)
+	// - 最初の URL (127.0.0.1 の直書き) の確かめだけを通し、転送先の名前の解決は本番の判定にする
 	let server = RedirectServer::start("http://localhost:9/x").await;
-	let client = client(AddressFilter::production(), 5);
-	let error = client.get(server.url()).send().await.unwrap_err();
+	let client = client(first_check_only(), 5);
+	let error = client
+		.get(&parse(&server.url()))
+		.unwrap()
+		.send()
+		.await
+		.unwrap_err();
 	assert!(blocked_cause(&error).is_some(), "{error:?}");
 	assert_eq!(server.hits(), 1);
 }
@@ -316,12 +398,22 @@ async fn redirect_to_a_name_resolving_to_a_blocked_address_fails() {
 async fn redirect_with_a_bad_scheme_or_credentials_fails() {
 	let server = RedirectServer::start("ftp://example.com/x").await;
 	let client = client(loopback_server_only(), 5);
-	let error = client.get(server.url()).send().await.unwrap_err();
+	let error = client
+		.get(&parse(&server.url()))
+		.unwrap()
+		.send()
+		.await
+		.unwrap_err();
 	assert!(error.is_redirect(), "{error:?}");
 	assert_eq!(blocked_cause(&error), None);
 
 	let server = RedirectServer::start("https://u:p@example.com/x").await;
-	let error = client.get(server.url()).send().await.unwrap_err();
+	let error = client
+		.get(&parse(&server.url()))
+		.unwrap()
+		.send()
+		.await
+		.unwrap_err();
 	assert!(error.is_redirect(), "{error:?}");
 	assert_eq!(blocked_cause(&error), None);
 	assert_eq!(server.hits(), 1);
@@ -332,7 +424,12 @@ async fn too_many_redirects_fail() {
 	// 自分自身へ 6 回転送するサーバー。max_redirects = 5 なら失敗する
 	let server = RedirectServer::looping(6).await;
 	let client = client(loopback_server_only(), 5);
-	let error = client.get(server.url()).send().await.unwrap_err();
+	let error = client
+		.get(&parse(&server.url()))
+		.unwrap()
+		.send()
+		.await
+		.unwrap_err();
 	assert!(error.is_redirect(), "{error:?}");
 	assert_eq!(blocked_cause(&error), None);
 	// 最初の要求と 5 回の転送で 6 回受け、6 回目の転送は追わない
@@ -343,7 +440,12 @@ async fn too_many_redirects_fail() {
 async fn redirects_up_to_the_limit_are_followed() {
 	let server = RedirectServer::looping(5).await;
 	let client = client(loopback_server_only(), 5);
-	let response = client.get(server.url()).send().await.unwrap();
+	let response = client
+		.get(&parse(&server.url()))
+		.unwrap()
+		.send()
+		.await
+		.unwrap();
 	assert_eq!(response.status(), StatusCode::OK);
 	assert_eq!(server.hits(), 6);
 }
@@ -362,7 +464,11 @@ async fn environment_proxy_is_not_used() {
 	std::env::remove_var("HTTP_PROXY");
 	std::env::remove_var("http_proxy");
 	std::env::remove_var("ALL_PROXY");
-	let result = client.get("http://guard-test.invalid/a").send().await;
+	let result = client
+		.get(&parse("http://guard-test.invalid/a"))
+		.unwrap()
+		.send()
+		.await;
 	assert!(result.is_err(), "{result:?}");
 	assert_eq!(proxy.hits(), 0);
 }
