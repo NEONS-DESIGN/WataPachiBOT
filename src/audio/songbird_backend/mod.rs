@@ -1048,6 +1048,8 @@ impl Drop for SongbirdSession {
 
 /// 持ち主がいないことを表すセッションの通し番号。
 const NO_OWNER: u64 = 0;
+/// 参加の間に同じサーバーの新しい接続が始まり、この接続を諦めたときのエラーの文言。
+const SUPERSEDED_CONNECT: &str = "新しい接続が始まったため、この接続を諦めました";
 
 /// サーバーごとの Call の持ち主 (セッションの通し番号) の記録。
 ///
@@ -1177,10 +1179,25 @@ impl SongbirdBackend {
 	///
 	/// - `serial` がもう持ち主でなければ (新しい接続が始まっていれば) 消さない
 	async fn discard_call(&self, guild: GuildId, serial: u64) {
-		let mut guard = self.owners.lock(guild).await;
+		let guard = self.owners.lock(guild).await;
 		if *guard != serial {
 			return;
 		}
+		self.remove_owned_call(guild, guard).await;
+	}
+
+	/// 持ち主として Call を消し、持ち主の記録を空にする。失敗はログに残すだけ。
+	///
+	/// - 呼び出し側は持ち主の記録をロックし、自分が持ち主であることを確かめてから渡す
+	/// - 削除の終わりまでロックを持ち、新しい接続はその後に参加する
+	///
+	/// # 引数
+	/// - `guild`: サーバー
+	/// - `guard`: 持ち主の記録のロック (自分が持ち主であること)
+	///
+	/// # 例
+	/// `self.remove_owned_call(guild, guard).await;`
+	async fn remove_owned_call(&self, guild: GuildId, mut guard: OwnedMutexGuard<u64>) {
 		*guard = NO_OWNER;
 		let limit = Duration::from_secs(self.voice.call_timeout_secs);
 		match timeout(limit, self.manager.remove(guild)).await {
@@ -1203,6 +1220,10 @@ impl AudioBackend for SongbirdBackend {
 	/// - 参加の前に Call の持ち主になる (`CallOwners::claim`)。前のセッションの `disconnect` は以後 Call に触れない
 	/// - 参加の上限は `join_timeout_secs`。失敗したら Call を消す (Songbird は失敗でも Call を残す)
 	/// - 参加の後、前の接続の残りのトラックとイベントを消してから、接続・切断・再接続のイベントを登録する
+	/// - 参加の後の Call の操作 (止める、イベントの付け替え、失敗の後の削除) は、持ち主の記録をロックし、
+	///   まだ持ち主のときだけ行う。参加の間に同じサーバーの新しい接続が始まっていれば、Call に触れずに失敗を返す
+	///   (古い接続が新しいセッションの曲を止め、ハンドラを消さないように)。
+	///   ロックを持つのは持ち主の確かめと Call の操作の間だけで、他の持ち主の後始末は持ち主でないためすぐ終わる
 	///
 	/// # エラー
 	/// 参加の失敗は `Connect`、時間切れは `Timeout`
@@ -1225,6 +1246,14 @@ impl AudioBackend for SongbirdBackend {
 				return Err(AudioError::Timeout);
 			}
 		};
+		let owner = self.owners.lock(guild).await;
+		if *owner != serial {
+			tracing::info!(
+				guild = guild.get(),
+				"参加の間に新しい接続が始まったため、この接続の Call に触れずに諦めます"
+			);
+			return Err(AudioError::Connect(SUPERSEDED_CONNECT.to_owned()));
+		}
 		let sink = EventSink::new(guild, events, self.event_send_timeout);
 		sink.set_voice_channel(channel.get());
 		let weak_call = Arc::downgrade(&call);
@@ -1261,9 +1290,10 @@ impl AudioBackend for SongbirdBackend {
 			.await;
 		if let Err(error) = registered {
 			drop(session);
-			self.discard_call(guild, serial).await;
+			self.remove_owned_call(guild, owner).await;
 			return Err(error);
 		}
+		drop(owner);
 		Ok(Box::new(session))
 	}
 }
