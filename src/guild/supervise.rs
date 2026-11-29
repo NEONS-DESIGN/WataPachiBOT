@@ -148,6 +148,7 @@ fn skip_notice(reason: SkipReason) -> &'static str {
 		SkipReason::AttachmentGone => keys::ATTACHMENT_GONE,
 		SkipReason::NoHistoryPermission => keys::ATTACHMENT_EXPIRED_NO_PERMISSION,
 		SkipReason::DirectUnavailable => keys::DIRECT_SKIPPED,
+		SkipReason::DirectDisabled => keys::DIRECT_DISABLED_SKIPPED,
 		SkipReason::UnsupportedUrl | SkipReason::Other => keys::TRACK_SKIPPED,
 	}
 }

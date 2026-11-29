@@ -5,7 +5,7 @@ use twilight_model::guild::Permissions;
 use twilight_model::id::Id;
 
 use watapachi_bot::domain::{discord_expiry, AttachmentRef, TrackKey};
-use watapachi_bot::gateway::attachments::can_read_history;
+use watapachi_bot::gateway::attachments::{can_read_history, history_access_from, HistoryAccess};
 
 const URL: &str = "https://cdn.discordapp.com/attachments/1/2/a.mp3?ex=6750a1b2&is=674f5032&hm=abc";
 
@@ -132,4 +132,27 @@ fn debug_hides_signed_url() {
 	assert!(!shown.contains("cdn.discordapp.com"), "{shown}");
 	assert!(!shown.contains("hm=abc"), "{shown}");
 	assert!(shown.contains("a.mp3"), "{shown}");
+}
+
+/// 権限を計算できなければ `Unknown`、満たせば `Allowed`、満たさなければ `Denied` にすること。
+#[test]
+fn history_access_has_three_states() {
+	let read = Permissions::VIEW_CHANNEL | Permissions::READ_MESSAGE_HISTORY;
+	assert_eq!(
+		history_access_from(Some(read), ChannelType::GuildText),
+		HistoryAccess::Allowed
+	);
+	assert_eq!(
+		history_access_from(Some(Permissions::VIEW_CHANNEL), ChannelType::GuildText),
+		HistoryAccess::Denied
+	);
+	// ボイスチャンネルのテキストは接続の権限も要る
+	assert_eq!(
+		history_access_from(Some(read), ChannelType::GuildVoice),
+		HistoryAccess::Denied
+	);
+	assert_eq!(
+		history_access_from(None, ChannelType::GuildText),
+		HistoryAccess::Unknown
+	);
 }

@@ -1378,6 +1378,37 @@ async fn expired_attachments_without_permission_do_not_halt_the_loop() {
 	}
 }
 
+/// 設定で無効にした後にキューに残った添付と直リンクの曲は、やり直さずに
+/// `error.direct_disabled_skipped` を曲名付きで知らせて飛ばすこと (URL の確認を促す文面にしない)。
+#[tokio::test]
+async fn disabled_attachment_and_direct_tracks_skip_with_their_own_notice() {
+	let env = Env::new();
+	let cases = [attachment_key(3), direct_key("off")];
+	let last = vid('e');
+	let mut entries: Vec<&TrackKey> = cases.iter().collect();
+	entries.push(&last);
+	env.set_playlist(&entries);
+	for key in &cases {
+		env.resolver
+			.set_result(key, Err(worker_error(ResolveErrorCode::DirectDisabled)));
+	}
+
+	env.play(PLAYLIST_URL);
+	wait_until("最後の曲の再生", || started(&env.audio, &last)).await;
+	env.barrier().await;
+
+	assert_eq!(
+		titles_of(&env, "error.direct_disabled_skipped"),
+		cases.iter().map(title).collect::<Vec<_>>()
+	);
+	for key in &cases {
+		assert_eq!(env.resolver.resolve_count(key), 1, "{key:?}");
+	}
+	assert!(!env.has_notice("error.direct_skipped"));
+	assert!(!env.has_notice("error.track_skipped"));
+	assert!(!env.has_notice("error.fetch_stopped"));
+}
+
 /// 直リンクの曲の 2 回目の失敗では PipeInput を使わずに飛ばすこと。
 #[tokio::test]
 async fn direct_track_failures_never_use_the_pipe() {
@@ -1432,7 +1463,7 @@ async fn attachment_track_failures_never_use_the_pipe() {
 	assert_eq!(titles_of(&env, "error.track_skipped"), vec![title(&a)]);
 }
 
-/// 直リンクの解決の失敗 (音声でない、Range に非対応、断るアドレス、無効) は、やり直さずに
+/// 直リンクの解決の失敗 (音声でない、Range に非対応、断るアドレス、届かない) は、やり直さずに
 /// `error.direct_skipped` を曲名付きで知らせて飛ばすこと。
 #[tokio::test]
 async fn direct_resolve_failures_skip_without_retry() {
@@ -1441,7 +1472,7 @@ async fn direct_resolve_failures_skip_without_retry() {
 		(direct_key("a"), ResolveErrorCode::NotAudio),
 		(direct_key("b"), ResolveErrorCode::NoRange),
 		(direct_key("c"), ResolveErrorCode::Blocked),
-		(direct_key("d"), ResolveErrorCode::DirectDisabled),
+		(direct_key("d"), ResolveErrorCode::DirectUnreachable),
 	];
 	let last = vid('e');
 	let mut entries: Vec<&TrackKey> = cases.iter().map(|(key, _)| key).collect();

@@ -40,11 +40,13 @@ attachment_not_audio = { title = "⚠️ Load Error", text = "No audio was found
 direct_not_audio = { title = "⚠️ Load Error", text = "That URL is not an audio file. Please specify a direct URL to an audio file.", color = "yellow" }
 direct_no_range = { title = "⚠️ Load Error", text = "That server does not support partial requests (Range), so it cannot be played.", color = "yellow" }
 direct_blocked = { title = "⚠️ Load Error", text = "That URL cannot be loaded for safety reasons.", color = "yellow" }
-direct_disabled = { title = "⚠️ Load Error", text = "Playing audio file URLs is disabled.", color = "yellow" }
+direct_disabled = { title = "⚠️ Load Error", text = "Playing attachments and audio file URLs is disabled.", color = "yellow" }
+direct_unreachable = { title = "⚠️ Load Error", text = "The audio file could not be fetched. Please check that the URL is correct and publicly accessible.", color = "yellow" }
 # Attachments and audio file URLs. Tracks skipped because they could not be fetched just before playback
 attachment_gone = { title = "⚠️ Skipped", text = "Failed to load `{title}`, so it was skipped.\nThe attachment was deleted, or the original message could not be found.", color = "yellow" }
 attachment_expired_no_permission = { title = "⚠️ Skipped", text = "Failed to load `{title}`, so it was skipped.\nThe attachment link expired, and the bot lacks the \"Read Message History\" permission needed to refresh it.", color = "yellow" }
 direct_skipped = { title = "⚠️ Skipped", text = "Failed to load `{title}`, so it was skipped.\nThe audio file could not be fetched. Please check that the URL is still valid.", color = "yellow" }
+direct_disabled_skipped = { title = "⚠️ Skipped", text = "Skipped `{title}`.\nPlaying attachments and audio file URLs is disabled.", color = "yellow" }
 video_not_found = { title = "⚠️ Skipped", text = "Failed to load `{title}`, so it was skipped.\nThe video was not found. Please check that it has not been deleted or made private, and that the URL is correct.", color = "yellow" }
 video_geo_blocked = { title = "⚠️ Skipped", text = "Failed to load `{title}`, so it was skipped.\nThis video is not available in this region.", color = "yellow" }
 video_age_restricted = { title = "⚠️ Skipped", text = "Failed to load `{title}`, so it was skipped.\nThis video is age-restricted and cannot be played.", color = "yellow" }

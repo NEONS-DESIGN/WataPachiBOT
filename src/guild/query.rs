@@ -29,7 +29,8 @@ const PLAYLIST_BASE: &str = "https://www.youtube.com/playlist";
 const VIDEO_PARAM: &str = "v";
 /// プレイリスト ID を持つクエリ引数の名前。
 const LIST_PARAM: &str = "list";
-/// Bandcamp のドメイン。この名前そのものか、`.` を前置きした名前で終わるホストが対象。
+/// Bandcamp のドメイン。この名前そのものか、`.` を前置きした名前で終わるホストを Bandcamp のものとみなす。
+/// 曲とアルバムとして受け付けるのは、サブドメイン (アーティストの名前) のあるホストだけ。
 const BANDCAMP_DOMAIN: &str = "bandcamp.com";
 /// Bandcamp の曲のパスの接頭辞。後ろが 1 区間の識別名。
 const BANDCAMP_TRACK_PREFIX: &str = "/track/";
@@ -51,7 +52,8 @@ const SHORTS_PREFIX: &str = "/shorts/";
 pub enum Query {
 	/// 曲 1 件 (YouTube の動画、Bandcamp の曲、音声ファイルの直リンク)。
 	Track(TrackKey),
-	/// プレイリスト。`https://www.youtube.com/playlist?list=...` に組み立て直した URL を持つ。
+	/// プレイリスト。YouTube は `https://www.youtube.com/playlist?list=...` に組み立て直した URL、
+	/// Bandcamp のアルバムは正規化した URL (`https://<アーティスト>.bandcamp.com/album/<識別名>`) を持つ。
 	Playlist(String),
 	/// 検索語 (前後の空白を除いたもの)。
 	Search(String),
@@ -128,7 +130,7 @@ fn classify_url(url: &Url) -> Query {
 		return Query::Unsupported;
 	};
 	if !is_youtube_host(&host) {
-		if is_bandcamp_host(&host) {
+		if is_bandcamp_domain(&host) {
 			return classify_bandcamp(url);
 		}
 		return classify_direct(url);
@@ -166,18 +168,28 @@ fn is_youtube_host(host: &str) -> bool {
 	host == SHORT_HOST || YOUTUBE_HOSTS.contains(&host)
 }
 
-/// Bandcamp のホストか。
+/// Bandcamp のドメインのホストか (サブドメインの有無を問わない)。直リンクと見分けるのに使う。
 ///
 /// # 引数
 /// - `host`: 小文字にしたホスト名
 ///
 /// # 戻り値
 /// `bandcamp.com` か、`.bandcamp.com` で終わるなら true
-fn is_bandcamp_host(host: &str) -> bool {
-	host == BANDCAMP_DOMAIN
-		|| host
-			.strip_suffix(BANDCAMP_DOMAIN)
-			.is_some_and(|rest| rest.ends_with('.'))
+fn is_bandcamp_domain(host: &str) -> bool {
+	host == BANDCAMP_DOMAIN || is_bandcamp_artist_host(host)
+}
+
+/// Bandcamp のアーティストのホスト (`<サブドメイン>.bandcamp.com`) か。曲とアルバムはこのホストだけにある。
+///
+/// # 引数
+/// - `host`: 小文字にしたホスト名
+///
+/// # 戻り値
+/// `.bandcamp.com` の前に空でない名前があれば true。`bandcamp.com` そのものは false
+fn is_bandcamp_artist_host(host: &str) -> bool {
+	host.strip_suffix(BANDCAMP_DOMAIN)
+		.and_then(|rest| rest.strip_suffix('.'))
+		.is_some_and(|label| !label.is_empty())
 }
 
 /// Bandcamp の URL のうち `<prefix><識別名>` の形のものを、正規の形の文字列にする。
@@ -190,7 +202,7 @@ fn is_bandcamp_host(host: &str) -> bool {
 /// `https`、小文字のホスト、パスだけの文字列 (クエリと `#` 以降を除く)。形が違えば None
 fn normalize_bandcamp(url: &Url, prefix: &str) -> Option<String> {
 	let host = url.host_str()?.to_ascii_lowercase();
-	if !is_bandcamp_host(&host) {
+	if !is_bandcamp_artist_host(&host) {
 		return None;
 	}
 	let slug = url.path().trim_end_matches('/').strip_prefix(prefix)?;
@@ -203,7 +215,7 @@ fn normalize_bandcamp(url: &Url, prefix: &str) -> Option<String> {
 /// Bandcamp の曲の URL を、キャッシュの鍵にできる形にそろえる。
 ///
 /// - `https` にし、ホストを小文字にし、クエリと `#` 以降を除く
-/// - `/track/<識別名>` の形でなければ None
+/// - ホストが `<サブドメイン>.bandcamp.com` で、`/track/<識別名>` の形でなければ None
 ///
 /// # 引数
 /// - `url`: 解釈済みの URL
@@ -229,7 +241,7 @@ pub fn normalize_bandcamp_track(url: &Url) -> Option<TrackKey> {
 /// - `url`: Bandcamp のホストの URL
 ///
 /// # 戻り値
-/// 曲なら `Track`、アルバムなら `Playlist`、それ以外は `Unsupported`
+/// 曲なら `Track`、アルバムなら `Playlist`、それ以外 (サブドメインの無い `bandcamp.com` を含む) は `Unsupported`
 fn classify_bandcamp(url: &Url) -> Query {
 	if let Some(key) = normalize_bandcamp_track(url) {
 		return Query::Track(key);
@@ -405,6 +417,25 @@ mod tests {
 			classify("https://bandcamp.com/radio?show=1"),
 			Query::Unsupported
 		);
+	}
+
+	#[test]
+	fn bandcamp_pages_need_an_artist_subdomain() {
+		// サブドメインの無い bandcamp.com は曲として受け付けず、直リンクにもしない
+		for text in [
+			"https://bandcamp.com/track/x",
+			"https://bandcamp.com/album/x",
+			"https://BANDCAMP.com/track/x",
+		] {
+			assert_eq!(classify(text), Query::Unsupported, "{text}");
+		}
+		// 末尾が一致するだけの別ドメインは直リンク
+		assert_eq!(
+			classify("https://evilbandcamp.com/track/x"),
+			Query::Track(TrackKey("https://evilbandcamp.com/track/x".into()))
+		);
+		let bare = Url::parse("https://bandcamp.com/track/x").unwrap();
+		assert_eq!(normalize_bandcamp_track(&bare), None);
 	}
 
 	#[test]

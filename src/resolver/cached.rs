@@ -298,6 +298,30 @@ fn opt_string(map: &Map<String, Value>, key: &str) -> Result<Option<String>, Res
 	}
 }
 
+/// 表示にだけ使う文字列の項目を読む。型が違っても解決を失敗にしない。
+///
+/// - 文字列でない値 (数、連想配列など) は無いものとして扱い、debug に残す
+///
+/// # 引数
+/// - `map`: 応答の連想配列
+/// - `key`: 項目名
+///
+/// # 戻り値
+/// 文字列。項目が無い、null、または文字列でなければ `None`
+///
+/// # 例
+/// `let thumbnail = lenient_string(map, "thumbnail");`
+fn lenient_string(map: &Map<String, Value>, key: &str) -> Option<String> {
+	match map.get(key) {
+		None | Some(Value::Null) => None,
+		Some(Value::String(text)) => Some(text.clone()),
+		Some(_) => {
+			tracing::debug!(key, "文字列でない項目を無視します");
+			None
+		}
+	}
+}
+
 /// 必須の文字列の項目を読む。空文字列は無いものとして扱う。
 ///
 /// # 引数
@@ -427,7 +451,7 @@ fn parse_stream(value: &Value) -> Result<ParsedStream, ResolveError> {
 		available_at: opt_integer(map, "available_at")?,
 		is_live,
 		protocol,
-		thumbnail: opt_string(map, "thumbnail")?,
+		thumbnail: lenient_string(map, "thumbnail"),
 	})
 }
 

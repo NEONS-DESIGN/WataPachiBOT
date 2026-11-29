@@ -22,7 +22,7 @@ use watapachi_bot::domain::{
 	is_video_id, AttachmentParts, AttachmentRef, ChannelId, Priority, ResolveError,
 	ResolveErrorCode, TrackKey,
 };
-use watapachi_bot::gateway::attachments::AttachmentSource;
+use watapachi_bot::gateway::attachments::{AttachmentSource, HistoryAccess};
 use watapachi_bot::net::guard::{guarded_client, is_blocked_ip, AddressFilter};
 use watapachi_bot::resolver::cached::{
 	available_wait, normalize_query, parse_content_range_total, CachedResolver, HttpStreamLength,
@@ -853,8 +853,8 @@ struct CountingAttachments {
 
 #[async_trait]
 impl AttachmentSource for CountingAttachments {
-	async fn can_refetch(&self, _channel: ChannelId) -> bool {
-		true
+	async fn history_access(&self, _channel: ChannelId) -> HistoryAccess {
+		HistoryAccess::Allowed
 	}
 
 	async fn fetch(&self, _parts: &AttachmentParts) -> Result<AttachmentRef, ResolveError> {
@@ -1020,6 +1020,22 @@ async fn bandcamp_is_resolved_with_its_own_url() {
 			WorkerRequest::Resolve { url, .. } => assert_eq!(url, BANDCAMP_TRACK),
 			other => panic!("想定外の要求: {other:?}"),
 		}
+	}
+}
+
+/// サムネイルが文字列でない応答でも、解決は失敗にせずサムネイルを無しにすること。
+#[tokio::test]
+async fn non_string_thumbnail_is_ignored() {
+	for bad in [json!(123), json!({}), json!(["x"])] {
+		let mut reply = resolve_reply(3600, Some(1000)).unwrap();
+		reply["thumbnail"] = bad.clone();
+		let f = fixture(vec![Ok(reply)]);
+		let stream = f
+			.resolver
+			.resolve(&vid(), Priority::Interactive)
+			.await
+			.unwrap_or_else(|e| panic!("{bad}: {e:?}"));
+		assert_eq!(stream.thumbnail, None, "{bad}");
 	}
 }
 

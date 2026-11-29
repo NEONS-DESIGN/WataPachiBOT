@@ -569,6 +569,8 @@ pub enum ResolveErrorCode {
 	NoRange,
 	/// LAN などの公開されていないアドレス (Bot 内で決める)
 	Blocked,
+	/// 直リンクの配信元に届かない、または取得を拒まれた (Bot 内で決める)
+	DirectUnreachable,
 }
 
 /// 解決処理全体のエラー。

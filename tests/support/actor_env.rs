@@ -27,7 +27,7 @@ use watapachi_bot::domain::{
 	AttachmentParts, AttachmentRef, ChannelId, GuildId, PlaylistMeta, ResolveError,
 	ResolveErrorCode, ResolvedStream, TrackKey, TrackMeta, UserId,
 };
-use watapachi_bot::gateway::attachments::AttachmentSource;
+use watapachi_bot::gateway::attachments::{AttachmentSource, HistoryAccess};
 use watapachi_bot::guild::message::{CommandContext, GuildCommand, GuildMessage};
 use watapachi_bot::guild::notifier::Notice;
 use watapachi_bot::guild::registry::{ActorDeps, GuildHandle, GuildRegistry};
@@ -159,8 +159,8 @@ impl VoiceAccess for FakeAccess {
 
 #[derive(Default)]
 struct AttachmentsState {
-	/// `can_refetch` が返す値の反対 (既定の false で、取り直せる扱い)
-	unreadable: bool,
+	/// `history_access` が返す値。None は `Allowed` (取り直せる扱い)
+	access: Option<HistoryAccess>,
 	refetch_checks: Vec<ChannelId>,
 }
 
@@ -171,12 +171,12 @@ pub struct FakeAttachments {
 }
 
 impl FakeAttachments {
-	/// 以後の `can_refetch` が返す値を指定する。
-	pub fn set_readable(&self, readable: bool) {
-		self.state.lock().unwrap().unreadable = !readable;
+	/// 以後の `history_access` が返す値を指定する。
+	pub fn set_access(&self, access: HistoryAccess) {
+		self.state.lock().unwrap().access = Some(access);
 	}
 
-	/// `can_refetch` で確かめたチャンネルを、呼ばれた順に返す。
+	/// `history_access` で確かめたチャンネルを、呼ばれた順に返す。
 	pub fn refetch_checks(&self) -> Vec<ChannelId> {
 		self.state.lock().unwrap().refetch_checks.clone()
 	}
@@ -184,10 +184,10 @@ impl FakeAttachments {
 
 #[async_trait]
 impl AttachmentSource for FakeAttachments {
-	async fn can_refetch(&self, channel: ChannelId) -> bool {
+	async fn history_access(&self, channel: ChannelId) -> HistoryAccess {
 		let mut state = self.state.lock().unwrap();
 		state.refetch_checks.push(channel);
-		!state.unreadable
+		state.access.unwrap_or(HistoryAccess::Allowed)
 	}
 
 	async fn fetch(&self, _parts: &AttachmentParts) -> Result<AttachmentRef, ResolveError> {

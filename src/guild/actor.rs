@@ -50,6 +50,7 @@ use crate::domain::{
 	AttachmentRef, ChannelId, GuildId, Priority, ResolveError, ResolveErrorCode, ResolvedStream,
 	TrackKey,
 };
+use crate::gateway::attachments::HistoryAccess;
 use crate::ui::embed::track_url;
 use supervise::Supervision;
 use tasks::TaskKind;
@@ -454,10 +455,11 @@ impl GuildActor {
 		}
 	}
 
-	/// 添付のチャンネルを Bot が読み直せるかを別タスクで確かめ、読み直せなければ `play.attachment_no_history` を送る。
+	/// 添付のチャンネルを Bot が読み直せるかを別タスクで確かめ、権限が無いと確かめたら `play.attachment_no_history` を送る。
 	///
 	/// - 読み直せないと、URL の期限 (約 24 時間) の後に添付の曲を取り直せない旨を知らせる
-	/// - 確かめるのは `direct.discord_fetch_timeout_secs` まで。過ぎたら読み直せない扱いにする
+	/// - 確かめるのは `direct.discord_fetch_timeout_secs` まで
+	/// - 確かめられない (`Unknown`、時間切れ) ときは知らせない。権限が無いと決めつけて誤った案内をしないため
 	/// - 通知は通知のタスクへ直接渡す。この関数より前に渡した追加の知らせの後に届く
 	///
 	/// # 引数
@@ -474,11 +476,20 @@ impl GuildActor {
 		let guild = self.guild;
 		let limit = Duration::from_secs(self.deps.config.direct.discord_fetch_timeout_secs);
 		tokio::spawn(async move {
-			let readable = tokio::time::timeout(limit, source.can_refetch(channel))
+			let access = tokio::time::timeout(limit, source.history_access(channel))
 				.await
-				.unwrap_or(false);
-			if readable {
-				return;
+				.unwrap_or(HistoryAccess::Unknown);
+			match access {
+				HistoryAccess::Denied => {}
+				HistoryAccess::Allowed => return,
+				HistoryAccess::Unknown => {
+					tracing::debug!(
+						guild = guild.get(),
+						channel = channel.get(),
+						"履歴の権限を確かめられないため、権限の知らせを出しません"
+					);
+					return;
+				}
 			}
 			let queued = QueuedNotice {
 				channel: reply,

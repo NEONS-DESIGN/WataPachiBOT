@@ -72,6 +72,8 @@ pub(super) mod keys {
 	pub const ATTACHMENT_GONE: &str = "error.attachment_gone";
 	pub const ATTACHMENT_EXPIRED_NO_PERMISSION: &str = "error.attachment_expired_no_permission";
 	pub const DIRECT_SKIPPED: &str = "error.direct_skipped";
+	pub const DIRECT_DISABLED_SKIPPED: &str = "error.direct_disabled_skipped";
+	pub const DIRECT_UNREACHABLE: &str = "error.direct_unreachable";
 	pub const DIRECT_NOT_AUDIO: &str = "error.direct_not_audio";
 	pub const DIRECT_NO_RANGE: &str = "error.direct_no_range";
 	pub const DIRECT_BLOCKED: &str = "error.direct_blocked";
@@ -281,6 +283,7 @@ pub(super) fn lookup_failure_key(error: &ResolveError, kind: LookupKind) -> &'st
 		(ResolveErrorCode::NoRange, _) => keys::DIRECT_NO_RANGE,
 		(ResolveErrorCode::Blocked, _) => keys::DIRECT_BLOCKED,
 		(ResolveErrorCode::DirectDisabled, _) => keys::DIRECT_DISABLED,
+		(ResolveErrorCode::DirectUnreachable, _) => keys::DIRECT_UNREACHABLE,
 		(
 			ResolveErrorCode::Internal
 			| ResolveErrorCode::AttachmentGone

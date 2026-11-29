@@ -109,7 +109,7 @@ message_url = "https://discord.com/channels/{guild}/{channel}/{message}"  # 省�
 
 # 添付ファイルと音声ファイルの URL の再生。節ごと省略できる (省略時は下の値)
 [direct]
-enabled = true  # false にすると音声ファイルの URL の再生を断る (添付と YouTube は影響しない)
+enabled = true  # false にすると添付ファイルと音声ファイルの URL の再生を断る。キューに残った曲も飛ばす (YouTube と Bandcamp は影響しない)
 max_redirects = 5  # 追うリダイレクトの上限回数 (0〜20)
 probe_timeout_secs = 10  # URL の種類と Range の対応を確かめる通信の上限
 discord_fetch_timeout_secs = 5  # 添付のメッセージを Discord から取り直す通信の上限

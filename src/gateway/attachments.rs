@@ -1,5 +1,6 @@
 //! 添付ファイルのメッセージの取り直し (`AttachmentSource`) と、その権限の判定。
-//! - `can_read_history` は Discord にもキャッシュにも触れない純粋な関数
+//! - `can_read_history` と `history_access_from` は Discord にもキャッシュにも触れない純粋な関数
+//! - 権限は「ある」「無い」「確かめられない」の 3 つに分ける。確かめられないときは、権限が無いと決めつけない
 //! - `DiscordAttachments` はチャンネルをキャッシュから、Bot の役職とメッセージを REST から取る
 //! - 添付の URL は署名付きのため、ログとエラーの文言に入れない。
 //!   twilight の誤りの文言は応答の本文 (添付の URL を含みうる) を含むため、使わない
@@ -32,6 +33,17 @@ const STATUS_NOT_FOUND: u16 = 404;
 /// 読む権限が無いときの状態コード。
 const STATUS_FORBIDDEN: u16 = 403;
 
+/// 添付のメッセージを Bot が取り直せるかを確かめた結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryAccess {
+	/// 取り直す権限がある
+	Allowed,
+	/// 取り直す権限が無いと確かめた
+	Denied,
+	/// 確かめられない (チャンネルや役職がキャッシュに無い、役職を取れない など)。一時的な状態として扱う
+	Unknown,
+}
+
 /// 添付のメッセージを Discord から取り直す窓口。試験では偽物に差し替える。
 #[async_trait]
 pub trait AttachmentSource: Send + Sync {
@@ -41,13 +53,17 @@ pub trait AttachmentSource: Send + Sync {
 	/// - `channel`: 添付のあるチャンネル
 	///
 	/// # 戻り値
-	/// 権限があると確かめられれば true。権限が無い、または確かめられなければ false
+	/// 権限があれば `Allowed`、無いと確かめれば `Denied`、確かめられなければ `Unknown`
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// if !source.can_refetch(parts.channel).await { /* NoHistoryPermission */ }
+	/// match source.history_access(parts.channel).await {
+	/// 	HistoryAccess::Allowed => { /* 取り直す */ }
+	/// 	HistoryAccess::Denied => { /* NoHistoryPermission */ }
+	/// 	HistoryAccess::Unknown => { /* 後でやり直す */ }
+	/// }
 	/// ```
-	async fn can_refetch(&self, channel: ChannelId) -> bool;
+	async fn history_access(&self, channel: ChannelId) -> HistoryAccess;
 
 	/// 添付のあるメッセージを取り直し、その添付を返す。
 	///
@@ -90,6 +106,27 @@ pub fn can_read_history(perms: Permissions, kind: ChannelType) -> bool {
 		READ_HISTORY_REQUIRED
 	};
 	perms.contains(required)
+}
+
+/// 権限の計算の結果から、取り直せるかの判定を決める。
+///
+/// # 引数
+/// - `perms`: チャンネルの権限の上書きを適用した Bot の権限。計算できなければ None
+/// - `kind`: チャンネルの種類 (スレッドなら親のもの)
+///
+/// # 戻り値
+/// `perms` が None なら `Unknown`、`can_read_history` を満たせば `Allowed`、満たさなければ `Denied`
+///
+/// # 呼び出し例
+/// ```ignore
+/// let access = history_access_from(Some(perms), ChannelType::GuildText);
+/// ```
+pub fn history_access_from(perms: Option<Permissions>, kind: ChannelType) -> HistoryAccess {
+	match perms {
+		None => HistoryAccess::Unknown,
+		Some(perms) if can_read_history(perms, kind) => HistoryAccess::Allowed,
+		Some(_) => HistoryAccess::Denied,
+	}
 }
 
 /// キャッシュから複製した、権限の判定に要るチャンネルの情報。
@@ -148,7 +185,7 @@ impl DiscordAttachments {
 	/// チャンネルの情報
 	///
 	/// # エラー
-	/// 確かめない理由 (キャッシュに無い、ギルドのチャンネルでない、スレッドの親が無い)
+	/// 確かめられない理由 (キャッシュに無い、ギルドのチャンネルでない、スレッドの親が無い)
 	///
 	/// # 呼び出し例
 	/// ```ignore
@@ -157,10 +194,10 @@ impl DiscordAttachments {
 	fn channel_info(&self, channel: ChannelId) -> Result<ChannelInfo, &'static str> {
 		let (guild, kind, overwrites, parent) = {
 			let Some(cached) = self.cache.channel(channel) else {
-				return Err("チャンネルがキャッシュに無いため、取り直しません");
+				return Err("チャンネルがキャッシュに無いため、取り直しの権限を確かめられません");
 			};
 			let Some(guild) = cached.guild_id else {
-				return Err("ギルドのチャンネルでないため、取り直しません");
+				return Err("ギルドのチャンネルでないため、取り直しの権限を確かめられません");
 			};
 			(
 				guild,
@@ -177,7 +214,7 @@ impl DiscordAttachments {
 			});
 		}
 		let Some(parent) = parent.and_then(|id| self.cache.channel(id)) else {
-			return Err("スレッドの親がキャッシュに無いため、取り直しません");
+			return Err("スレッドの親がキャッシュに無いため、取り直しの権限を確かめられません");
 		};
 		Ok(ChannelInfo {
 			guild,
@@ -191,41 +228,42 @@ impl DiscordAttachments {
 impl AttachmentSource for DiscordAttachments {
 	/// チャンネルでの Bot の権限を、キャッシュのチャンネルと REST で取り直した役職から確かめる。
 	///
-	/// - チャンネル・ギルド・役職のどれかが分からなければ false (debug に残す)
+	/// - チャンネル・ギルド・役職のどれかが分からなければ `Unknown` (WARN に残す)
 	///
 	/// # 引数
 	/// - `channel`: 添付のあるチャンネル
 	///
 	/// # 戻り値
-	/// `can_read_history` を満たせば true
+	/// `history_access_from` の判定
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// let ok = source.can_refetch(channel).await;
+	/// let access = source.history_access(channel).await;
 	/// ```
-	async fn can_refetch(&self, channel: ChannelId) -> bool {
+	async fn history_access(&self, channel: ChannelId) -> HistoryAccess {
 		let info = match self.channel_info(channel) {
 			Ok(info) => info,
 			Err(reason) => {
-				tracing::debug!(channel = channel.get(), "{reason}");
-				return false;
+				tracing::warn!(channel = channel.get(), "{reason}");
+				return HistoryAccess::Unknown;
 			}
 		};
-		match self
+		let perms = match self
 			.bot
 			.in_channel(info.guild, info.kind, &info.overwrites)
 			.await
 		{
-			Ok(perms) => can_read_history(perms, info.kind),
+			Ok(perms) => Some(perms),
 			Err(reason) => {
-				tracing::debug!(
+				tracing::warn!(
 					guild = info.guild.get(),
 					channel = channel.get(),
-					"{reason}"
+					"添付の取り直しの権限を確かめられません: {reason}"
 				);
-				false
+				None
 			}
-		}
+		};
+		history_access_from(perms, info.kind)
 	}
 
 	/// メッセージを REST で取り直し、識別子の添付を探す。

@@ -44,11 +44,13 @@ attachment_not_audio = { title = "⚠️ 読み込みエラー", text = "添付�
 direct_not_audio = { title = "⚠️ 読み込みエラー", text = "その URL は音声ファイルではありません。音声ファイルへの直接の URL を指定してください。", color = "yellow" }
 direct_no_range = { title = "⚠️ 読み込みエラー", text = "そのサーバーは部分的な取得 (Range) に対応していないため再生できません。", color = "yellow" }
 direct_blocked = { title = "⚠️ 読み込みエラー", text = "その URL は安全のため読み込めません。", color = "yellow" }
-direct_disabled = { title = "⚠️ 読み込みエラー", text = "音声ファイルの URL の再生は無効になっています。", color = "yellow" }
+direct_disabled = { title = "⚠️ 読み込みエラー", text = "添付ファイルと音声ファイルの URL の再生は無効になっています。", color = "yellow" }
+direct_unreachable = { title = "⚠️ 読み込みエラー", text = "音声ファイルを取得できませんでした。URL が正しいか、公開されているか確認してください。", color = "yellow" }
 # 添付と音声ファイルの URL。再生の直前に取得できず飛ばした曲
 attachment_gone = { title = "⚠️ スキップ", text = "`{title}` の読み込みに失敗したためスキップします。\n添付ファイルが削除されたか、元のメッセージが見つかりません。", color = "yellow" }
 attachment_expired_no_permission = { title = "⚠️ スキップ", text = "`{title}` の読み込みに失敗したためスキップします。\n添付ファイルの期限が切れ、BOT に「メッセージ履歴を読む」権限が無いため取り直せませんでした。", color = "yellow" }
 direct_skipped = { title = "⚠️ スキップ", text = "`{title}` の読み込みに失敗したためスキップします。\n音声ファイルを取得できませんでした。URL が有効か確認してください。", color = "yellow" }
+direct_disabled_skipped = { title = "⚠️ スキップ", text = "`{title}` をスキップします。\n添付ファイルと音声ファイルの URL の再生は無効になっています。", color = "yellow" }
 video_not_found = { title = "⚠️ スキップ", text = "`{title}` の読み込みに失敗したためスキップします。\n動画が見つかりませんでした。削除・非公開になっていないか、URL が正しいか確認してください。", color = "yellow" }
 video_geo_blocked = { title = "⚠️ スキップ", text = "`{title}` の読み込みに失敗したためスキップします。\n地域制限により、この動画は再生できません。", color = "yellow" }
 video_age_restricted = { title = "⚠️ スキップ", text = "`{title}` の読み込みに失敗したためスキップします。\n年齢制限のある動画のため再生できません。", color = "yellow" }

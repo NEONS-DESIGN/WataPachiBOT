@@ -22,7 +22,7 @@ use watapachi_bot::db::{cache, Database};
 use watapachi_bot::domain::{
 	AttachmentParts, AttachmentRef, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey,
 };
-use watapachi_bot::gateway::attachments::AttachmentSource;
+use watapachi_bot::gateway::attachments::{AttachmentSource, HistoryAccess};
 use watapachi_bot::net::guard::{guarded_client, is_blocked_ip, AddressFilter};
 use watapachi_bot::resolver::direct::{
 	classify_type, has_audio_signature, title_from, DirectResolver, TypeClass,
@@ -47,7 +47,7 @@ struct Fixture {
 
 /// Discord の代わり。権限の有無と取り直しの結果を差し替え、取り直しの回数を数える。
 struct FakeAttachments {
-	can_refetch: Mutex<bool>,
+	access: Mutex<HistoryAccess>,
 	result: Mutex<Result<AttachmentRef, ResolveError>>,
 	fetches: AtomicUsize,
 	delay: Mutex<Duration>,
@@ -56,7 +56,7 @@ struct FakeAttachments {
 impl FakeAttachments {
 	fn new() -> Self {
 		Self {
-			can_refetch: Mutex::new(true),
+			access: Mutex::new(HistoryAccess::Allowed),
 			result: Mutex::new(Err(ResolveError::Unavailable)),
 			fetches: AtomicUsize::new(0),
 			delay: Mutex::new(Duration::ZERO),
@@ -74,8 +74,8 @@ impl FakeAttachments {
 
 #[async_trait]
 impl AttachmentSource for FakeAttachments {
-	async fn can_refetch(&self, _channel: watapachi_bot::domain::ChannelId) -> bool {
-		*self.can_refetch.lock().unwrap()
+	async fn history_access(&self, _channel: watapachi_bot::domain::ChannelId) -> HistoryAccess {
+		*self.access.lock().unwrap()
 	}
 
 	async fn fetch(&self, _parts: &AttachmentParts) -> Result<AttachmentRef, ResolveError> {
@@ -252,22 +252,42 @@ async fn server_accepts_audio_types() {
 	}
 }
 
+/// 取れない状態コードは、YouTube の文面や Bot 側の問題の文面でなく、直リンクに届かない扱いにすること。
 #[tokio::test]
-async fn status_codes_map_to_track_reasons() {
+async fn status_codes_map_to_unreachable() {
 	let f = resolver();
-	let cases = [
-		(404, ResolveErrorCode::NotFound),
-		(410, ResolveErrorCode::NotFound),
-		(403, ResolveErrorCode::Private),
-		(401, ResolveErrorCode::Private),
-		(503, ResolveErrorCode::Internal),
-	];
-	for (status, expected) in cases {
+	for status in [404, 410, 403, 401, 416, 500, 503] {
 		let server = RangeServer::start(vec![0u8; 100]).await;
 		server.fail_status(status, 1);
 		let result = f.resolver.resolve_direct(&key(&server.url("/a.mp3"))).await;
-		assert_eq!(code_of(result), expected, "status {status}");
+		assert_eq!(
+			code_of(result),
+			ResolveErrorCode::DirectUnreachable,
+			"status {status}"
+		);
 	}
+}
+
+/// 接続を拒まれた、名前を解決できない URL は、届かない扱いにすること (時間切れと断ったアドレスは別)。
+#[tokio::test]
+async fn transport_failures_map_to_unreachable() {
+	let f = resolver();
+	// 使っていないポートを得て、接続を拒ませる
+	let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+	let addr = listener.local_addr().unwrap();
+	drop(listener);
+	let refused = f
+		.resolver
+		.resolve_direct(&key(&format!("http://{addr}/a.mp3")))
+		.await;
+	assert_eq!(code_of(refused), ResolveErrorCode::DirectUnreachable);
+
+	// .invalid は名前の解決が必ず失敗する
+	let unknown = f
+		.resolver
+		.resolve_direct(&key("http://no-such-host.invalid/a.mp3"))
+		.await;
+	assert_eq!(code_of(unknown), ResolveErrorCode::DirectUnreachable);
 }
 
 #[tokio::test]
@@ -662,7 +682,7 @@ async fn deleted_message_or_attachment_is_gone() {
 async fn missing_permission_skips_without_fetching() {
 	let f = resolver();
 	put_row(&f, attachment(now() - 10, "old", 100)).await;
-	*f.attachments.can_refetch.lock().unwrap() = false;
+	*f.attachments.access.lock().unwrap() = HistoryAccess::Denied;
 	f.attachments
 		.set_result(Ok(attachment(now() + 86_400, "new", 100)));
 	let result = f
@@ -673,8 +693,25 @@ async fn missing_permission_skips_without_fetching() {
 	assert_eq!(f.attachments.fetches(), 0);
 }
 
+/// 権限を確かめられないときは、権限が無いと決めつけず一時的な失敗にし、Discord に要求しないこと。
 #[tokio::test]
-async fn size_change_is_internal_failure() {
+async fn unknown_permission_is_a_transient_failure() {
+	let f = resolver();
+	put_row(&f, attachment(now() - 10, "old", 100)).await;
+	*f.attachments.access.lock().unwrap() = HistoryAccess::Unknown;
+	f.attachments
+		.set_result(Ok(attachment(now() + 86_400, "new", 100)));
+	let result = f
+		.resolver
+		.resolve_attachment(&attachment_key(), false)
+		.await;
+	assert_eq!(result.unwrap_err(), ResolveError::Unavailable);
+	assert_eq!(f.attachments.fetches(), 0);
+}
+
+/// 大きさの変わった添付は別のファイルとして、やり直さない「消えた」扱いにすること。
+#[tokio::test]
+async fn size_change_is_attachment_gone() {
 	let f = resolver();
 	put_row(&f, attachment(now() + 100, "old", 100)).await;
 	f.attachments
@@ -683,7 +720,7 @@ async fn size_change_is_internal_failure() {
 		.resolver
 		.resolve_attachment(&attachment_key(), false)
 		.await;
-	assert_eq!(code_of(result), ResolveErrorCode::Internal);
+	assert_eq!(code_of(result), ResolveErrorCode::AttachmentGone);
 	// 前の行は置き換えない
 	assert_eq!(read_row(&f).await.unwrap().filesize, 100);
 }
@@ -709,6 +746,21 @@ async fn refetched_url_must_pass_the_guard() {
 		.resolve_attachment(&attachment_key(), false)
 		.await;
 	assert_eq!(code_of(result), ResolveErrorCode::UnsupportedUrl);
+}
+
+/// 取り直した添付の URL が https でなければ、確認役が http を通しても断り、キャッシュに書かないこと。
+#[tokio::test]
+async fn refetched_url_must_be_https() {
+	let f = resolver();
+	let mut plain = attachment(now() + 86_400, "new", 100);
+	plain.url = "http://cdn.discordapp.com/attachments/10/20/a.mp3?ex=7fffffff".to_owned();
+	f.attachments.set_result(Ok(plain));
+	let result = f
+		.resolver
+		.resolve_attachment(&attachment_key(), false)
+		.await;
+	assert_eq!(code_of(result), ResolveErrorCode::UnsupportedUrl);
+	assert!(read_row(&f).await.is_none());
 }
 
 #[tokio::test]

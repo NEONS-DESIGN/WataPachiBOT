@@ -192,7 +192,9 @@ pub struct Config {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DirectConfig {
-	/// 音声ファイルの URL の再生を受け付けるか。false なら `error.direct_disabled` で断る
+	/// 添付ファイルと音声ファイルの URL の再生を受け付けるか。
+	/// - false なら `?p` を `error.direct_disabled` で断り、キューや復元に残った添付と直リンクの曲も飛ばす
+	/// - YouTube と Bandcamp の曲には効かない
 	#[serde(default = "default_direct_enabled")]
 	pub enabled: bool,
 	/// 直リンクで追うリダイレクトの上限回数 (0 以上 `MAX_REDIRECTS_LIMIT` 以下)

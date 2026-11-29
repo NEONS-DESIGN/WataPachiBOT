@@ -65,6 +65,8 @@ pub const NOTICE_KEYS: &[&str] = &[
 	"error.direct_blocked",
 	"error.direct_disabled",
 	"error.direct_skipped",
+	"error.direct_disabled_skipped",
+	"error.direct_unreachable",
 	"error.video_geo_blocked",
 	"error.video_age_restricted",
 	"error.rejoin_limit",

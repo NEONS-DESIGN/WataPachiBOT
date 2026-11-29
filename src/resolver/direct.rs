@@ -23,7 +23,7 @@ use reqwest::{StatusCode, Url};
 use crate::config::{DirectConfig, PlaybackConfig};
 use crate::db::{cache, now_secs, DbHandles};
 use crate::domain::{sanitize_title, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey};
-use crate::gateway::attachments::AttachmentSource;
+use crate::gateway::attachments::{AttachmentSource, HistoryAccess};
 use crate::net::guard::{blocked_cause, GuardError, GuardedClient};
 use crate::resolver::cached::parse_content_range_total;
 
@@ -34,6 +34,8 @@ pub use crate::domain::{classify_type, TypeClass};
 const FORMAT_ID: &str = "direct";
 /// 解決結果の `protocol`。
 const PROTOCOL: &str = "https";
+/// 取り直した添付の URL に求めるスキーム。
+const ATTACHMENT_SCHEME: &str = "https";
 /// 先頭の `SNIFF_BYTES` バイトだけを求める Range。
 const RANGE_HEAD: &str = "bytes=0-15";
 /// 型が不明なときの判定に読む先頭のバイト数の上限。
@@ -122,6 +124,7 @@ impl DirectResolver {
 	/// - `enabled` の確認 -> キャッシュ (`force` でなく、期限までに余裕があればそれを返す)
 	///   -> 取り直す権限の確認 -> メッセージの取り直し -> 大きさと URL の確認 -> キャッシュへの書き込み
 	/// - キャッシュの読み書きの失敗は WARN に残し、解決は続ける
+	/// - 権限を確かめられないときは、権限が無いと決めつけず一時的な失敗にする (やり直しで直りうるため)
 	///
 	/// # 引数
 	/// - `key`: 添付の識別子 (`discord:<チャンネル>/<メッセージ>/<添付>`)
@@ -132,11 +135,12 @@ impl DirectResolver {
 	///
 	/// # エラー
 	/// - `DirectDisabled`: 設定で無効
-	/// - `UnsupportedUrl`: 添付の識別子でない、取り直した URL が https でないなど
+	/// - `UnsupportedUrl`: 添付の識別子でない、取り直した URL が解釈できない、https でない
 	/// - `NoHistoryPermission`: 取り直す権限が無い (このときは Discord に要求しない)
-	/// - `AttachmentGone`: メッセージか添付が消えている
-	/// - `Internal`: 添付の大きさが前と違う、他の取り直しの失敗
+	/// - `AttachmentGone`: メッセージか添付が消えている、添付の大きさが前と違う (別のファイル)
+	/// - `Internal`: 他の取り直しの失敗
 	/// - `Blocked`: 取り直した URL が LAN などのアドレス
+	/// - `ResolveError::Unavailable`: 取り直す権限を確かめられない (このときは Discord に要求しない)
 	/// - `ResolveError::Timeout`: 取り直しが `discord_fetch_timeout_secs` を過ぎた
 	///
 	/// # 例
@@ -159,11 +163,15 @@ impl DirectResolver {
 		if let Some(stream) = cached.fresh {
 			return Ok(stream);
 		}
-		if !self.attachments.can_refetch(parts.channel).await {
-			return Err(coded(
-				ResolveErrorCode::NoHistoryPermission,
-				"cannot read message history",
-			));
+		match self.attachments.history_access(parts.channel).await {
+			HistoryAccess::Allowed => {}
+			HistoryAccess::Denied => {
+				return Err(coded(
+					ResolveErrorCode::NoHistoryPermission,
+					"cannot read message history",
+				));
+			}
+			HistoryAccess::Unknown => return Err(ResolveError::Unavailable),
 		}
 		let limit = Duration::from_secs(self.config.discord_fetch_timeout_secs);
 		let fetched = tokio::time::timeout(limit, self.attachments.fetch(&parts))
@@ -177,11 +185,21 @@ impl DirectResolver {
 		}
 		if let Some(previous) = &cached.previous {
 			if previous.filesize != fetched.size {
-				return Err(coded(ResolveErrorCode::Internal, "attachment size changed"));
+				return Err(coded(
+					ResolveErrorCode::AttachmentGone,
+					"attachment size changed",
+				));
 			}
 		}
 		let url = Url::parse(&fetched.url)
 			.map_err(|_| coded(ResolveErrorCode::UnsupportedUrl, "invalid url"))?;
+		// 確認役は http も通すため、添付の URL は https だけをここで受け付ける
+		if url.scheme() != ATTACHMENT_SCHEME {
+			return Err(coded(
+				ResolveErrorCode::UnsupportedUrl,
+				"attachment url is not https",
+			));
+		}
 		self.client.check(&url).map_err(|e| guard_error(&url, e))?;
 
 		let stream = fetched.to_stream();
@@ -254,7 +272,7 @@ impl DirectResolver {
 	/// - `UnsupportedUrl`: URL の形が不正、http と https 以外、利用者名の付き
 	/// - `Blocked`: LAN などのアドレス
 	/// - `NoRange`: Range に対応しない、または全長が読めない
-	/// - `NotFound` / `Private` / `Internal`: 状態コードによる
+	/// - `DirectUnreachable`: 404・410・401・403・416・5xx などの状態コード、時間切れと断ったアドレス以外の通信の失敗
 	/// - `NotAudio`: 文書の種類
 	/// - `ResolveError::Timeout`: 確認の通信が上限を超えた
 	///
@@ -310,15 +328,9 @@ impl DirectResolver {
 				total
 			}
 			StatusCode::OK => return Err(coded(ResolveErrorCode::NoRange, "range ignored")),
-			StatusCode::NOT_FOUND | StatusCode::GONE => {
-				return Err(coded(ResolveErrorCode::NotFound, "not found"))
-			}
-			StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-				return Err(coded(ResolveErrorCode::Private, "access denied"))
-			}
 			status => {
 				return Err(coded(
-					ResolveErrorCode::Internal,
+					ResolveErrorCode::DirectUnreachable,
 					format!("unexpected status {}", status.as_u16()),
 				))
 			}
@@ -387,7 +399,8 @@ fn guard_error(url: &Url, error: GuardError) -> ResolveError {
 /// - `error`: reqwest の失敗
 ///
 /// # 戻り値
-/// 断ったアドレスが原因なら `Blocked`、時間切れなら `Timeout`、他は `Internal`
+/// 断ったアドレスが原因なら `Blocked`、時間切れなら `Timeout`、転送の上限なら `UnsupportedUrl`、
+/// 他 (名前の解決の失敗、接続の拒否など) は `DirectUnreachable`
 ///
 /// # 例
 /// `.map_err(|e| send_error(&url, e))`
@@ -403,7 +416,7 @@ fn send_error(url: &Url, error: reqwest::Error) -> ResolveError {
 		return coded(ResolveErrorCode::UnsupportedUrl, MSG_TOO_MANY_REDIRECTS);
 	}
 	coded(
-		ResolveErrorCode::Internal,
+		ResolveErrorCode::DirectUnreachable,
 		format!("request failed: {}", error.without_url()),
 	)
 }

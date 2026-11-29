@@ -38,8 +38,10 @@ pub(crate) enum SkipReason {
 	AttachmentGone,
 	/// 添付の URL の期限が切れ、取り直す権限 (メッセージ履歴を読む) が無い。
 	NoHistoryPermission,
-	/// 直リンクを再生できない (音声でない、Range に非対応、断るアドレス、設定で無効)。
+	/// 直リンクを再生できない (音声でない、Range に非対応、断るアドレス、配信元に届かない)。
 	DirectUnavailable,
+	/// 設定で添付と直リンクの再生を無効にしている。
+	DirectDisabled,
 	/// やり直しの上限に達した (理由を特定しない)。取得の不調 (ワーカーの停止、通信の障害) を含む。
 	Other,
 }
@@ -48,7 +50,7 @@ impl SkipReason {
 	/// 曲そのものに原因がある飛ばしか。
 	///
 	/// - `not_found` `private` `geo_blocked` `age_restricted` `unsupported_url` と、添付と直リンクの理由
-	///   (`AttachmentGone` `NoHistoryPermission` `DirectUnavailable`) は、その曲を何度取っても同じ結果になる
+	///   (`AttachmentGone` `NoHistoryPermission` `DirectUnavailable` `DirectDisabled`) は、その曲を何度取っても同じ結果になる
 	/// - `Other` は取得の不調でも起きる。続くときは曲を飛ばし続けず再生を止める (アクターの `skip_streak`)
 	///
 	/// # 戻り値
@@ -174,8 +176,8 @@ impl TrackAttempts {
 	///   (プールは起動できるワーカーが無いとすぐ `Unavailable` を返すため、すぐにやり直すとキューを使い切る)
 	/// - `unsupported_url`: やり直さずに飛ばす
 	/// - 添付と直リンクの失敗 (`attachment_gone` `no_history_permission` `direct_disabled` `not_audio`
-	///   `no_range` `blocked`): やり直さずに飛ばす。何度取っても同じ結果になり、取り直しは Discord や
-	///   相手のサーバーへの要求を増やすだけのため
+	///   `no_range` `blocked` `direct_unreachable`): やり直さずに飛ばす。何度取っても同じ結果になり、
+	///   取り直しは Discord や相手のサーバーへの要求を増やすだけのため
 	/// - やり直しの回数は `internal`、`rate_limited`、一時的な失敗で共通に数える。
 	///   回数を使い切ったときの失敗が `rate_limited` なら止め、それ以外なら飛ばす
 	///
@@ -236,10 +238,11 @@ impl TrackAttempts {
 			ResolveErrorCode::NoHistoryPermission => {
 				ResolveAction::Skip(SkipReason::NoHistoryPermission)
 			}
-			ResolveErrorCode::DirectDisabled
-			| ResolveErrorCode::NotAudio
+			ResolveErrorCode::DirectDisabled => ResolveAction::Skip(SkipReason::DirectDisabled),
+			ResolveErrorCode::NotAudio
 			| ResolveErrorCode::NoRange
-			| ResolveErrorCode::Blocked => ResolveAction::Skip(SkipReason::DirectUnavailable),
+			| ResolveErrorCode::Blocked
+			| ResolveErrorCode::DirectUnreachable => ResolveAction::Skip(SkipReason::DirectUnavailable),
 			ResolveErrorCode::Internal => {
 				self.resolve_retries += 1;
 				ResolveAction::RetryNow
@@ -498,13 +501,14 @@ mod tests {
 				ResolveErrorCode::NoHistoryPermission,
 				SkipReason::NoHistoryPermission,
 			),
-			(
-				ResolveErrorCode::DirectDisabled,
-				SkipReason::DirectUnavailable,
-			),
+			(ResolveErrorCode::DirectDisabled, SkipReason::DirectDisabled),
 			(ResolveErrorCode::NotAudio, SkipReason::DirectUnavailable),
 			(ResolveErrorCode::NoRange, SkipReason::DirectUnavailable),
 			(ResolveErrorCode::Blocked, SkipReason::DirectUnavailable),
+			(
+				ResolveErrorCode::DirectUnreachable,
+				SkipReason::DirectUnavailable,
+			),
 		] {
 			// 最初の失敗で飛ばし、やり直しの回数を使わない
 			let mut a = TrackAttempts::default();

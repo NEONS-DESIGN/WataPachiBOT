@@ -24,6 +24,7 @@ use watapachi_bot::db::settings::{self, GuildSettings};
 use watapachi_bot::domain::{
 	AttachmentRef, ChannelId, MessageId, Priority, ResolveError, ResolveErrorCode, TrackKey,
 };
+use watapachi_bot::gateway::attachments::HistoryAccess;
 use watapachi_bot::guild::message::{ClearRange, GuildCommand, GuildMessage};
 use watapachi_bot::guild::notifier::Card;
 use watapachi_bot::guild::registry::{GuildRegistry, SendError};
@@ -1266,6 +1267,7 @@ async fn direct_lookup_failure_keys_by_code() {
 		("d", DirectDisabled, "error.direct_disabled"),
 		("e", AttachmentGone, "error.lookup_failed"),
 		("f", NoHistoryPermission, "error.lookup_failed"),
+		("g", DirectUnreachable, "error.direct_unreachable"),
 	];
 	for (name, code, expected) in cases {
 		let url = format!("https://files.example/{name}.mp3");
@@ -1567,7 +1569,7 @@ async fn single_attachment_is_announced_like_a_track() {
 #[tokio::test]
 async fn missing_history_permission_adds_a_notice() {
 	let env = Env::new();
-	env.attachments.set_readable(false);
+	env.attachments.set_access(HistoryAccess::Denied);
 	let (a, b) = (attachment(1, "a.mp3"), attachment(2, "b.mp3"));
 	env.resolver.set_result(&b.key(), Ok(b.to_stream()));
 
@@ -1593,6 +1595,25 @@ async fn missing_history_permission_adds_a_notice() {
 		.iter()
 		.filter(|(_, n)| n.key == "play.attachment_no_history")
 		.all(|(channel, _)| *channel == text()));
+}
+
+/// 添付のチャンネルの権限を確かめられなければ、権限が無いと決めつけず、知らせを添えないこと。
+#[tokio::test]
+async fn unknown_history_access_adds_no_notice() {
+	let env = Env::new();
+	env.attachments.set_access(HistoryAccess::Unknown);
+	let a = attachment(1, "a.mp3");
+
+	env.play_attachments(vec![a.clone()]);
+	wait_until("1 曲目の再生", || started(&env.audio, &a.key())).await;
+	wait_until("権限の確かめ", || {
+		!env.attachments.refetch_checks().is_empty()
+	})
+	.await;
+	env.barrier().await;
+
+	assert_eq!(env.attachments.refetch_checks(), vec![text()]);
+	assert!(!env.has_notice("play.attachment_no_history"));
 }
 
 /// `direct.enabled` が false なら、添付を断り、接続もキューも DB も変えないこと。
