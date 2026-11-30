@@ -21,7 +21,11 @@ use std::fmt;
 use reqwest::StatusCode;
 use url::Url;
 
+use crate::audio::ranged::{ChunkError, SourceError};
 use crate::domain::{ResolveError, ResolveErrorCode};
+
+/// `ChunkError::Source` に包むときの取得先の種類。文言は「HLS の取得に失敗しました: …」になる。
+const HLS_SOURCE_KIND: &str = "HLS";
 
 /// URL を `Debug` で書くとき、問い合わせ (署名) と利用者情報を伏せる包み。
 ///
@@ -153,5 +157,19 @@ impl HlsError {
 	/// ```
 	pub(crate) fn transport(error: reqwest::Error) -> Self {
 		Self::Transport(error.without_url().to_string())
+	}
+}
+
+impl From<HlsError> for ChunkError {
+	/// HLS の失敗を、入力の読み取りのエラー (`ChunkError::Source`) に包む。
+	///
+	/// - 文言は「HLS の取得に失敗しました: <HlsError の文言>」。`HlsError` は `source` でたどれる
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// let playlist = fetch_playlist(...).await.map_err(ChunkError::from)?;
+	/// ```
+	fn from(error: HlsError) -> Self {
+		ChunkError::Source(SourceError::new(HLS_SOURCE_KIND, error))
 	}
 }

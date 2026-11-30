@@ -11,6 +11,9 @@
 //! - 標準出力の終わり (EOF) で子の終了コードを見て、0 でなければ失敗を `ChunkFailure` に記録する。
 //!   Songbird は入力の終わりと失敗を区別しないため、バックエンドが曲の終わりにこれを見て
 //!   `TrackEnded` か `TrackFailed` かを決める。読み取りのエラーも同じく記録する
+//! - EOF の時点で子がまだ終わっていなければ、終了の確認を別のスレッドへ渡し、読み取りはすぐに EOF を返す。
+//!   ミキサーのスレッド (ほかのギルドの曲も同じスレッドで混ぜる) を待たせないため。
+//!   確認が済むまで `ChunkFailure::get` が待つので、曲の終わりのイベントは終了コードを見てから決まる
 //! - 子の標準エラーは読み取りスレッドで 1 行ずつ `tracing::debug!` へ流す。URL は出さない
 //! - URL は http / https だけを受け、`--` の後に渡す (オプションやローカルのファイルとして読ませない)
 //!
@@ -33,7 +36,7 @@
 use std::io::{BufRead, BufReader, ErrorKind, Read, Result as IoResult};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{ChildStderr, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -42,7 +45,7 @@ use songbird::input::{AudioStream, ChildContainer, Input, LiveInput};
 use symphonia::core::io::{MediaSource, ReadOnlySource};
 
 use crate::audio::backend::AudioError;
-use crate::audio::chunked::{ChunkError, ChunkFailure};
+use crate::audio::ranged::{ChunkError, ChunkFailure};
 use crate::audio::watch::{ReadActivity, WatchedSource};
 use crate::config::Config;
 use crate::platform::job::Job;
@@ -57,10 +60,14 @@ const COOKIES_FROM_BROWSER: &str = "--cookies-from-browser";
 /// これより後の引数をオプションとして読ませない区切り。
 const END_OF_OPTIONS: &str = "--";
 /// 標準出力の終わりから子の終了を待つ上限。設定項目に無いため固定値にする。
-/// ミキサーのスレッドで待つため短くする (yt-dlp は標準出力を閉じるとすぐ終わる)。
+/// 曲の終わりのイベントがこの確認を待つため短くする (yt-dlp は標準出力を閉じるとすぐ終わる)。
 const EXIT_WAIT: Duration = Duration::from_millis(500);
 /// 子の終了を確かめる間隔。設定項目に無いため固定値にする。
 const EXIT_POLL: Duration = Duration::from_millis(10);
+/// 子の終了を確かめるスレッドの名前。
+const EXIT_WATCH_THREAD: &str = "pipe-exit";
+/// 読み取りの見張りのログに添える入力の名前 (URL は署名を含みうるため出さない)。
+const ACTIVITY_LABEL: &str = "PipeInput";
 
 /// 子の起動方法。
 #[derive(Debug, Clone)]
@@ -202,72 +209,147 @@ impl PipeCancel {
 
 /// 子の標準出力を読み、終わりで子の終了コードを確かめる `Read`。
 ///
-/// - EOF で一度だけ子の終了を `EXIT_WAIT` まで待ち、0 以外なら失敗を記録する
+/// - EOF で一度だけ子の終了を確かめ、0 以外なら失敗を記録する。終わっていなければ確認を別のスレッドへ渡す
+/// - EOF の後の読み取りは子に触れず EOF を返す (確認のスレッドへ子を渡した後のため)
 /// - 読み取りのエラー (割り込みを除く) も失敗として記録する
-/// - 捨てると中の `ChildContainer` が子を kill する
+/// - 捨てると中の `ChildContainer` が子を kill する。確認のスレッドへ渡した子は、そのスレッドが終わるときに kill する
 /// - 取り消した後は、終わりもエラーも失敗として記録しない
 struct PipeReader {
 	container: ChildContainer,
 	failure: ChunkFailure,
 	cancel: PipeCancel,
-	/// 終了コードを確かめたか
-	exit_checked: bool,
+	/// 標準出力の終わりを見て、終了コードの確認を始めたか
+	at_eof: bool,
+}
+
+/// 子の終了の確かめ方の結果。
+enum ExitCheck {
+	/// 終わっていて、終了コードを確かめ終えた (異常終了なら記録済み)
+	Done,
+	/// まだ終わっていない
+	Running,
+}
+
+/// 子の終了を 1 回だけ確かめ、異常終了なら失敗を記録する。待たない。
+///
+/// - 取り消した後は記録しない (取り消しで kill した子は 0 以外で終わるため)
+///
+/// # 引数
+/// - `child`: 子
+/// - `failure`: 記録先
+/// - `cancel`: 取り消しの口
+///
+/// # 戻り値
+/// 終わっていれば `Done` (確かめられなかったときも、警告を残して `Done`)。まだなら `Running`
+///
+/// # 例
+/// `if let ExitCheck::Running = check_exit_once(&mut child, &failure, &cancel) { ... }`
+fn check_exit_once(child: &mut Child, failure: &ChunkFailure, cancel: &PipeCancel) -> ExitCheck {
+	match child.try_wait() {
+		Ok(Some(status)) if status.success() || cancel.is_cancelled() => ExitCheck::Done,
+		Ok(Some(status)) => {
+			let code = status
+				.code()
+				.map_or_else(|| "不明".to_owned(), |code| code.to_string());
+			tracing::warn!(%code, "yt-dlp が異常終了しました");
+			failure.record(ChunkError::Pipe(format!("終了コード {code}")));
+			ExitCheck::Done
+		}
+		Ok(None) => ExitCheck::Running,
+		Err(error) => {
+			tracing::warn!(%error, "yt-dlp の終了を確かめられません");
+			ExitCheck::Done
+		}
+	}
 }
 
 impl PipeReader {
-	/// 子の終了を待ち、異常終了なら失敗を記録する。2 回目以降は何もしない。
+	/// 標準出力の終わりで、子の終了を確かめる。2 回目以降は何もしない。待たない。
 	///
-	/// - `EXIT_WAIT` の間に終わらなければ警告だけ残す (終了コードが分からないため失敗にしない)
+	/// - 子が終わっていれば、その場で確かめて記録する
+	/// - まだなら、子を `ChildContainer` から取り出して確認のスレッド (`watch_exit`) へ渡し、すぐに戻る。
+	///   記録の確定 (`ChunkFailure::settling`) をそのスレッドが持つため、曲の終わりを読む側は確認の後に記録を見る
+	/// - 取り消した後は確かめない
 	///
 	/// # 例
-	/// `self.check_exit();`
-	fn check_exit(&mut self) {
-		if self.exit_checked {
+	/// `self.on_eof();`
+	fn on_eof(&mut self) {
+		if self.at_eof {
 			return;
 		}
-		self.exit_checked = true;
+		self.at_eof = true;
 		if self.cancel.is_cancelled() {
 			return;
 		}
 		let Some(child) = self.container.0.last_mut() else {
 			return;
 		};
-		let deadline = Instant::now() + EXIT_WAIT;
-		loop {
-			match child.try_wait() {
-				Ok(Some(status)) if status.success() => return,
-				Ok(Some(status)) => {
-					let code = status
-						.code()
-						.map_or_else(|| "不明".to_owned(), |code| code.to_string());
-					tracing::warn!(%code, "yt-dlp が異常終了しました");
-					self.failure
-						.record(ChunkError::Pipe(format!("終了コード {code}")));
-					return;
-				}
-				Ok(None) if Instant::now() < deadline => std::thread::sleep(EXIT_POLL),
-				Ok(None) => {
-					tracing::warn!("yt-dlp が標準出力を閉じた後も終わりません");
-					return;
-				}
-				Err(error) => {
-					tracing::warn!(%error, "yt-dlp の終了を確かめられません");
-					return;
+		if let ExitCheck::Done = check_exit_once(child, &self.failure, &self.cancel) {
+			return;
+		}
+		let Some(child) = self.container.0.pop() else {
+			return;
+		};
+		watch_exit(child, self.failure.clone(), self.cancel.clone());
+	}
+}
+
+/// 子の終了を `EXIT_WAIT` まで別のスレッドで確かめ、異常終了なら失敗を記録する。
+///
+/// - 確かめ終えるまで、記録の確定の印 (`ChunkFailure::settling`) を持つ
+/// - `EXIT_WAIT` の間に終わらなければ警告だけ残す (終了コードが分からないため失敗にしない)
+/// - 終わったら子を `ChildContainer` に入れて捨てる (終わっていなければ kill して回収する)
+/// - スレッドを起動できなければ警告を残し、子を同じく捨てる (失敗は記録しない)
+///
+/// # 引数
+/// - `child`: 標準出力を閉じた子
+/// - `failure`: 記録先
+/// - `cancel`: 取り消しの口
+///
+/// # 例
+/// `watch_exit(child, self.failure.clone(), self.cancel.clone());`
+fn watch_exit(child: Child, failure: ChunkFailure, cancel: PipeCancel) {
+	let settling = failure.settling();
+	let mut container = ChildContainer::from(child);
+	let spawned = std::thread::Builder::new()
+		.name(EXIT_WATCH_THREAD.to_owned())
+		.spawn(move || {
+			let deadline = Instant::now() + EXIT_WAIT;
+			if let Some(child) = container.0.last_mut() {
+				loop {
+					if let ExitCheck::Done = check_exit_once(child, &failure, &cancel) {
+						break;
+					}
+					if Instant::now() >= deadline {
+						tracing::warn!("yt-dlp が標準出力を閉じた後も終わりません");
+						break;
+					}
+					std::thread::sleep(EXIT_POLL);
 				}
 			}
-		}
+			drop(container);
+			drop(settling);
+		});
+	if let Err(error) = spawned {
+		// 起動できなければ閉包ごと捨てられ、中の子は kill され、確定の印も下りる
+		tracing::warn!(%error, "yt-dlp の終了を確かめるスレッドを起動できません");
 	}
 }
 
 impl Read for PipeReader {
 	/// 子の標準出力から読む。EOF で終了コードを確かめ、エラーは失敗として記録する。
 	///
+	/// - EOF の後は子に触れずに EOF を返す
+	///
 	/// # エラー
 	/// 標準出力の読み取りのエラー
 	fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+		if self.at_eof {
+			return Ok(0);
+		}
 		match self.container.read(buf) {
 			Ok(0) if !buf.is_empty() => {
-				self.check_exit();
+				self.on_eof();
 				Ok(0)
 			}
 			Ok(count) => Ok(count),
@@ -344,9 +426,9 @@ impl PipeInput {
 				container: ChildContainer::from(child),
 				failure: ChunkFailure::default(),
 				cancel: PipeCancel::new(tree),
-				exit_checked: false,
+				at_eof: false,
 			},
-			activity: ReadActivity::new(),
+			activity: ReadActivity::labeled(ACTIVITY_LABEL),
 		})
 	}
 

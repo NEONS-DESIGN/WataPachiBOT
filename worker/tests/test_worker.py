@@ -309,10 +309,12 @@ def test_protocol_constants_match_protocol_json():
 	assert list(ERROR_CODES) == definition["error_codes"]
 
 
-def test_surrogate_title_returns_internal_error_and_keeps_serving(worker):
+def test_surrogate_title_is_replaced_and_keeps_serving(worker):
+	"""題名の単独のサロゲートは ? に置き換えて解決を成功させ、続く要求も受ける"""
 	response = worker.call({"id": 1, "op": "resolve", "url": "https://www.youtube.com/surrogate"})
 	assert response["id"] == 1
-	assert response["ok"] is False and response["error"]["code"] == "internal"
+	assert response["ok"] is True
+	assert response["result"]["title"] == "a?b"
 	assert worker.call({"id": 2, "op": "ping"})["ok"] is True
 
 
@@ -706,9 +708,9 @@ def test_ping_after_idle_rewarms_after_the_response(monkeypatch, deno_on_path):
 	assert opened == [] and director.closed == 0
 	worker.after_response()
 	assert director.closed == 1
-	# Cookie ありは解決用の www と music、一覧用の www を温める
+	# Cookie ありは解決用の www と music、検索用と一覧用の www を温める
 	assert [url for url, _ in opened] == [
-		speedups.WARMUP_URL, speedups.WARMUP_MUSIC_URL, speedups.WARMUP_URL]
+		speedups.WARMUP_URL, speedups.WARMUP_MUSIC_URL, speedups.WARMUP_URL, speedups.WARMUP_URL]
 	assert all(0 < timeout <= speedups.WARMUP_TIMEOUT_SECONDS for _, timeout in opened)
 	# 温めた時刻を前の通信として扱う
 	worker.stream.__dict__["_request_director"] = director
@@ -739,9 +741,9 @@ def test_rewarm_includes_pinned_instances(monkeypatch, deno_on_path):
 	worker.handle({"op": "ping"})
 	worker.after_response()
 	assert director.closed == 1
-	# Cookie なしは www を解決用・一覧用・固定した分で 1 回ずつ。固定した分は最後
-	assert [url for url, _ in opened] == [speedups.WARMUP_URL] * 3
-	assert warmed == [worker.stream, worker.flat, pinned]
+	# Cookie なしは www を解決用・検索用・一覧用・固定した分で 1 回ずつ。固定した分は最後
+	assert [url for url, _ in opened] == [speedups.WARMUP_URL] * 4
+	assert warmed == [worker.stream, worker.searcher, worker.flat, pinned]
 
 
 def test_ping_without_idle_does_not_touch_the_network(monkeypatch, deno_on_path):
@@ -759,8 +761,8 @@ def test_ping_without_idle_does_not_touch_the_network(monkeypatch, deno_on_path)
 		clock[0] += step
 		worker.handle({"op": "ping"})
 		worker.after_response()
-	# Cookie なしは www を解決用と一覧用で 1 回ずつ。3 回の ping のうち温めたのは 1 回だけ
-	assert len(opened) == 2
+	# Cookie なしは www を解決用・検索用・一覧用で 1 回ずつ。3 回の ping のうち温めたのは 1 回だけ
+	assert len(opened) == 3
 
 
 def test_long_idle_rewarms_once_until_next_request(monkeypatch, deno_on_path):
@@ -772,13 +774,13 @@ def test_long_idle_rewarms_once_until_next_request(monkeypatch, deno_on_path):
 		clock[0] += worker_module.IDLE_RESET_SECONDS + 1
 		worker.handle({"op": "ping"})
 		worker.after_response()
-	# Cookie なしは www を解決用と一覧用で 1 回ずつ。放置の間、温め直さない
-	assert len(opened) == 2
+	# Cookie なしは www を解決用・検索用・一覧用で 1 回ずつ。放置の間、温め直さない
+	assert len(opened) == 3
 	worker.handle(RESOLVE_REQUEST)
 	clock[0] += worker_module.IDLE_RESET_SECONDS + 1
 	worker.handle({"op": "ping"})
 	worker.after_response()
-	assert len(opened) == 4
+	assert len(opened) == 6
 
 
 def test_failed_rewarm_breaks_nothing(monkeypatch, deno_on_path, capsys):
@@ -789,12 +791,12 @@ def test_failed_rewarm_breaks_nothing(monkeypatch, deno_on_path, capsys):
 	clock[0] += worker_module.IDLE_RESET_SECONDS + 1
 	worker.handle({"op": "ping"})
 	worker.after_response()
-	assert len(opened) == 2
+	assert len(opened) == 3
 	assert "idle_rewarm: partial" in capsys.readouterr().err
 	clock[0] += worker_module.IDLE_RESET_SECONDS / 2
 	worker.handle({"op": "ping"})
 	worker.after_response()
-	assert len(opened) == 2
+	assert len(opened) == 3
 	assert worker.handle(RESOLVE_REQUEST)["id"] == "vid"
 
 
@@ -974,6 +976,17 @@ def test_encode_response_logs_the_type_and_id_of_the_failure(capsys):
 	response = json.loads(line)
 	assert response == {"id": 7, "ok": False, "error": {"code": "internal", "message": "response could not be encoded"}}
 	assert "encode_response: ValueError: id=7" in capsys.readouterr().err
+
+
+def test_encode_response_replaces_lone_surrogates_in_one_line(capsys):
+	"""UTF-8 にできない単独のサロゲートは ? に置き換え、正しい UTF-8 の 1 行の成功応答のまま送る"""
+	import worker as worker_module
+
+	line = worker_module.encode_response({"id": 3, "ok": True, "result": {"title": "a\udc80b\ud800", "uploader": "曲"}})
+	assert line.endswith(b"\n") and line.count(b"\n") == 1
+	response = json.loads(line.decode("utf-8"))
+	assert response == {"id": 3, "ok": True, "result": {"title": "a?b?", "uploader": "曲"}}
+	assert "encode_response" not in capsys.readouterr().err
 
 
 def test_validate_url_accepts_bandcamp_tracks_and_albums() -> None:
@@ -1322,3 +1335,21 @@ def test_soundcloud_flat_playlist_uses_cookieless_flat_and_keeps_url(monkeypatch
 	params = calls[0]["params"]
 	assert params["extract_flat"] == "in_playlist"
 	assert "cookiesfrombrowser" not in params
+
+
+def test_search_uses_cookieless_searcher_that_skips_ytcfg(monkeypatch, deno_on_path) -> None:
+	"""検索は Cookie なしで ytcfg の取得を省く検索用インスタンスで取る。プレイリストは今までどおり Cookie ありの一覧用"""
+	playlist_url = "https://www.youtube.com/playlist?list=PLabc"
+	worker, calls = soundcloud_worker(monkeypatch, {
+		"ytsearch1:q": {"_type": "playlist", "entries": [{"id": "dQw4w9WgXcQ", "title": "A", "duration": 1}]},
+		playlist_url: {"_type": "playlist", "title": "L", "entries": [{"id": "dQw4w9WgXcQ", "title": "A", "duration": 1}]},
+	}, cookies="firefox")
+	assert [entry["id"] for entry in worker.search("q", 1)["entries"]] == ["dQw4w9WgXcQ"]
+	worker.flat_playlist(playlist_url, 10)
+	search_params, list_params = calls[0]["params"], calls[1]["params"]
+	assert search_params["extractor_args"] == {"youtubetab": {"skip": ["webpage"]}}
+	assert search_params["extract_flat"] == "in_playlist"
+	assert "cookiesfrombrowser" not in search_params
+	assert list_params["cookiesfrombrowser"] == ("firefox",)
+	assert "extractor_args" not in list_params
+	assert worker.searcher in worker._main_instances()

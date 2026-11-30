@@ -27,6 +27,10 @@ use watapachi_bot::resolver::protocol::WorkerRequest;
 const WAIT_LIMIT: Duration = Duration::from_secs(30);
 /// 試験全体が止まったと判断する上限。
 const TEST_LIMIT: Duration = Duration::from_secs(120);
+/// 動作の名前を YouTube の URL にする接頭辞。fake_worker.py が除いてから動作を決める。
+const YOUTUBE_PREFIX: &str = "https://www.youtube.com/watch?v=";
+/// 動作の名前を SoundCloud の URL にする接頭辞。fake_worker.py が除いてから動作を決める。
+const SOUNDCLOUD_PREFIX: &str = "https://soundcloud.com/fake/";
 
 type Reply = Result<Value, ResolveError>;
 
@@ -179,9 +183,15 @@ fn dir_marker(dir: &Path) -> String {
 		.into_owned()
 }
 
-fn resolve(url: &str) -> WorkerRequest {
+/// 動作の名前 (fake_worker.py の URL と動作) を YouTube の URL にした resolve の要求を作る。
+fn resolve(behavior: &str) -> WorkerRequest {
+	resolve_url(format!("{YOUTUBE_PREFIX}{behavior}"))
+}
+
+/// URL をそのまま使う resolve の要求を作る。
+fn resolve_url(url: String) -> WorkerRequest {
 	WorkerRequest::Resolve {
-		url: url.to_string(),
+		url,
 		format_id: None,
 	}
 }
@@ -405,6 +415,42 @@ async fn prefetch_is_rejected_when_reservation_cannot_be_met() {
 			.await
 			.expect_err("実行できる見込みが無ければ待たせない");
 		assert_eq!(error, ResolveError::Unavailable);
+		fixture.pool.shutdown().await;
+	})
+	.await;
+}
+
+/// 先読みは番号の大きい台を使い、対話の要求が使い続ける台 (番号の小さい台) を取らない。
+#[tokio::test]
+async fn prefetch_uses_a_different_worker_from_interactive() {
+	within(async {
+		let fixture = Fixture::start(config(2, 0, 30)).await;
+		// 2 台とも受付に入ったことを、同時の 2 件が別の台で動くことで確かめる
+		let warm_a = fixture.spawn("slow:1", Priority::Interactive);
+		let warm_b = fixture.spawn("slow:1", Priority::Interactive);
+		let warm_a = warm_a.await.expect("タスク").expect("成功");
+		let warm_b = warm_b.await.expect("タスク").expect("成功");
+		assert_ne!(pid_of(&warm_a), pid_of(&warm_b));
+		let first = fixture.submit("ok").await.expect("成功");
+		let prefetch = fixture
+			.pool
+			.submit(resolve("ok"), Priority::Prefetch)
+			.await
+			.expect("成功");
+		let second = fixture.submit("ok").await.expect("成功");
+		assert_eq!(
+			pid_of(&first),
+			pid_of(&second),
+			"対話の要求は同じ台を使い続ける"
+		);
+		assert_ne!(pid_of(&prefetch), pid_of(&first), "先読みは別の台を使う");
+		// 先読みも、空いていれば同じ台を使い続ける
+		let again = fixture
+			.pool
+			.submit(resolve("ok"), Priority::Prefetch)
+			.await
+			.expect("成功");
+		assert_eq!(pid_of(&again), pid_of(&prefetch));
 		fixture.pool.shutdown().await;
 	})
 	.await;
@@ -1203,6 +1249,56 @@ async fn ping_is_not_paused() {
 			.submit(WorkerRequest::Ping, Priority::Prefetch)
 			.await
 			.expect("ping は止めない");
+		fixture.pool.shutdown().await;
+	})
+	.await;
+}
+
+/// SoundCloud の URL の rate_limited ではプールを止めず、続く YouTube の要求も送る。
+#[tokio::test]
+async fn rate_limited_from_soundcloud_does_not_pause_youtube() {
+	within(async {
+		let fixture = Fixture::start(config(1, 0, 30)).await;
+		let limited = fixture
+			.pool
+			.submit(
+				resolve_url(format!("{SOUNDCLOUD_PREFIX}limited")),
+				Priority::Interactive,
+			)
+			.await;
+		assert_rate_limited(limited);
+		assert!(
+			!fixture.pool.is_paused(),
+			"SoundCloud の回数制限では止めない"
+		);
+		fixture.submit("ok").await.expect("YouTube の要求は送る");
+		fixture
+			.pool
+			.submit(resolve("ok"), Priority::Prefetch)
+			.await
+			.expect("先読みも送る");
+		assert_eq!(fixture.received(), vec!["limited", "ok", "ok"]);
+		fixture.pool.shutdown().await;
+	})
+	.await;
+}
+
+/// 一時停止中でも SoundCloud の要求は送る。
+#[tokio::test]
+async fn soundcloud_request_is_not_paused() {
+	within(async {
+		let fixture = Fixture::start(config(1, 0, 30)).await;
+		assert_rate_limited(fixture.submit("limited").await);
+		assert!(fixture.pool.is_paused());
+		fixture
+			.pool
+			.submit(
+				resolve_url(format!("{SOUNDCLOUD_PREFIX}ok")),
+				Priority::Interactive,
+			)
+			.await
+			.expect("YouTube の一時停止中も SoundCloud は送る");
+		assert_eq!(fixture.received(), vec!["limited", "ok"]);
 		fixture.pool.shutdown().await;
 	})
 	.await;

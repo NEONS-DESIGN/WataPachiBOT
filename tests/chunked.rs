@@ -1277,3 +1277,105 @@ fn transient_classification() {
 	.is_recoverable());
 	assert!(!ChunkError::Cancelled.is_recoverable());
 }
+
+/// 206 の応答が要求と違う位置の範囲 (正しい `Content-Range` 付き) を返したら、受け取らずに失敗すること。
+///
+/// - `Content-Length` は要求の大きさと同じため、長さだけを確かめる実装は違う位置のバイトを流す
+/// - バイト位置が使えないため再試行しない
+#[tokio::test]
+async fn shifted_content_range_is_rejected() {
+	let server = RangeServer::start(data(2500)).await;
+	server.set_range_shift(100);
+	let mut stream = open(
+		resolved(server.url("/a"), 2500, None),
+		FakeRefresher::new(None),
+		config(1000),
+	);
+	stream.seek(SeekFrom::Start(1000)).await.unwrap();
+	let mut out = vec![0u8; 10];
+	let error = stream.read_exact(&mut out).await.unwrap_err();
+	assert!(
+		matches!(chunk_error(&error), Some(ChunkError::ContentRange("range"))),
+		"想定外のエラー: {error:?}"
+	);
+	assert_eq!(server.ranges(), vec![(1000, 1999)], "再試行した");
+	assert!(stream.failure().get().is_some());
+}
+
+/// 206 の応答に `Content-Range` が無ければ失敗すること。
+#[tokio::test]
+async fn missing_content_range_is_rejected() {
+	let server = RangeServer::start(data(2500)).await;
+	server.set_omit_content_range(true);
+	let mut stream = open(
+		resolved(server.url("/a"), 2500, None),
+		FakeRefresher::new(None),
+		config(1000),
+	);
+	let mut out = vec![0u8; 10];
+	let error = stream.read_exact(&mut out).await.unwrap_err();
+	assert!(
+		matches!(
+			chunk_error(&error),
+			Some(ChunkError::ContentRange("missing"))
+		),
+		"想定外のエラー: {error:?}"
+	);
+}
+
+/// `Content-Range` の全長が解決結果の全長と違えば失敗し、`*` (不明) なら受け付けること。
+#[tokio::test]
+async fn content_range_total_is_checked_when_known() {
+	let server = RangeServer::start(data(2500)).await;
+	server.set_reported_total(Some("2600"));
+	let mut stream = open(
+		resolved(server.url("/a"), 2500, None),
+		FakeRefresher::new(None),
+		config(1000),
+	);
+	let mut out = vec![0u8; 10];
+	let error = stream.read_exact(&mut out).await.unwrap_err();
+	assert!(
+		matches!(chunk_error(&error), Some(ChunkError::ContentRange("total"))),
+		"想定外のエラー: {error:?}"
+	);
+
+	let unknown = RangeServer::start(data(2500)).await;
+	unknown.set_reported_total(Some("*"));
+	let mut stream = open(
+		resolved(unknown.url("/a"), 2500, None),
+		FakeRefresher::new(None),
+		config(1000),
+	);
+	let mut out = Vec::new();
+	stream.read_to_end(&mut out).await.unwrap();
+	assert_eq!(out, data(2500));
+}
+
+/// 範囲の不一致は恒久的な失敗として扱うこと。
+#[test]
+fn content_range_mismatch_is_not_transient() {
+	assert!(!ChunkError::ContentRange("range").is_transient());
+	assert!(!ChunkError::ContentRange("range").is_recoverable());
+}
+
+/// `available_at` を扱わない取得先向けの設定は、取り直しの上限から待ちの分を外すこと。
+#[test]
+fn without_available_wait_drops_wait_from_refresh_timeout() {
+	let trimmed = ChunkConfig {
+		refresh_timeout: Duration::from_secs(80),
+		available_wait_max: Duration::from_secs(60),
+		..config(1000)
+	}
+	.without_available_wait();
+	assert_eq!(trimmed.refresh_timeout, Duration::from_secs(20));
+	assert_eq!(trimmed.available_wait_max, Duration::ZERO);
+	// 待ちの上限以下の取り直しの上限は、0 にせずそのまま使う
+	let kept = ChunkConfig {
+		refresh_timeout: Duration::from_secs(5),
+		available_wait_max: Duration::from_secs(60),
+		..config(1000)
+	}
+	.without_available_wait();
+	assert_eq!(kept.refresh_timeout, Duration::from_secs(5));
+}

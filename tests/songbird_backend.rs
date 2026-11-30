@@ -878,6 +878,12 @@ fn factory_pipe_records_child_failure() {
 	let mut out = Vec::new();
 	stream.input.read_to_end(&mut out).unwrap();
 	assert!(out.is_empty());
+	// 子の終了コードの確定は別スレッドが行う。曲の終わりのハンドラと同じく確定を待ってから読む
+	tokio::runtime::Builder::new_current_thread()
+		.enable_time()
+		.build()
+		.unwrap()
+		.block_on(failure.wait_settled());
 	assert!(
 		matches!(failure.get().as_deref(), Some(ChunkError::Pipe(_))),
 		"異常終了が記録されていない: {:?}",

@@ -3,7 +3,9 @@
 //! - どのパスでも同じデータを返す。パスは URL の取り直しの確認に使う
 //! - 失敗の注入: 403 を N 回返す、任意の状態コードを N 回返す、接続を N 回切る、応答を遅らせる、
 //!   Range を無視して 200 で全体を返す、
-//!   Content-Length を要求より 1 バイト多くして本文の途中で止まる
+//!   Content-Length を要求より 1 バイト多くして本文の途中で止まる、
+//!   要求より前の位置の範囲を (正しい Content-Range を付けて) 返す、Content-Range を付けない、
+//!   Content-Range の全長を偽る
 //! - 応答の Content-Type と Content-Disposition を設定できる (既定は送らない)
 //! - 受けた要求のパスと Range を記録する
 //!
@@ -50,6 +52,12 @@ struct Faults {
 	delay: Duration,
 	ignore_range: bool,
 	oversized_stall: bool,
+	/// 要求の開始からこのバイト数だけ前の範囲を返す (大きさは要求のまま)
+	range_shift: u64,
+	/// 206 に Content-Range を付けない
+	omit_content_range: bool,
+	/// Content-Range の全長に書く文字列 (`*` を含む)。None なら本当の全長
+	reported_total: Option<String>,
 	/// 応答に付ける Content-Type。None なら送らない
 	content_type: Option<String>,
 	/// 応答に付ける Content-Disposition。None なら送らない
@@ -114,6 +122,9 @@ async fn handle(State(shared): State<Arc<Shared>>, uri: Uri, headers: HeaderMap)
 		oversized_stall,
 		content_type,
 		content_disposition,
+		range_shift,
+		omit_content_range,
+		reported_total,
 	) = {
 		let mut faults = shared.faults.lock().unwrap();
 		faults.recorded.push(Recorded {
@@ -145,6 +156,9 @@ async fn handle(State(shared): State<Arc<Shared>>, uri: Uri, headers: HeaderMap)
 			faults.oversized_stall,
 			faults.content_type.clone(),
 			faults.content_disposition.clone(),
+			faults.range_shift,
+			faults.omit_content_range,
+			faults.reported_total.clone(),
 		)
 	};
 	if !delay.is_zero() {
@@ -172,13 +186,17 @@ async fn handle(State(shared): State<Arc<Shared>>, uri: Uri, headers: HeaderMap)
 		.body(Body::from(shared.data.clone()))
 		.unwrap();
 	}
-	let (start, end) = range.unwrap_or((0, len.saturating_sub(1)));
+	let (requested_start, requested_end) = range.unwrap_or((0, len.saturating_sub(1)));
+	let start = requested_start.saturating_sub(range_shift);
+	let end = requested_end.saturating_sub(requested_start - start);
 	if start >= len || end < start {
 		return Response::builder()
 			.status(StatusCode::RANGE_NOT_SATISFIABLE)
 			.body(Body::empty())
 			.unwrap();
 	}
+	// Content-Range は Content-Length と別に要求の範囲を書く (Content-Length の確かめだけを試すため)
+	let range_end = end.min(len - 1);
 	let end = if oversized_stall { end + 1 } else { end }.min(len - 1);
 	let slice = shared.data.slice(start as usize..=end as usize);
 	let body = if oversized_stall {
@@ -196,15 +214,20 @@ async fn handle(State(shared): State<Arc<Shared>>, uri: Uri, headers: HeaderMap)
 		let parts: Vec<Result<Bytes, Infallible>> = vec![Ok(slice.clone())];
 		Body::from_stream(futures::stream::iter(parts))
 	};
-	with_content_headers(
+	let mut builder = with_content_headers(
 		Response::builder().status(StatusCode::PARTIAL_CONTENT),
 		&content_type,
 		&content_disposition,
 	)
-	.header(header::CONTENT_LENGTH, slice.len())
-	.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"))
-	.body(body)
-	.unwrap()
+	.header(header::CONTENT_LENGTH, slice.len());
+	if !omit_content_range {
+		let total = reported_total.unwrap_or_else(|| len.to_string());
+		builder = builder.header(
+			header::CONTENT_RANGE,
+			format!("bytes {start}-{range_end}/{total}"),
+		);
+	}
+	builder.body(body).unwrap()
 }
 
 impl RangeServer {
@@ -261,6 +284,29 @@ impl RangeServer {
 	/// - Content-Length を本文の前に確かめる実装だけがすぐに失敗する。確かめない実装はタイムアウトまで待つ
 	pub fn set_oversized_stall(&self, enabled: bool) {
 		self.shared.faults.lock().unwrap().oversized_stall = enabled;
+	}
+
+	/// 要求の開始から `shift` バイト前の範囲 (大きさは要求のまま) を、その位置の正しい Content-Range を付けて返す。
+	///
+	/// - Content-Range を確かめない実装は、違う位置のバイトを要求の位置として受け取る
+	///
+	/// 呼び出し例: `server.set_range_shift(100);`
+	pub fn set_range_shift(&self, shift: u64) {
+		self.shared.faults.lock().unwrap().range_shift = shift;
+	}
+
+	/// 206 の応答に Content-Range を付けないかを切り替える。
+	///
+	/// 呼び出し例: `server.set_omit_content_range(true);`
+	pub fn set_omit_content_range(&self, omit: bool) {
+		self.shared.faults.lock().unwrap().omit_content_range = omit;
+	}
+
+	/// Content-Range の全長に書く文字列を設定する。`*` で不明の全長にする。`None` なら本当の全長 (既定)。
+	///
+	/// 呼び出し例: `server.set_reported_total(Some("*"));`
+	pub fn set_reported_total(&self, total: Option<&str>) {
+		self.shared.faults.lock().unwrap().reported_total = total.map(str::to_owned);
 	}
 
 	/// 応答の Content-Type を設定する。`None` なら送らない (既定)。

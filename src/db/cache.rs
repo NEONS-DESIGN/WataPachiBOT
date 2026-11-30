@@ -36,7 +36,10 @@ fn json_error(e: serde_json::Error, column: usize) -> rusqlite::Error {
 	rusqlite::Error::FromSqlConversionFailure(column, Type::Text, Box::new(e))
 }
 
-/// `track_meta` を挿入または更新する。サムネイルは `thumbnail` が Some のときだけ更新する。
+/// `track_meta` を挿入または更新する。長さとサムネイルは、新しい値が Some のときだけ更新する。
+///
+/// - 検索の一覧は長さやサムネイルを持たないことがある。解決で得た値を NULL で消さないため、
+///   無い値は前の値を残す
 fn upsert_track_meta(
 	c: &Connection,
 	key: &TrackKey,
@@ -50,7 +53,7 @@ fn upsert_track_meta(
 		 VALUES (?1, ?2, ?3, ?4, ?5)
 		 ON CONFLICT(video_id) DO UPDATE SET
 			title      = excluded.title,
-			duration_s = excluded.duration_s,
+			duration_s = COALESCE(excluded.duration_s, track_meta.duration_s),
 			thumbnail  = COALESCE(excluded.thumbnail, track_meta.thumbnail),
 			fetched_at = excluded.fetched_at",
 	)?

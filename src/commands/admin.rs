@@ -7,6 +7,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::mpsc;
+
 use crate::commands::SettingCommand;
 use crate::db::{settings, DbError, DbHandles};
 use crate::domain::{ChannelId, GuildId, UserId};
@@ -24,6 +26,10 @@ mod keys {
 	pub const SAVE_FAILED: &str = "error.save_failed";
 	pub const SAVE_SLOW: &str = "error.save_slow";
 }
+
+/// メールボックスが満杯のとき、`SettingsChanged` が届くのを待つ上限。
+/// アクターの 1 メッセージの処理は音声の呼び出しの上限 (既定 10 秒) の数回分で終わるため、それより長くする
+const SETTINGS_CHANGED_SEND_LIMIT: Duration = Duration::from_secs(60);
 
 /// `?setting` の実行者。
 #[derive(Debug, Clone, Copy)]
@@ -213,7 +219,8 @@ fn mention(id: u64) -> String {
 /// - 権限 (サーバー管理者か Bot 管理者) の確認を済ませてから呼ぶ
 /// - 書き込みは DbWriter を通す。書き込めたら、動いているアクターへ `SettingsChanged` を送る
 /// - アクターが動いていなければ送らない (キャッシュが無いため)
-/// - メールボックスが満杯で送れなくても、設定は書き込み済みなので成功として返す (警告だけ記録する)
+/// - メールボックスが満杯なら、空くのを別タスクで待って送る (`send_settings_changed`)。
+///   設定は書き込み済みなので、待たずに成功として返す
 ///
 /// # 引数
 /// - `db`: DB のハンドル
@@ -304,11 +311,37 @@ pub async fn apply_setting(
 	match registry.send_existing(guild, GuildMessage::SettingsChanged) {
 		Ok(()) | Err(SendError::NotRunning) => {}
 		Err(SendError::Busy) => {
-			tracing::warn!(
-				guild = guild.get(),
-				"設定の変更をアクターへ伝えられませんでした"
-			);
+			if let Some(tx) = registry.existing_sender(guild) {
+				tokio::spawn(send_settings_changed(tx, guild));
+			}
 		}
 	}
 	Ok(result)
+}
+
+/// 満杯のメールボックスへ `SettingsChanged` を待って送る。上限は `SETTINGS_CHANGED_SEND_LIMIT`。
+///
+/// - アクターは設定を覚えたまま使うため、届かないと古い設定のまま動く。満杯でも捨てずに空くのを待つ
+/// - 上限を過ぎた、またはアクターが終わったら警告を残して諦める (アクターが終われば設定はセッションの始めに読み直す)
+///
+/// # 引数
+/// - `tx`: アクターのメールボックスの送信口
+/// - `guild`: 対象のギルド (ログに使う)
+///
+/// # 呼び出し例
+/// ```ignore
+/// tokio::spawn(send_settings_changed(tx, guild));
+/// ```
+async fn send_settings_changed(tx: mpsc::Sender<GuildMessage>, guild: GuildId) {
+	let sent = tokio::time::timeout(
+		SETTINGS_CHANGED_SEND_LIMIT,
+		tx.send(GuildMessage::SettingsChanged),
+	)
+	.await;
+	if !matches!(sent, Ok(Ok(()))) {
+		tracing::warn!(
+			guild = guild.get(),
+			"設定の変更をアクターへ伝えられませんでした"
+		);
+	}
 }

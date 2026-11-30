@@ -123,8 +123,10 @@ impl HostPolicy {
 		let Some(host) = url.host_str() else {
 			return false;
 		};
-		let host = host.to_ascii_lowercase();
-		self.hosts.contains(&host)
+		// 許可のホストは小文字で持つため、大文字と小文字を区別せずに比べる (要求のたびに写しを作らない)
+		self.hosts
+			.iter()
+			.any(|allowed| allowed.eq_ignore_ascii_case(host))
 	}
 }
 

@@ -67,6 +67,14 @@ const SAMPLE_DESCRIPTION_INDEX: u32 = 1;
 /// - 100,000 は AAC 44.1kHz で約 38 分に当たり、実物から大きく離した上で、
 ///   壊れた `sample_count` による大きな領域の確保と長い同期の繰り返しを防ぐ (2 つの表で約 800KB まで)
 const MAX_SAMPLES_PER_FRAGMENT: usize = 100_000;
+/// 目録の全断片で受け付けるサンプルの数の合計の上限。
+/// - 断片ごとの上限と断片の数の上限 (`soundcloud.max_segments`、既定 2,000) の積は 2 億で、
+///   壊れた一覧と断片で表 (サンプルごとに大きさと長さで 8 バイト、組み直した `stsz` で 4 バイト) が数 GB に膨らみうる
+/// - 4,000,000 は AAC 44.1kHz (1 サンプル 1,024) で約 26 時間に当たる。既定の上限の一覧 (2,000 断片 × 約 10 秒、
+///   約 86 万サンプル) の 4 倍以上の余裕を残し、表を約 48MB までに抑える
+pub(crate) const MAX_TOTAL_SAMPLES: usize = 4_000_000;
+/// サンプルの数の合計が `MAX_TOTAL_SAMPLES` を超えたときの理由。断片ごとの上限と同じく目録を作らずに予備の入力へ回す
+pub(crate) const TOO_MANY_TOTAL_SAMPLES: &str = "too many samples";
 
 /// `tfhd` の旗: base_data_offset がある
 const TFHD_BASE_DATA_OFFSET: u32 = 0x00_0001;
@@ -945,8 +953,8 @@ struct Totals {
 /// 仮想のファイルの先頭 (`ftyp` + `moov` + `mdat` の見出し)
 ///
 /// # エラー
-/// 断片が 0 個、サンプルの数や大きさが MP4 の欄に収まらない、初期化の `moov` が読めないとき
-/// `HlsError::UnexpectedShape`。
+/// 断片が 0 個、サンプルの数の合計が `MAX_TOTAL_SAMPLES` を超える、サンプルの数や大きさが MP4 の欄に収まらない、
+/// 初期化の `moov` が読めないとき `HlsError::UnexpectedShape`。
 ///
 /// # 呼び出し例
 /// ```ignore
@@ -975,6 +983,10 @@ pub fn remux_head(init: &InitInfo, fragments: &[FragmentInfo]) -> Result<Bytes, 
 		.iter()
 		.try_fold(0usize, |total, f| total.checked_add(f.sample_sizes.len()))
 		.ok_or_else(too_large)?;
+	// 確保の前に合計を抑える (目録を作る側でも確かめるが、直接呼ばれたときの守り)
+	if sample_count > MAX_TOTAL_SAMPLES {
+		return Err(HlsError::UnexpectedShape(TOO_MANY_TOTAL_SAMPLES));
+	}
 	// 主に stsz (サンプルごとに 1 項目) と co64 (断片ごとに 1 項目) の分。見積もりなので飽和でよい
 	let capacity = (init.ftyp.len() + init.moov.len())
 		.saturating_add(sample_count.saturating_mul(STSZ_ENTRY_LEN))

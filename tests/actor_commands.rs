@@ -934,6 +934,20 @@ async fn leave_during_connect_disconnects_late_connection() {
 	wait_until("退出の通知", || env.has_notice("control.left")).await;
 	env.barrier().await;
 	assert_eq!(disconnects(&env.audio), 0);
+	// 準備中のメッセージを退出の通知に置き換える (準備中のまま残さない)。後ろは barrier の通知
+	assert_eq!(
+		env.notifier.log()[..2],
+		[
+			fake_notifier::Logged::Sent {
+				id: 1,
+				key: "play.preparing"
+			},
+			fake_notifier::Logged::Edited {
+				target: 1,
+				key: "control.left"
+			}
+		]
+	);
 
 	env.audio.release_connect();
 	wait_until("遅れた接続の切断", || disconnects(&env.audio) == 1).await;

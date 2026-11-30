@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use songbird::input::{Input, LiveInput};
 use watapachi_bot::audio::backend::AudioError;
-use watapachi_bot::audio::chunked::ChunkError;
+use watapachi_bot::audio::chunked::{ChunkError, ChunkFailure};
 use watapachi_bot::audio::pipe::{PipeInput, PipeSpec};
 use watapachi_bot::platform::job::Job;
 
@@ -96,7 +96,7 @@ fn pipe_streams_child_stdout() {
 	let bytes = read_all_raw(input.into_input());
 	assert_eq!(bytes, std::fs::read(&wav_path).unwrap());
 	assert!(
-		failure.get().is_none(),
+		settled(&failure).get().is_none(),
 		"終了コード 0 の子を失敗として記録した"
 	);
 }
@@ -113,7 +113,7 @@ fn pipe_nonzero_exit_records_failure() {
 	let failure = input.failure();
 	let bytes = read_all_raw(input.into_input());
 	assert!(bytes.is_empty());
-	let recorded = failure.get().expect("異常終了が記録されていない");
+	let recorded = settled(&failure).get().expect("異常終了が記録されていない");
 	assert!(
 		matches!(*recorded, ChunkError::Pipe(_)),
 		"想定外のエラー: {recorded:?}"
@@ -188,9 +188,9 @@ fn cancel_ends_child_without_failure() {
 		std::thread::sleep(Duration::from_millis(100));
 	}
 	assert!(
-		failure.get().is_none(),
+		settled(&failure).get().is_none(),
 		"取り消した子を失敗として記録した: {:?}",
-		failure.get()
+		settled(&failure).get()
 	);
 }
 
@@ -285,4 +285,84 @@ fn spawn_appends_cookie_args_before_url() {
 		vec!["--cookies-from-browser", "firefox"],
 		"偽 yt-dlp は python の後のスクリプトのパスを数えない"
 	);
+}
+
+/// 標準出力を閉じた後に `delay_secs` 秒残って `code` で終わる子の起動方法。
+///
+/// - 先に 16 バイト書き、標準出力を閉じる。読み手は EOF を見た時点で子がまだ生きている
+fn lingering_spec(delay_secs: f64, code: i32) -> PipeSpec {
+	let script = format!(
+		"import os, sys, time\n\
+		 sys.stdout.buffer.write(b'x' * 16)\n\
+		 sys.stdout.buffer.flush()\n\
+		 os.close(1)\n\
+		 time.sleep({delay_secs})\n\
+		 os._exit({code})\n"
+	);
+	PipeSpec {
+		python: python::test_python(),
+		args: vec!["-c".to_owned(), script],
+		cookie_args: Vec::new(),
+	}
+}
+
+/// EOF の読み取りは子の終了を待たずにすぐ返り、異常終了は曲の終わりを読む側 (`wait_settled` の後の `failure.get`) で記録として見えること。
+///
+/// - 読み取りはミキサーのスレッドで行われるため、子の終了を待つとほかのギルドの曲も遅れる
+#[test]
+fn eof_does_not_wait_for_child_exit_and_failure_is_still_seen() {
+	let job = Job::new().unwrap();
+	let input = PipeInput::spawn(&lingering_spec(0.3, 3), FIXTURE_URL, &job).unwrap();
+	let failure = input.failure();
+	let Input::Live(LiveInput::Raw(mut stream), None) = input.into_input() else {
+		panic!("Live(Raw) の入力であること");
+	};
+	let mut total = 0;
+	let mut buf = [0u8; 64];
+	let eof_read = loop {
+		let began = Instant::now();
+		let count = stream.input.read(&mut buf).unwrap();
+		if count == 0 {
+			break began.elapsed();
+		}
+		total += count;
+	};
+	assert_eq!(total, 16);
+	assert!(
+		eof_read < Duration::from_millis(150),
+		"EOF の読み取りが子の終了を待った: {eof_read:?}"
+	);
+	let recorded = settled(&failure)
+		.get()
+		.expect("EOF の後に終わった子の異常終了が記録されていない");
+	assert!(
+		matches!(*recorded, ChunkError::Pipe(_)),
+		"想定外のエラー: {recorded:?}"
+	);
+	// EOF の後の読み取りも EOF を返す
+	assert_eq!(stream.input.read(&mut buf).unwrap(), 0);
+}
+
+/// EOF の後に 0 で終わった子は失敗として記録しないこと。
+#[test]
+fn lingering_child_with_zero_exit_is_not_failure() {
+	let job = Job::new().unwrap();
+	let input = PipeInput::spawn(&lingering_spec(0.2, 0), FIXTURE_URL, &job).unwrap();
+	let failure = input.failure();
+	let bytes = read_all_raw(input.into_input());
+	assert_eq!(bytes.len(), 16);
+	assert!(
+		settled(&failure).get().is_none(),
+		"終了コード 0 の子を失敗として記録した: {:?}",
+		settled(&failure).get()
+	);
+}
+
+/// 失敗の記録が確定するまで待って返す (`ChunkFailure::wait_settled` の同期の代わり。上限 2 秒)。
+fn settled(failure: &ChunkFailure) -> &ChunkFailure {
+	let started = Instant::now();
+	while failure.is_settling() && started.elapsed() < Duration::from_secs(2) {
+		std::thread::sleep(Duration::from_millis(10));
+	}
+	failure
 }

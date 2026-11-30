@@ -1,6 +1,8 @@
 """
 yt-dlp の高速化。yt-dlp の内部 API に依存するため、どれが失敗しても標準の動作のまま続ける。
-- apply: プロセス全体の差し替え (プレイヤーキャッシュ、Premium 判定の固定、常駐 Deno の登録)。YoutubeDL の生成より前に呼ぶ
+- apply: プロセス全体の差し替え (プレイヤーキャッシュ、Premium 判定の固定、プレイヤーの URL の記憶、常駐 Deno の登録)。
+	YoutubeDL の生成より前に呼ぶ
+- forget_player_url: 覚えたプレイヤーの URL を捨てる (解決の失敗の後に呼ぶ)
 - stream_options: 解決用の YoutubeDL に足すオプション (Cookie があるときだけ web_music と player_skip)
 - fallback_options: 解決の失敗後に 1 回だけ使う予備設定 (extractor_args を外し、Chrome の TLS 偽装を付ける)
 - warm_up: 起動時の準備 (Cookie の読み込み、接続の確立、古いプレイヤーキャッシュの掃除、常駐 Deno の準備)
@@ -14,10 +16,11 @@ MIT License, Copyright (c) 2026 NEONS-DESIGN
 	config = SpeedupConfig(cookies="firefox", premium="auto")
 	applied = apply(config)
 	stream = YoutubeDL({**options, **stream_options(config, applied)})
-	applied.update(warm_up(stream, flat, config, applied))
+	applied.update(warm_up(stream, flat, config, applied, searcher))
 """
 import shutil
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable
@@ -41,6 +44,10 @@ COOKIE_PLAYER_CLIENTS = ("web_music",)
 COOKIE_PLAYER_SKIP = ("webpage", "configs")
 # Premium の判定を固定したときに省く初期データ (/next API) を表す player_skip の値
 SKIP_INITIAL_DATA = "initial_data"
+
+# プレイヤーの URL (iframe_api から読む版) を覚えておく秒数。解決のたびの iframe_api の取得 (開発機で 70〜100ms) を省く
+# (YouTube がプレイヤーを替えても、前の版は長く使えるため、短い間の古さは問題にならない)
+PLAYER_URL_TTL_SECONDS = 600.0
 
 # 予備設定の TLS 偽装の対象 (出典の固定値)
 FALLBACK_IMPERSONATE = "chrome"
@@ -174,6 +181,115 @@ def _pin_premium_status(premium: str) -> bool:
 	return True
 
 
+class PlayerUrlMemory:
+	"""
+	プレイヤーの URL を期限付きで 1 つずつ覚える。予備設定の実行スレッドからも読むため、ロックで守る。
+
+	Attributes:
+		ttl: 覚えておく秒数
+		clock: 今の時刻 (秒) を返す関数。試験で差し替える
+	Example:
+		memory = PlayerUrlMemory(600.0)
+		memory.put(("",), "https://www.youtube.com/s/player/abc/base.js")
+		memory.get(("",)) -> "https://www.youtube.com/s/player/abc/base.js"
+	"""
+
+	def __init__(self, ttl: float, clock: Callable[[], float] = time.monotonic) -> None:
+		"""Args: ttl は覚えておく秒数、clock は今の時刻 (秒) を返す関数"""
+		self.ttl = ttl
+		self.clock = clock
+		self._lock = threading.Lock()
+		self._entries: dict[tuple[str, ...], tuple[str, float]] = {}
+
+	def get(self, key: tuple[str, ...]) -> str | None:
+		"""Args: key は URL を組み立てる設定。Returns: 期限内の URL。無い、または期限切れなら None"""
+		with self._lock:
+			entry = self._entries.get(key)
+			if entry is None:
+				return None
+			url, stored_at = entry
+			if self.clock() - stored_at >= self.ttl:
+				del self._entries[key]
+				return None
+			return url
+
+	def put(self, key: tuple[str, ...], url: str) -> None:
+		"""Args: key は URL を組み立てる設定、url は覚える URL"""
+		with self._lock:
+			self._entries[key] = (url, self.clock())
+
+	def clear(self) -> None:
+		"""覚えた URL をすべて捨てる"""
+		with self._lock:
+			self._entries.clear()
+
+
+# プロセス全体で共有するプレイヤーの URL の記憶 (_memoize_player_url が使う)
+PLAYER_URLS = PlayerUrlMemory(PLAYER_URL_TTL_SECONDS)
+
+
+def forget_player_url() -> None:
+	"""
+	覚えたプレイヤーの URL を捨てる。解決が失敗したら呼び、次の解決で iframe_api から読み直させる。
+	- 古い版が失敗の原因でも、取り直しの次の要求から新しい版を使うため
+
+	Example:
+		speedups.forget_player_url()
+	"""
+	PLAYER_URLS.clear()
+
+
+def _memoize_player_url() -> bool:
+	"""
+	yt-dlp の iframe_api からのプレイヤーの URL の取得を、PLAYER_URL_TTL_SECONDS 秒だけ覚える。
+	- 覚えるのは URL が得られたときだけ。None (取得の失敗) は覚えない
+	- 鍵は URL を組み立てる設定 (player_js_version、player_js_variant)。設定の違うインスタンスで取り違えない
+	- 設定を読めなければ覚えずに元の処理を呼ぶ
+
+	Returns:
+		差し替えたら True。差し替え先が無ければ False
+	Raises:
+		ImportError: yt-dlp の内部構成が変わった場合 (呼び出し側の _attempt が False にする)
+	Example:
+		_memoize_player_url() -> True
+	"""
+	from yt_dlp.extractor.youtube import YoutubeIE
+
+	original = getattr(YoutubeIE, "_download_player_url", None)
+	if not callable(original):
+		return False
+
+	def _download_player_url(self: Any, video_id: Any, *args: Any, **kwargs: Any) -> Any:
+		"""
+		覚えた URL を返し、無ければ元の処理で取って覚える。
+
+		Args:
+			video_id: 動画 ID (元の処理へ渡す)
+			args: yt-dlp が渡す位置引数 (fatal など)
+			kwargs: yt-dlp が渡すキーワード引数
+		Returns:
+			プレイヤーの URL。取れなければ None
+		Example:
+			YoutubeIE._download_player_url(ie, "dQw4w9WgXcQ") -> "https://www.youtube.com/s/player/abc/..."
+		"""
+		try:
+			key = tuple(
+				str(self._configuration_arg(name, [""])[0]) for name in ("player_js_version", "player_js_variant")
+			)
+		except Exception:  # 設定を読めない yt-dlp では覚えない (元の動作のまま)
+			return original(self, video_id, *args, **kwargs)
+		remembered = PLAYER_URLS.get(key)
+		if remembered is not None:
+			return remembered
+		url = original(self, video_id, *args, **kwargs)
+		if isinstance(url, str) and url:
+			PLAYER_URLS.put(key, url)
+		return url
+
+	YoutubeIE._download_player_url = _download_player_url
+	return True
+
+
 def _register_resident_jsc() -> bool:
 	"""
 	常駐 Deno の JS チャレンジプロバイダを yt-dlp に登録する。YoutubeDL の生成より前に呼ぶ。
@@ -202,15 +318,16 @@ def apply(config: SpeedupConfig) -> dict[str, bool]:
 	Args:
 		config: 高速化の設定
 	Returns:
-		機能名と適用の成否 (player_cache、premium_pin、resident_jsc)
+		機能名と適用の成否 (player_cache、premium_pin、player_url_memory、resident_jsc)
 	Raises:
 		なし (各機能の失敗は False にする)
 	Example:
-		apply(SpeedupConfig(cookies=None, premium="auto")) -> {"player_cache": True, "premium_pin": False, "resident_jsc": True}
+		apply(SpeedupConfig(cookies=None, premium="auto"))["player_url_memory"] -> True
 	"""
 	return {
 		"player_cache": _attempt("player_cache", _enable_player_cache),
 		"premium_pin": _attempt("premium_pin", lambda: _pin_premium_status(config.premium)),
+		"player_url_memory": _attempt("player_url_memory", _memoize_player_url),
 		"resident_jsc": _attempt("resident_jsc", _register_resident_jsc),
 	}
 
@@ -289,28 +406,33 @@ def _prune_player_cache(ydl: Any) -> bool:
 
 
 def connection_targets(
-	stream: Any, flat: Any, cookies: bool, pinned: Iterable[Any] = (),
+	stream: Any, flat: Any, cookies: bool, pinned: Iterable[Any] = (), searcher: Any | None = None,
 ) -> list[tuple[Any, tuple[str, ...]]]:
 	"""
 	接続を温める YoutubeDL と URL の組を返す。解決用は Cookie があれば web_music の API のホストも温める。
-	- 形式を固定した解決用 (pinned) は解決用と同じ URL を温める。解決用と一覧用の後に並べる
-		(合計の上限があるとき、よく使う方を先に温めるため)
+	- 並びは解決用、検索用、一覧用、形式を固定した解決用 (pinned) の順
+		(合計の上限があるとき、`?p` で待たせる方を先に温めるため)
+	- 検索用と一覧用は www のホストだけを温める。pinned は解決用と同じ URL を温める
 
 	Args:
 		stream: 解決用の YoutubeDL
 		flat: 一覧用の YoutubeDL
 		cookies: Cookie を使うなら True
 		pinned: 形式を固定した解決用の YoutubeDL (stream を含めない)。既定は無し
+		searcher: 検索用の YoutubeDL。None なら温めない
 	Returns:
 		warm_up_connections に渡す一覧
 	Raises:
 		なし
 	Example:
-		connection_targets(worker.stream, worker.flat, True)
-		connection_targets(worker.stream, worker.flat, False, [pinned_251])
+		connection_targets(worker.stream, worker.flat, True, searcher=worker.searcher)
+		connection_targets(worker.stream, worker.flat, False, [pinned_251], worker.searcher)
 	"""
 	stream_urls = (WARMUP_URL, WARMUP_MUSIC_URL) if cookies else (WARMUP_URL,)
-	return [(stream, stream_urls), (flat, (WARMUP_URL,)), *((instance, stream_urls) for instance in pinned)]
+	searchers = [] if searcher is None else [(searcher, (WARMUP_URL,))]
+	return [
+		(stream, stream_urls), *searchers, (flat, (WARMUP_URL,)), *((instance, stream_urls) for instance in pinned),
+	]
 
 
 def warm_up_connections(targets: list[tuple[Any, tuple[str, ...]]], total_limit: float | None = None) -> bool:
@@ -378,7 +500,9 @@ def _warm_up_resident_jsc(ydl: Any, applied: dict[str, bool]) -> bool:
 	return resident_jsc.warm_up(ydl, RESIDENT_WARMUP_TIMEOUT_SECONDS)
 
 
-def warm_up(stream: Any, flat: Any, config: SpeedupConfig, applied: dict[str, bool]) -> dict[str, bool]:
+def warm_up(
+	stream: Any, flat: Any, config: SpeedupConfig, applied: dict[str, bool], searcher: Any | None = None,
+) -> dict[str, bool]:
 	"""
 	起動時の準備をする。最初の要求の待ちを減らす。YoutubeDL を作ったスレッドで呼ぶ。
 	- 掃除は常駐 Deno の準備より前に行う (準備で読むのは最新の版のため、消す対象と重ならない)
@@ -388,17 +512,17 @@ def warm_up(stream: Any, flat: Any, config: SpeedupConfig, applied: dict[str, bo
 		flat: 一覧用の YoutubeDL
 		config: 高速化の設定
 		applied: apply の戻り値
+		searcher: 検索用の YoutubeDL。None なら温めない
 	Returns:
 		機能名と成否 (connection_warmup、player_cache_prune、resident_jsc_warmup)
 	Raises:
 		なし (各機能の失敗は False にする)
 	Example:
-		warm_up(worker.stream, worker.flat, config, applied)["connection_warmup"] -> True
+		warm_up(worker.stream, worker.flat, config, applied, worker.searcher)["connection_warmup"] -> True
 	"""
+	targets = connection_targets(stream, flat, bool(config.cookies), searcher=searcher)
 	return {
-		"connection_warmup": _attempt(
-			"connection_warmup", lambda: warm_up_connections(connection_targets(stream, flat, bool(config.cookies)))
-		),
+		"connection_warmup": _attempt("connection_warmup", lambda: warm_up_connections(targets)),
 		"player_cache_prune": _attempt("player_cache_prune", lambda: _prune_player_cache(stream)),
 		"resident_jsc_warmup": _attempt("resident_jsc_warmup", lambda: _warm_up_resident_jsc(stream, applied)),
 	}

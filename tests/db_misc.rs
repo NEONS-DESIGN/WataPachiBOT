@@ -311,6 +311,40 @@ fn search_cache_round_trips_and_expires() {
 	);
 }
 
+/// 長さもサムネイルも持たない検索の結果は、解決で保存した長さとサムネイルを消さない。
+#[test]
+fn search_without_duration_keeps_the_resolved_duration() {
+	let c = conn();
+	let mut resolved = stream(1, 5000);
+	resolved.thumbnail = Some("https://example.invalid/1.jpg".to_string());
+	cache::put_stream(&c, &resolved).unwrap();
+	let mut listed = meta(1);
+	listed.title = "listed title".to_string();
+	listed.duration_s = None;
+	listed.thumbnail = None;
+	cache::put_search(&c, "query a", &listed, 1000).unwrap();
+	let hit = cache::get_search(&c, "query a", 1500, 1000)
+		.unwrap()
+		.expect("検索のキャッシュ");
+	assert_eq!(hit.duration_s, Some(1), "解決で得た長さを残す");
+	assert_eq!(
+		hit.thumbnail.as_deref(),
+		Some("https://example.invalid/1.jpg")
+	);
+	assert_eq!(hit.title, "listed title", "題名は新しい値にする");
+	let cached = cache::get_stream(&c, &resolved.key, 0, 0)
+		.unwrap()
+		.expect("ストリームのキャッシュ");
+	assert_eq!(cached.duration_s, Some(1));
+	// 新しい長さがあれば上書きする
+	listed.duration_s = Some(42);
+	cache::put_search(&c, "query a", &listed, 1000).unwrap();
+	let hit = cache::get_search(&c, "query a", 1500, 1000)
+		.unwrap()
+		.expect("検索のキャッシュ");
+	assert_eq!(hit.duration_s, Some(42));
+}
+
 fn playlist(n: u32) -> PlaylistMeta {
 	PlaylistMeta {
 		title: Some("list".to_string()),

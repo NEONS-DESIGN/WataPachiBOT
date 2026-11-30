@@ -302,6 +302,7 @@ impl Prefetcher {
 	/// キューの先頭の並びから、次の一手を決める。
 	///
 	/// - 並びに無い曲の解決結果と失敗の記録を捨てる
+	/// - 準備の失敗の記録は、先頭の曲が替わったら捨てる (ループで同じ曲が先頭に戻ったとき、もう一度準備を試す)
 	/// - 先頭の曲が解決済みで、まだ何も `preload` していなければ、`preload` を求める
 	/// - 解決中の曲が無ければ、並びの順で最初の未解決の曲を解決中にして返す。先行の解決の最中の曲は除く
 	///
@@ -318,6 +319,9 @@ impl Prefetcher {
 	pub fn plan(&mut self, upcoming: &[TrackKey]) -> PrefetchPlan {
 		self.resolved.retain(|id, _| upcoming.contains(id));
 		self.failed.retain(|id| upcoming.contains(id));
+		if self.preload_failed.as_ref() != upcoming.first() {
+			self.preload_failed = None;
+		}
 		let preload = upcoming.first().and_then(|head| {
 			let blocked = self.preloaded.is_some() || self.preload_failed.as_ref() == Some(head);
 			if blocked {
@@ -457,6 +461,19 @@ mod tests {
 		p.stash(stream('x'));
 		p.plan(&[id('b')]);
 		assert_eq!(p.take_stream(&id('x')), None);
+	}
+
+	#[test]
+	fn preload_failure_is_forgotten_when_head_changes() {
+		let mut p = Prefetcher::new(2);
+		p.complete(id('b'), Ok(stream('b')));
+		p.complete(id('c'), Ok(stream('c')));
+		p.mark_preload_failed(id('b'));
+		assert_eq!(p.plan(&[id('b'), id('c')]).preload, None);
+		// 先頭が替わると記録を捨てる。同じ曲が先頭に戻れば、もう一度準備を求める
+		assert_eq!(p.plan(&[id('c')]).preload, Some(stream('c')));
+		p.stash(stream('b'));
+		assert_eq!(p.plan(&[id('b')]).preload, Some(stream('b')));
 	}
 
 	#[test]

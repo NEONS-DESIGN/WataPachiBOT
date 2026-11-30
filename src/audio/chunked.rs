@@ -18,7 +18,8 @@
 //!   403 での取り直しで `available_at` が得られたら、次の取得の前に同じく待つ
 //! - 期限前の取り直しで得た URL の `available_at` が先なら、その時刻まで今の URL を使い続け、
 //!   時刻が来てから差し替える (まだ使える URL を捨てて取得を止めないため)
-//! - 取り直しで全長が変わったらバイト位置が使えないため、入力を失敗させる
+//! - 取り直しで全長が変わったらバイト位置が使えないため、入力を失敗させる。
+//!   206 の応答の `Content-Range` の開始・終了、分かれば全長が要求と違うときも同じく失敗させる
 //! - 再試行するのは一時的な失敗 (送信・受信の失敗、時間切れ、5xx、429) だけ。恒久的な 4xx、
 //!   全長の変化、取り直しの失敗はその場で入力を失敗させる (`ChunkError::is_transient`)
 //! - 曲を止めたら `ChunkCancel` で取り消す。進行中の取得・`available_at` の待ち・取り直しを打ち切り、
@@ -27,6 +28,7 @@
 //!   トラックの終端と区別しないため、音声バックエンドがトラックの終了時にこれを見て失敗か終端かを判別し、
 //!   失敗ならアクターへ `AudioEvent::TrackFailed` を送る (アクターは `ChunkFailure` を見ない)
 //! - URL には署名とクライアントの IP が入るため、ログにもエラーにも URL を出さない
+//! - 設定・エラー・取り消し・失敗の記録の型は `ranged` に置き、HLS の入力と共有する。外からはここから使う
 //!
 //! 注意:
 //! - 取得中のタスクは 1 つだけ持つ。別のチャンクを要求するときは前のタスクを中断する。
@@ -52,37 +54,29 @@ use std::time::Duration;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RANGE};
+use bytes::Bytes;
+use reqwest::header::{HeaderMap, CONTENT_RANGE, RANGE};
 use reqwest::{Client, StatusCode};
 use songbird::input::{
 	AsyncAdapterStream, AsyncMediaSource, AudioStream, AudioStreamError, Compose, Input,
 };
 use symphonia::core::io::MediaSource;
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
-use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
-use crate::audio::hls::HlsError;
+use crate::audio::ranged::{
+	header_map, parse_content_range, read_exact_body, ExpiryGate, ADAPTER_BUFFER,
+	PREFETCH_DENOMINATOR, PREFETCH_NUMERATOR, RETRY_DELAY,
+};
 use crate::audio::watch::{ReadActivity, WatchedSource};
-use crate::config::Config;
 use crate::db::now_secs;
 use crate::domain::{ResolveError, ResolvedStream, TrackKey};
-use crate::resolver::cached::CachedResolver;
-use crate::resolver::Resolver;
 
-/// 再試行の前に待つ時間。設定項目に無いため固定値にする。
-pub(crate) const RETRY_DELAY: Duration = Duration::from_millis(500);
-/// 期限前の取り直しを試みた後、次に期限を確認するまでの間隔。設定項目に無いため固定値にする。
-/// 取り直した期限がまだ余裕の内側でも、チャンクごとに取り直さないようにする。
-pub const EXPIRY_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
-/// アダプターのリングバッファの大きさ。Songbird 標準の `HttpRequest` と同じ値。
-pub(crate) const ADAPTER_BUFFER: usize = 64 * 1024;
-/// 現在のチャンクのこの割合 (分子 / 分母) まで読んだら次を先読みする。
-/// 読み取りのたびに参照するホットパスのため固定値にする。
-pub(crate) const PREFETCH_NUMERATOR: u64 = 1;
-pub(crate) const PREFETCH_DENOMINATOR: u64 = 2;
+pub use crate::audio::ranged::{
+	ChunkCancel, ChunkConfig, ChunkError, ChunkFailure, SourceError, UrlRefresher,
+	EXPIRY_RECHECK_INTERVAL,
+};
 
 /// 現在時刻 (UNIX ミリ秒)。時計が UNIX 時刻より前なら 0。
 fn now_millis() -> i64 {
@@ -112,296 +106,6 @@ fn ready_at_ms(available_at: Option<i64>, wait_max: Duration) -> i64 {
 	available_at.saturating_mul(1000).min(cap)
 }
 
-/// 入力の中から URL を取り直す手段。実装は `CachedResolver` と、音源の種類で振り分ける `RoutingResolver`。
-///
-/// 呼び出し方:
-/// ```ignore
-/// let fresh = refresher.refresh(&key, "251").await?;
-/// ```
-#[async_trait]
-pub trait UrlRefresher: Send + Sync {
-	/// 同じ形式で URL を取り直す。
-	///
-	/// # 引数
-	/// - `key`: 曲の識別子
-	/// - `format_id`: 最初の解決で得た形式。同じ形式に固定する
-	///
-	/// # 戻り値
-	/// 新しい解決結果
-	///
-	/// # エラー
-	/// 解決の失敗 (`ResolveError`)
-	async fn refresh(
-		&self,
-		key: &TrackKey,
-		format_id: &str,
-	) -> Result<ResolvedStream, ResolveError>;
-}
-
-#[async_trait]
-impl UrlRefresher for CachedResolver {
-	/// `Resolver::refresh(key, Some(format_id))` へ委譲する。
-	///
-	/// # 例
-	/// `let fresh = UrlRefresher::refresh(&resolver, &key, "251").await?;`
-	async fn refresh(
-		&self,
-		key: &TrackKey,
-		format_id: &str,
-	) -> Result<ResolvedStream, ResolveError> {
-		Resolver::refresh(self, key, Some(format_id)).await
-	}
-}
-
-/// チャンク取得の設定。
-#[derive(Debug, Clone)]
-pub struct ChunkConfig {
-	/// 先読みの 1 回の取得量 (バイト)。0 は 1 として扱う
-	pub chunk_size: u64,
-	/// 読み手が待つ取得の 1 回の取得量 (バイト)。0、または `chunk_size` 以上なら `chunk_size` と同じ
-	pub initial_chunk_size: u64,
-	/// 1 回の要求 (送信から本文の受信まで) の上限
-	pub fetch_timeout: Duration,
-	/// URL の取り直し (`UrlRefresher::refresh`) 1 回の上限
-	pub refresh_timeout: Duration,
-	/// 1 チャンクの最大試行回数。0 は 1 として扱う
-	pub attempts: u32,
-	/// 期限までの残りがこれ以下なら取得の前に URL を取り直す
-	pub refresh_margin: Duration,
-	/// 解決結果の `available_at` まで最初の取得を待つ時間の上限。ZERO は待たない
-	pub available_wait_max: Duration,
-	/// 期限前の取り直しを試みた後、次に期限を確認するまでの間隔。通常は `EXPIRY_RECHECK_INTERVAL`
-	pub expiry_recheck_interval: Duration,
-}
-
-impl ChunkConfig {
-	/// 設定から作る。
-	///
-	/// - 取得は `[playback]` の値を使う
-	/// - 取り直しの上限は、ワーカーの応答の上限 (`worker.resolve_timeout_secs`) と、
-	///   解決結果の全長を確かめる取得の上限 (`playback.chunk_fetch_timeout_secs`) の和にする。
-	///   取り直しはワーカーへの解決の要求で、全長が無ければ HTTP で確かめるため
-	///
-	/// # 引数
-	/// - `config`: 設定全体
-	///
-	/// # 戻り値
-	/// チャンク取得の設定
-	///
-	/// # 例
-	/// `let config = ChunkConfig::from_config(&cfg);`
-	pub fn from_config(config: &Config) -> Self {
-		let playback = &config.playback;
-		Self {
-			chunk_size: playback.chunk_size_bytes,
-			initial_chunk_size: playback.initial_chunk_size_bytes,
-			fetch_timeout: Duration::from_secs(playback.chunk_fetch_timeout_secs),
-			refresh_timeout: Duration::from_secs(
-				config
-					.worker
-					.resolve_timeout_secs
-					.saturating_add(playback.chunk_fetch_timeout_secs)
-					.saturating_add(playback.available_wait_max_secs),
-			),
-			attempts: playback.chunk_fetch_attempts,
-			refresh_margin: Duration::from_secs(playback.url_refresh_margin_secs),
-			available_wait_max: Duration::from_secs(playback.available_wait_max_secs),
-			expiry_recheck_interval: EXPIRY_RECHECK_INTERVAL,
-		}
-	}
-}
-
-/// チャンク取得のエラー。読み取りでは `std::io::Error` に包んで返す。
-///
-/// 取り出し方:
-/// `error.get_ref().and_then(|e| e.downcast_ref::<ChunkError>())`
-#[derive(Debug, Clone, thiserror::Error)]
-pub enum ChunkError {
-	/// 403 を受けた (URL の失効)。
-	#[error("URL が拒否されました (403)")]
-	Forbidden,
-	/// 403 以外の失敗の状態コード。
-	#[error("HTTP の状態が不正です: {0}")]
-	Status(u16),
-	/// 送信または本文の受信の失敗 (切断を含む)。文言は URL を除いた reqwest のエラー。
-	/// 作るときは `ChunkError::request` を使う
-	#[error("取得に失敗しました: {0}")]
-	Request(String),
-	/// `fetch_timeout` 以内に終わらなかった。
-	#[error("取得がタイムアウトしました")]
-	Timeout,
-	/// 本文の長さが要求の範囲と違う。
-	#[error("受け取ったバイト数が違います: {got} / {expected}")]
-	Length { got: u64, expected: u64 },
-	/// URL の取り直しに失敗した。
-	#[error("URL の取り直しに失敗しました: {0}")]
-	Refresh(#[source] ResolveError),
-	/// 取り直した結果の全長が最初と違う。バイト位置が使えない。
-	#[error("取り直しで全長が変わりました: {old} -> {new}")]
-	FilesizeChanged { old: u64, new: u64 },
-	/// 取得タスクが異常終了した。
-	#[error("取得タスクが異常終了しました: {0}")]
-	Task(String),
-	/// 全長が 0。再生するものが無い (解決結果の不備)。
-	#[error("ストリームの全長が 0 です")]
-	Empty,
-	/// 曲を止めたため取得を取り消した。失敗として記録しない。
-	#[error("取得を取り消しました")]
-	Cancelled,
-	/// PipeInput の子 (yt-dlp) が途中で失敗した (異常終了、標準出力の読み取りの失敗)。
-	#[error("yt-dlp が失敗しました: {0}")]
-	Pipe(String),
-	/// HLS の入力で、一覧の取り直しの失敗、許可の外の URL、断片の応答の形の崩れ。文言に URL を含まない。
-	#[error("HLS の取得に失敗しました: {0}")]
-	Hls(#[source] HlsError),
-	/// HLS の入力で、取り直した一覧の断片の数か長さ (`EXTINF`) が目録と違う。バイト位置が使えない。
-	#[error("取り直した一覧の断片が目録と違います")]
-	PlaylistChanged,
-	/// HLS の入力で、断片の全長 (`Content-Range` の全長) が目録と違う。バイト位置が使えない。
-	#[error("断片 {segment} の全長が変わりました: {old} -> {new}")]
-	SegmentLengthChanged { segment: usize, old: u64, new: u64 },
-}
-
-impl ChunkError {
-	/// reqwest のエラーから URL を除いて作る。URL には署名とクライアントの IP が入るため。
-	///
-	/// # 例
-	/// `let error = ChunkError::request(e);`
-	pub(crate) fn request(error: reqwest::Error) -> Self {
-		Self::Request(error.without_url().to_string())
-	}
-
-	/// 待てば直りうる一時的な失敗か。再試行するかの判定に使う。
-	///
-	/// - true: 送信・受信の失敗 (`Request`)、時間切れ (`Timeout`)、5xx と 429 の状態コード
-	/// - false: 恒久的な 4xx (404、410、416 など)、長さの不一致、取り直しの失敗、全長の変化、取り消しなど
-	/// - 403 (`Forbidden`) は false。URL の取り直しで直すため、再試行とは別に扱う
-	///
-	/// # 戻り値
-	/// 一時的なら true
-	///
-	/// # 例
-	/// `if !error.is_transient() { return Err(error); }`
-	pub fn is_transient(&self) -> bool {
-		match self {
-			Self::Request(_) | Self::Timeout => true,
-			Self::Status(code) => StatusCode::from_u16(*code)
-				.is_ok_and(|s| s.is_server_error() || s == StatusCode::TOO_MANY_REQUESTS),
-			_ => false,
-		}
-	}
-
-	/// 取得をやり直せば直りうるか。失敗した先読みを読み手が取り直すかの判定に使う。
-	///
-	/// - 一時的な失敗 (`is_transient`) と、URL の取り直しで直る 403
-	///
-	/// # 戻り値
-	/// やり直す価値があれば true
-	///
-	/// # 例
-	/// `Err(error) if prefetch && error.is_recoverable() => { /* 取り直す */ }`
-	pub fn is_recoverable(&self) -> bool {
-		self.is_transient() || matches!(self, Self::Forbidden)
-	}
-}
-
-/// 入力の取得の取り消し。`ChunkedRequest` とそのストリームの取得タスクで共有する。
-///
-/// - `cancel` の後、進行中の取得・`available_at` の待ち・URL の取り直しは `ChunkError::Cancelled` で終わり、
-///   以後の読み取りも同じエラーを返す。取り消しは戻せない
-/// - 曲を止める・捨てるときにバックエンドが立てる
-///
-/// 呼び出し方:
-/// ```ignore
-/// let cancel = request.cancel_handle();
-/// // 曲を止めるとき
-/// cancel.cancel();
-/// ```
-#[derive(Clone)]
-pub struct ChunkCancel(Arc<watch::Sender<bool>>);
-
-impl ChunkCancel {
-	/// 取り消していない状態で作る。
-	///
-	/// # 例
-	/// `let cancel = ChunkCancel::new();`
-	pub(crate) fn new() -> Self {
-		let (tx, _rx) = watch::channel(false);
-		Self(Arc::new(tx))
-	}
-
-	/// 取り消す。何度呼んでもよい。
-	///
-	/// # 例
-	/// `cancel.cancel();`
-	pub fn cancel(&self) {
-		self.0.send_replace(true);
-	}
-
-	/// 取り消したか。
-	///
-	/// # 例
-	/// `if cancel.is_cancelled() { return; }`
-	pub fn is_cancelled(&self) -> bool {
-		*self.0.borrow()
-	}
-
-	/// 取り消されるまで待つ。取り消し済みならすぐに返る。
-	///
-	/// # 例
-	/// `tokio::select! { _ = cancel.cancelled() => {}, _ = work => {} }`
-	pub(crate) async fn cancelled(&self) {
-		let mut rx = self.0.subscribe();
-		// 送り手は self が持つため閉じない。閉じたときも待ち続けずに返る
-		let _ = rx.wait_for(|cancelled| *cancelled).await;
-	}
-}
-
-/// 入力の失敗の記録。`ChunkedRequest` とそこから作ったストリームで共有する。
-///
-/// - `AsyncAdapterStream` 経由では読み取りのエラーがトラックの終端に見えるため、
-///   トラックが終わったときにこれを見て、自然な終端か失敗かを判別する
-/// - 最後に起きた失敗だけを持つ
-///
-/// 呼び出し方:
-/// ```ignore
-/// let failure = request.failure();
-/// // トラックの終了時
-/// if let Some(error) = failure.get() { /* 現在位置から再開 */ }
-/// ```
-#[derive(Clone, Default)]
-pub struct ChunkFailure(Arc<ArcSwapOption<ChunkError>>);
-
-impl ChunkFailure {
-	/// 記録された失敗を返す。
-	///
-	/// # 戻り値
-	/// 失敗していなければ None
-	///
-	/// # 例
-	/// `let failed = failure.get().is_some();`
-	pub fn get(&self) -> Option<Arc<ChunkError>> {
-		self.0.load_full()
-	}
-
-	/// 失敗を記録する。読み取りがエラーで終わるときに呼ぶ。
-	///
-	/// # 例
-	/// `failure.record(error.clone());`
-	pub(crate) fn record(&self, error: ChunkError) {
-		self.0.store(Some(Arc::new(error)));
-	}
-
-	/// 試験から失敗を記録する。本番のコードからは呼ばない。
-	///
-	/// # 例
-	/// `failure.record_for_test(ChunkError::Forbidden);`
-	#[doc(hidden)]
-	pub fn record_for_test(&self, error: ChunkError) {
-		self.record(error);
-	}
-}
-
 /// 取得先。取り直すたびに丸ごと差し替える。
 struct Source {
 	url: String,
@@ -417,21 +121,9 @@ impl Source {
 	/// # 例
 	/// `let source = Source::from_stream(&stream);`
 	fn from_stream(stream: &ResolvedStream) -> Self {
-		let mut headers = HeaderMap::new();
-		for (name, value) in &stream.http_headers {
-			match (
-				HeaderName::from_bytes(name.as_bytes()),
-				HeaderValue::from_str(value),
-			) {
-				(Ok(name), Ok(value)) => {
-					headers.insert(name, value);
-				}
-				_ => tracing::warn!(header = %name, "不正なヘッダーを捨てました"),
-			}
-		}
 		Self {
 			url: stream.url.clone(),
-			headers,
+			headers: header_map(&stream.http_headers),
 			expires_at: stream.expires_at,
 		}
 	}
@@ -453,8 +145,8 @@ struct Fetcher {
 	filesize: u64,
 	refresher: Arc<dyn UrlRefresher>,
 	config: ChunkConfig,
-	/// 期限前の取り直しを次に試みてよい時刻 (UNIX 秒)
-	next_expiry_check: AtomicI64,
+	/// 期限前の取り直しを `expiry_recheck_interval` に 1 回ずつ許す門
+	expiry: ExpiryGate,
 	/// これより前は取得を始めない時刻 (UNIX ミリ秒)。0 以下は待たない。`available_at` を上限で抑えた値
 	ready_at_ms: AtomicI64,
 	/// 期限前の取り直しで得た、まだ使えない取得先
@@ -502,28 +194,11 @@ impl Fetcher {
 		if self.pending_source.load().is_some() {
 			return None;
 		}
-		let expires_at = self.source.load().expires_at?;
-		let margin = i64::try_from(self.config.refresh_margin.as_secs()).unwrap_or(i64::MAX);
-		let now = now_secs();
-		if now.saturating_add(margin) < expires_at {
-			return None;
-		}
-		let next = self.next_expiry_check.load(Ordering::Relaxed);
-		if now < next {
-			return None;
-		}
-		let interval =
-			i64::try_from(self.config.expiry_recheck_interval.as_secs()).unwrap_or(i64::MAX);
-		// 先読みと並んで呼ばれても 1 回だけ取り直す
-		self.next_expiry_check
-			.compare_exchange(
-				next,
-				now.saturating_add(interval),
-				Ordering::Relaxed,
-				Ordering::Relaxed,
-			)
-			.ok()?;
-		Some(expires_at)
+		self.expiry.due(
+			self.source.load().expires_at,
+			self.config.refresh_margin,
+			self.config.expiry_recheck_interval,
+		)
 	}
 
 	/// URL を取り直して差し替える。
@@ -637,10 +312,12 @@ impl Fetcher {
 	/// - `end`: 終了バイト (終端を含まない)。`start < end` であること
 	///
 	/// - 206 だけを受け付ける。200 は範囲がファイル全体のときだけ受け付ける
+	/// - 206 では `Content-Range` の開始・終了が要求と同じで、全長が分かればそれが `filesize` と同じことを確かめる
+	///   (位置の違う範囲を返す配信元から、壊れた音を流さないため)
 	/// - 本文を読む前に `Content-Length` を確かめ、読む量も要求の範囲までに抑える
 	///
 	/// # エラー
-	/// `Forbidden`、`Status`、`Request`、`Timeout`、`Length`
+	/// `Forbidden`、`Status`、`Request`、`Timeout`、`Length`、`ContentRange`
 	async fn fetch_once(&self, start: u64, end: u64) -> Result<Bytes, ChunkError> {
 		let source = self.source.load_full();
 		let request = self
@@ -651,38 +328,17 @@ impl Fetcher {
 		let expected = end - start;
 		let whole_file = start == 0 && end == self.filesize;
 		timeout(self.config.fetch_timeout, async {
-			let mut response = request.send().await.map_err(ChunkError::request)?;
+			let response = request.send().await.map_err(ChunkError::request)?;
 			let status = response.status();
 			if status == StatusCode::FORBIDDEN {
 				return Err(ChunkError::Forbidden);
 			}
-			if status != StatusCode::PARTIAL_CONTENT && !(status == StatusCode::OK && whole_file) {
+			if status == StatusCode::PARTIAL_CONTENT {
+				check_content_range(response.headers(), start, end, self.filesize)?;
+			} else if !(status == StatusCode::OK && whole_file) {
 				return Err(ChunkError::Status(status.as_u16()));
 			}
-			if let Some(length) = response.content_length() {
-				if length != expected {
-					return Err(ChunkError::Length {
-						got: length,
-						expected,
-					});
-				}
-			}
-			// 範囲の大きさで確保する (expected は chunk_size 以下)
-			let mut data = BytesMut::with_capacity(usize::try_from(expected).unwrap_or(0));
-			while let Some(part) = response.chunk().await.map_err(ChunkError::request)? {
-				let got = (data.len() + part.len()) as u64;
-				if got > expected {
-					return Err(ChunkError::Length { got, expected });
-				}
-				data.extend_from_slice(&part);
-			}
-			if data.len() as u64 != expected {
-				return Err(ChunkError::Length {
-					got: data.len() as u64,
-					expected,
-				});
-			}
-			Ok(data.freeze())
+			read_exact_body(response, expected).await
 		})
 		.await
 		.map_err(|_| ChunkError::Timeout)?
@@ -787,6 +443,41 @@ impl Fetcher {
 		}
 		Err(last_error)
 	}
+}
+
+/// 206 の応答の `Content-Range` が要求の範囲と合うかを確かめる。
+///
+/// - 開始と終了 (含む) が要求と同じであること。全長は `*` (不明) なら確かめず、数なら `filesize` と同じであること
+///
+/// # 引数
+/// - `headers`: 応答のヘッダー
+/// - `start`: 要求の開始バイト
+/// - `end`: 要求の終了バイト (含まない)。`start < end` であること
+/// - `filesize`: 解決結果の全長
+///
+/// # エラー
+/// `ContentRange`。理由は `"missing"` (無い・読めない)、`"range"` (開始か終了が違う)、`"total"` (全長が違う)
+///
+/// # 例
+/// `check_content_range(response.headers(), 0, 1024, filesize)?;`
+fn check_content_range(
+	headers: &HeaderMap,
+	start: u64,
+	end: u64,
+	filesize: u64,
+) -> Result<(), ChunkError> {
+	let (range_start, range_end, total) = headers
+		.get(CONTENT_RANGE)
+		.and_then(|value| value.to_str().ok())
+		.and_then(parse_content_range)
+		.ok_or(ChunkError::ContentRange("missing"))?;
+	if range_start != start || range_end.saturating_add(1) != end {
+		return Err(ChunkError::ContentRange("range"));
+	}
+	if total.is_some_and(|total| total != filesize) {
+		return Err(ChunkError::ContentRange("total"));
+	}
+	Ok(())
 }
 
 /// 取得中のチャンク。
@@ -1049,6 +740,7 @@ impl ChunkedRequest {
 		config: ChunkConfig,
 	) -> Self {
 		let config_wait_max = config.available_wait_max;
+		let activity = ReadActivity::labeled(stream.key.log_label());
 		let fetcher = Fetcher {
 			client,
 			source: ArcSwap::from_pointee(Source::from_stream(&stream)),
@@ -1057,7 +749,7 @@ impl ChunkedRequest {
 			filesize: stream.filesize,
 			refresher,
 			config,
-			next_expiry_check: AtomicI64::new(i64::MIN),
+			expiry: ExpiryGate::new(),
 			ready_at_ms: AtomicI64::new(ready_at_ms(stream.available_at, config_wait_max)),
 			pending_source: ArcSwapOption::empty(),
 			failure: ChunkFailure::default(),
@@ -1065,7 +757,7 @@ impl ChunkedRequest {
 		};
 		Self {
 			fetcher: Arc::new(fetcher),
-			activity: ReadActivity::new(),
+			activity,
 		}
 	}
 

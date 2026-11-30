@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 use crate::domain::ResolveErrorCode;
 use crate::platform::job::Job;
 use crate::platform::CREATE_NO_WINDOW;
-use crate::resolver::protocol::{parse_response, WorkerRequest, WorkerResponse};
+use crate::resolver::protocol::{parse_response_bytes, WorkerRequest, WorkerResponse};
 
 /// 強制終了の後、プロセスの回収を待つ上限。Job で落としているため通常はすぐ終わる。
 const KILL_WAIT: Duration = Duration::from_secs(5);
@@ -207,10 +207,9 @@ impl WorkerProcess {
 				CallError::Died
 			});
 		}
-		let response =
-			std::str::from_utf8(&raw).map_err(|error| CallError::Protocol(error.to_string()))?;
-		let parsed = parse_response(response.trim_end())
-			.map_err(|error| CallError::Protocol(error.to_string()))?;
+		// 末尾の改行は JSON の空白として読み飛ばされる
+		let parsed =
+			parse_response_bytes(&raw).map_err(|error| CallError::Protocol(error.to_string()))?;
 		match parsed {
 			WorkerResponse::Success {
 				id: Some(answered),

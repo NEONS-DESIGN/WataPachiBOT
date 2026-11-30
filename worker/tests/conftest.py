@@ -102,6 +102,15 @@ def install_fake_yt_dlp(monkeypatch: pytest.MonkeyPatch, *, internals: bool = Tr
 			"""Returns: 常に False"""
 			return False
 
+		def _configuration_arg(self, key: str, default: list[str]) -> list[str]:
+			"""Returns: extractor_args の代わりに、属性 args の値 (無ければ default)"""
+			return getattr(self, "args", {}).get(key, default)
+
+		def _download_player_url(self, video_id: str, fatal: bool = False) -> str | None:
+			"""Returns: 属性 player_url の値 (既定は固定の URL)。呼ぶたびに downloads を 1 つ増やす"""
+			self.downloads = getattr(self, "downloads", 0) + 1
+			return getattr(self, "player_url", "https://www.youtube.com/s/player/abcd1234/base.js")
+
 	class EJSBaseJCP:
 		"""EJSBaseJCP の代用"""
 

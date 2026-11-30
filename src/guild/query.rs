@@ -11,20 +11,10 @@ use url::Url;
 
 use crate::domain::{
 	is_soundcloud_api_segments, is_soundcloud_name, is_soundcloud_private_segment,
-	is_soundcloud_track_segments, is_video_id, soundcloud_path_segments, TrackKey,
+	is_soundcloud_track_segments, is_video_id, is_youtube_host, soundcloud_path_segments, TrackKey,
 	SOUNDCLOUD_API_HOST, SOUNDCLOUD_HOST, SOUNDCLOUD_RESERVED, SOUNDCLOUD_SECRET_QUERY,
-	SOUNDCLOUD_SHORT_HOST,
+	SOUNDCLOUD_SHORT_HOST, YOUTUBE_HOSTS, YOUTUBE_SHORT_HOST as SHORT_HOST,
 };
-
-/// 動画とプレイリストの URL を受け付ける YouTube のホスト (小文字)。
-const YOUTUBE_HOSTS: &[&str] = &[
-	"youtube.com",
-	"www.youtube.com",
-	"m.youtube.com",
-	"music.youtube.com",
-];
-/// 短縮 URL のホスト。パスの先頭が動画 ID。
-const SHORT_HOST: &str = "youtu.be";
 /// URL として扱う接頭辞 (小文字で比べる)。
 const URL_SCHEMES: &[&str] = &["http://", "https://"];
 /// 接頭辞の無い URL に補う接頭辞。
@@ -179,17 +169,6 @@ fn classify_url(url: &Url) -> Query {
 		return video(id);
 	}
 	Query::Unsupported
-}
-
-/// YouTube のホストか (短縮 URL のホストを含む)。
-///
-/// # 引数
-/// - `host`: 小文字にしたホスト名
-///
-/// # 戻り値
-/// YouTube のホストなら true
-fn is_youtube_host(host: &str) -> bool {
-	host == SHORT_HOST || YOUTUBE_HOSTS.contains(&host)
 }
 
 /// SoundCloud のページのホスト (`soundcloud.com`、`www.`、`m.`) か。

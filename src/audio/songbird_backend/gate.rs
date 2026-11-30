@@ -113,6 +113,18 @@ impl TrackGate {
 		Some(AudioEvent::TrackStarted { track: self.track })
 	}
 
+	/// 入力の失敗の記録が確定するまで非同期に待つ (`ChunkFailure::wait_settled`)。記録が無ければすぐ返る。
+	///
+	/// - 曲の終わりのイベントのハンドラが、`finish` の前に呼ぶ (PipeInput の子の終了コードを見てから判定する)
+	///
+	/// # 例
+	/// `gate.wait_failure_settled().await; let event = gate.finish(None);`
+	pub async fn wait_failure_settled(&self) {
+		if let Some(failure) = &self.failure {
+			failure.wait_settled().await;
+		}
+	}
+
 	/// 終わりのイベントを返す。2 回目以降は None。
 	///
 	/// # 引数
@@ -141,6 +153,7 @@ impl TrackGate {
 	/// 位置の問い合わせで、曲が終わっている (Songbird の状態が `Stop`・`End`・`Errored`、または曲がもう無い) のを見た。
 	///
 	/// - 1 回目は覚えるだけで None (終わりのイベントがハンドラへ向かっている途中のことがあるため)
+	/// - 入力の失敗の記録が確定の途中 (`ChunkFailure::is_settling`) なら、数えずに None
 	/// - 2 回目 (次の問い合わせ) でもまだ終わりを通していなければ、`finish` と同じ終わりのイベントを返す。
 	///   ハンドラが後から終わりを受けても、門が 2 回目を捨てる
 	///
@@ -153,6 +166,10 @@ impl TrackGate {
 	/// # 例
 	/// `if let Some(event) = gate.observe_done(None) { sink.emit(event); }`
 	pub fn observe_done(&self, play_error: Option<&str>) -> Option<AudioEvent> {
+		// 入力の失敗の記録が確定する前は判定しない (次の問い合わせで見直す。ここでは待たない)
+		if self.failure.as_ref().is_some_and(ChunkFailure::is_settling) {
+			return None;
+		}
 		if self.finished.load(Ordering::SeqCst) || !self.done_seen.swap(true, Ordering::SeqCst) {
 			return None;
 		}

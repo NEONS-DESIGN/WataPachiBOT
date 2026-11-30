@@ -21,7 +21,7 @@ use symphonia::core::meta::MetadataOptions;
 use url::Url;
 use watapachi_bot::audio::hls::{
 	build_index, fetch_playlist, parse_fragment, parse_init, parse_playlist, remux_head,
-	FragmentError, HlsError, HostPolicy, InitInfo,
+	FragmentError, FragmentInfo, HlsError, HostPolicy, InitInfo,
 };
 use watapachi_bot::config::SoundCloudConfig;
 use watapachi_bot::domain::{ResolveError, ResolveErrorCode};
@@ -889,4 +889,111 @@ async fn debug_output_hides_signed_queries() {
 		assert!(text.contains("/seg000.m4s?…"), "{text}");
 	}
 	assert!(format!("{index:?}").contains("head_len"));
+}
+
+/// 全断片のサンプルの数の合計の上限 (本体の `MAX_TOTAL_SAMPLES` と同じ値)。
+const MAX_TOTAL_SAMPLES: usize = 4_000_000;
+/// 合計の上限を超えたときの理由。
+const TOO_MANY_TOTAL_SAMPLES: &str = "too many samples";
+/// 合計の試験の 1 断片のサンプルの数 (断片ごとの上限 100,000 の内側)。
+const SAMPLES_PER_BIG_FRAGMENT: u32 = 99_999;
+
+/// 最後の試験の断片を、大きさ 1 のサンプルを `count` 個持つ断片に作り直す。
+///
+/// - `trun` のサンプルの数と、`tfhd` の既定の大きさ (16 バイト目からの長さの次の欄) を書き換え、
+///   `mdat` の中身を `count` バイトにする。`moof` の大きさは変わらないため `data_offset` はそのまま
+fn fragment_with_samples(count: u32) -> Vec<u8> {
+	let original = fixture_file("seg015.m4s");
+	let mut nodes = parse_nodes(&original);
+	edit_leaves(&mut nodes, b"trun", &|bytes| put_u32(bytes, 12, count));
+	edit_leaves(&mut nodes, b"tfhd", &|bytes| put_u32(bytes, 20, 1));
+	let mdat = top_position(&nodes, b"mdat");
+	let mut bytes = (count + 8).to_be_bytes().to_vec();
+	bytes.extend_from_slice(b"mdat");
+	bytes.resize(8 + count as usize, 0);
+	nodes[mdat] = Node::Leaf(bytes);
+	serialize(&nodes)
+}
+
+/// 初期化の断片と、同じ大きな断片を `segments` 回並べた一覧を置いた場所を作る。
+fn big_fixture_dir(segments: usize) -> tempfile::TempDir {
+	let dir = tempfile::tempdir().unwrap();
+	std::fs::copy(fixture_dir().join("init.mp4"), dir.path().join("init.mp4")).unwrap();
+	std::fs::write(
+		dir.path().join("big.m4s"),
+		fragment_with_samples(SAMPLES_PER_BIG_FRAGMENT),
+	)
+	.unwrap();
+	let original = String::from_utf8(fixture_file("playlist.m3u8")).unwrap();
+	let mut playlist: String = original
+		.lines()
+		.take_while(|line| !line.starts_with("#EXTINF"))
+		.map(|line| {
+			format!(
+				"{line}
+"
+			)
+		})
+		.collect();
+	for _ in 0..segments {
+		playlist.push_str(
+			"#EXTINF:2.000000,
+big.m4s
+",
+		);
+	}
+	playlist.push_str(
+		"#EXT-X-ENDLIST
+",
+	);
+	std::fs::write(dir.path().join("playlist.m3u8"), playlist).unwrap();
+	dir
+}
+
+/// 全断片のサンプルの数の合計が上限を超える一覧は、目録を作らずに `UnexpectedShape` で断ること。
+///
+/// - 断片ごとの上限の内側の断片でも、数が多いと表が大きくなるため合計でも抑える
+/// - `UnexpectedShape` は予備の入力 (PipeInput) へ回す合図
+#[tokio::test]
+async fn total_sample_count_over_cap_is_rejected() {
+	let big = fragment_with_samples(SAMPLES_PER_BIG_FRAGMENT);
+	let info = parse_fragment(&big, &fixture_init()).unwrap();
+	assert_eq!(info.sample_sizes.len(), SAMPLES_PER_BIG_FRAGMENT as usize);
+	let per = SAMPLES_PER_BIG_FRAGMENT as usize;
+	let under = MAX_TOTAL_SAMPLES / per;
+	assert!(under * per <= MAX_TOTAL_SAMPLES && (under + 1) * per > MAX_TOTAL_SAMPLES);
+
+	let dir = big_fixture_dir(under);
+	let server = HlsServer::start_fixture(&dir.path().to_string_lossy(), None).await;
+	let index = build_index(&client(), server.playlist(), &config(4096, 16))
+		.await
+		.expect("上限の内側の合計なら目録を作る");
+	assert_eq!(index.segments().len(), under);
+
+	let dir = big_fixture_dir(under + 1);
+	let server = HlsServer::start_fixture(&dir.path().to_string_lossy(), None).await;
+	let result = build_index(&client(), server.playlist(), &config(4096, 16)).await;
+	assert_eq!(
+		result,
+		Err(HlsError::UnexpectedShape(TOO_MANY_TOTAL_SAMPLES))
+	);
+	let error = result.unwrap_err();
+	assert!(error.to_resolve_error().is_none(), "予備の入力へ回らない");
+}
+
+/// `remux_head` も、確保の前にサンプルの数の合計を確かめること。
+#[test]
+fn remux_head_rejects_total_sample_count_over_cap() {
+	let per = SAMPLES_PER_BIG_FRAGMENT as usize;
+	let fragment = FragmentInfo {
+		payload_start: 0,
+		payload_len: per as u64,
+		sample_sizes: vec![1; per],
+		sample_durations: vec![1024; per],
+	};
+	let fragments = vec![fragment; MAX_TOTAL_SAMPLES / per + 1];
+	assert_eq!(
+		remux_head(&fixture_init(), &fragments),
+		Err(HlsError::UnexpectedShape(TOO_MANY_TOTAL_SAMPLES))
+	);
 }

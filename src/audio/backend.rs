@@ -145,6 +145,20 @@ pub trait AudioBackend: Send + Sync {
 		channel: ChannelId,
 		events: mpsc::Sender<GuildMessage>,
 	) -> Result<Box<dyn VoiceSession>, AudioError>;
+
+	/// 接続を待つ間に、解決結果の取得先への接続を温める。待たずに返し、失敗は捨てる。
+	///
+	/// - 接続の完了の後の最初の取得で、TLS の接続の確立を待たないようにするためのもの
+	/// - 既定は何もしない (試験用の偽実装など)
+	///
+	/// # 引数
+	/// - `stream`: すぐ再生する曲の解決結果
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// self.deps.audio.warm_up(&stream);
+	/// ```
+	fn warm_up(&self, _stream: &ResolvedStream) {}
 }
 
 /// 接続済みの音声セッション。1 サーバーにつき 1 つで、アクターだけが操作する。

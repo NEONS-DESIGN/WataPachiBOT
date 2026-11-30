@@ -18,7 +18,7 @@ def test_missing_internal_api_returns_false_and_does_not_raise(monkeypatch, deno
 	install_fake_yt_dlp(monkeypatch, internals=False)
 	config = speedups.SpeedupConfig(cookies="firefox", premium="yes")
 	applied = speedups.apply(config)
-	assert applied == {"player_cache": False, "premium_pin": False, "resident_jsc": False}
+	assert applied == {"player_cache": False, "premium_pin": False, "player_url_memory": False, "resident_jsc": False}
 	# 固定に失敗したら initial_data を省かない (省くと Premium の高音質を選ばなくなる)
 	args = speedups.stream_options(config, applied)["extractor_args"]["youtube"]
 	assert "initial_data" not in args["player_skip"]
@@ -44,7 +44,7 @@ def test_each_speedup_failure_is_independent(monkeypatch, deno_on_path, tmp_path
 	monkeypatch.setattr(sys.modules["yt_dlp.extractor.youtube.jsc._builtin.ejs"], "EJSBaseJCP", BrokenEJSBaseJCP)
 	applied = speedups.apply(speedups.SpeedupConfig(cookies="firefox", premium="yes"))
 	# プレイヤーキャッシュの例外と常駐 Deno の import の失敗が、Premium の固定を止めない
-	assert applied == {"player_cache": False, "premium_pin": True, "resident_jsc": False}
+	assert applied == {"player_cache": False, "premium_pin": True, "player_url_memory": True, "resident_jsc": False}
 	assert fake.YoutubeIE(is_authenticated=True)._is_premium_subscriber(None) is True
 
 	# 起動時の準備も個別に失敗する。接続の失敗が古いプレイヤーキャッシュの掃除を止めない
@@ -117,3 +117,42 @@ def test_cookie_dependent_client_is_used_only_with_cookies(monkeypatch, deno_on_
 	applied = speedups.apply(config)
 	# web_music と player_skip はログイン Cookie が前提のため、Cookie が無ければ何も足さない
 	assert speedups.stream_options(config, applied) == {}
+
+
+def test_connection_targets_warm_searcher_right_after_stream() -> None:
+	"""検索用は解決用の次に温める。www のホストだけを温め、渡さなければ並びに入れない"""
+	stream, flat, searcher, pinned = object(), object(), object(), object()
+	targets = speedups.connection_targets(stream, flat, True, [pinned], searcher)
+	assert [ydl for ydl, _ in targets] == [stream, searcher, flat, pinned]
+	assert targets[1][1] == (speedups.WARMUP_URL,)
+	assert [ydl for ydl, _ in speedups.connection_targets(stream, flat, False)] == [stream, flat]
+
+
+def test_player_url_is_remembered_until_ttl_or_forget(monkeypatch, deno_on_path):
+	"""プレイヤーの URL は期限まで覚え、取得の失敗 (None) は覚えない。設定の違いは別に覚え、forget で捨てる"""
+	fake = install_fake_yt_dlp(monkeypatch)
+	clock = [0.0]
+	monkeypatch.setattr(speedups, "PLAYER_URLS", speedups.PlayerUrlMemory(10.0, clock=lambda: clock[0]))
+	assert speedups.apply(speedups.SpeedupConfig(cookies=None, premium="auto"))["player_url_memory"] is True
+	ie = fake.YoutubeIE(True)
+	first = fake.YoutubeIE._download_player_url(ie, "v1")
+	assert fake.YoutubeIE._download_player_url(ie, "v2", fatal=True) == first
+	assert ie.downloads == 1
+	# 設定 (player_js_variant) の違うインスタンスは別に取る
+	other = fake.YoutubeIE(True)
+	other.args = {"player_js_variant": ["tv"]}
+	fake.YoutubeIE._download_player_url(other, "v1")
+	assert other.downloads == 1
+	clock[0] += 10.0
+	fake.YoutubeIE._download_player_url(ie, "v3")
+	assert ie.downloads == 2
+	speedups.forget_player_url()
+	fake.YoutubeIE._download_player_url(ie, "v4")
+	assert ie.downloads == 3
+	# None (取得の失敗) は覚えない
+	failed = fake.YoutubeIE(True)
+	failed.player_url = None
+	failed.args = {"player_js_version": ["x"]}
+	assert fake.YoutubeIE._download_player_url(failed, "v1") is None
+	assert fake.YoutubeIE._download_player_url(failed, "v1") is None
+	assert failed.downloads == 2

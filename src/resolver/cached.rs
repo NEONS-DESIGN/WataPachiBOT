@@ -283,7 +283,7 @@ fn as_integer(value: &Value) -> Option<i64> {
 	(f.is_finite() && f.fract() == 0.0 && f.abs() <= MAX_EXACT_FLOAT_INT).then_some(f as i64)
 }
 
-/// 任意の文字列の項目を読む。
+/// 任意の文字列の項目を借りて読む。連想配列は変えない。
 ///
 /// # 引数
 /// - `map`: 応答の連想配列
@@ -296,16 +296,40 @@ fn as_integer(value: &Value) -> Option<i64> {
 /// 文字列でない値なら `malformed` (`Internal`)
 ///
 /// # 例
-/// `let title = opt_string(map, "title")?;`
-fn opt_string(map: &Map<String, Value>, key: &str) -> Result<Option<String>, ResolveError> {
+/// `let url = opt_str(&map, "url")?;`
+fn opt_str<'a>(map: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, ResolveError> {
 	match map.get(key) {
 		None | Some(Value::Null) => Ok(None),
-		Some(Value::String(text)) => Ok(Some(text.clone())),
+		Some(Value::String(text)) => Ok(Some(text)),
 		Some(_) => Err(malformed(format!("{key} が文字列ではありません"))),
 	}
 }
 
-/// 表示にだけ使う文字列の項目を読む。型が違っても解決を失敗にしない。
+/// 任意の文字列の項目を取り出す。複製を避けるため、項目は連想配列から除く。
+///
+/// - 同じ項目を後で読み直さないこと (取り出した後は無いものとして見える)
+///
+/// # 引数
+/// - `map`: 応答の連想配列
+/// - `key`: 項目名
+///
+/// # 戻り値
+/// 文字列。項目が無い、または null なら `None`
+///
+/// # エラー
+/// 文字列でない値なら `malformed` (`Internal`)
+///
+/// # 例
+/// `let title = take_string(&mut map, "title")?;`
+fn take_string(map: &mut Map<String, Value>, key: &str) -> Result<Option<String>, ResolveError> {
+	match map.remove(key) {
+		None | Some(Value::Null) => Ok(None),
+		Some(Value::String(text)) => Ok(Some(text)),
+		Some(_) => Err(malformed(format!("{key} が文字列ではありません"))),
+	}
+}
+
+/// 表示にだけ使う文字列の項目を取り出す。型が違っても解決を失敗にしない。項目は連想配列から除く。
 ///
 /// - 文字列でない値 (数、連想配列など) は無いものとして扱い、debug に残す
 ///
@@ -317,11 +341,11 @@ fn opt_string(map: &Map<String, Value>, key: &str) -> Result<Option<String>, Res
 /// 文字列。項目が無い、null、または文字列でなければ `None`
 ///
 /// # 例
-/// `let thumbnail = lenient_string(map, "thumbnail");`
-fn lenient_string(map: &Map<String, Value>, key: &str) -> Option<String> {
-	match map.get(key) {
+/// `let thumbnail = take_lenient_string(&mut map, "thumbnail");`
+fn take_lenient_string(map: &mut Map<String, Value>, key: &str) -> Option<String> {
+	match map.remove(key) {
 		None | Some(Value::Null) => None,
-		Some(Value::String(text)) => Some(text.clone()),
+		Some(Value::String(text)) => Some(text),
 		Some(_) => {
 			tracing::debug!(key, "文字列でない項目を無視します");
 			None
@@ -329,7 +353,7 @@ fn lenient_string(map: &Map<String, Value>, key: &str) -> Option<String> {
 	}
 }
 
-/// 必須の文字列の項目を読む。空文字列は無いものとして扱う。
+/// 必須の文字列の項目を取り出す。空文字列は無いものとして扱う。項目は連想配列から除く。
 ///
 /// # 引数
 /// - `map`: 応答の連想配列
@@ -342,9 +366,9 @@ fn lenient_string(map: &Map<String, Value>, key: &str) -> Option<String> {
 /// 無い、null、空、文字列でない値なら `malformed` (`Internal`)
 ///
 /// # 例
-/// `let url = required_string(map, "url")?;`
-fn required_string(map: &Map<String, Value>, key: &str) -> Result<String, ResolveError> {
-	opt_string(map, key)?
+/// `let url = take_required_string(&mut map, "url")?;`
+fn take_required_string(map: &mut Map<String, Value>, key: &str) -> Result<String, ResolveError> {
+	take_string(map, key)?
 		.filter(|text| !text.is_empty())
 		.ok_or_else(|| malformed(format!("{key} がありません")))
 }
@@ -402,9 +426,10 @@ fn opt_secs(map: &Map<String, Value>, key: &str) -> Result<Option<u32>, ResolveE
 ///
 /// - `url` と `title` は必須。ライブ以外は `protocol` と `format_id` も必須
 /// - 型が違う項目はエラー。null と欠落は同じ扱い
+/// - 文字列は複製せずに応答から取り出す (ストリームの URL と HTTP ヘッダーは長い)
 ///
 /// # 引数
-/// - `value`: ワーカーの成功応答の `result`
+/// - `value`: ワーカーの成功応答の `result`。消費する
 ///
 /// # 戻り値
 /// 解釈した結果 (全長の補完前)。`filesize` が 0 以下なら `None`
@@ -413,22 +438,22 @@ fn opt_secs(map: &Map<String, Value>, key: &str) -> Result<Option<u32>, ResolveE
 /// 連想配列でない、必須項目の欠落、型の違いは `malformed` (`Internal`)
 ///
 /// # 例
-/// `let parsed = parse_stream(&value)?;`
-fn parse_stream(value: &Value) -> Result<ParsedStream, ResolveError> {
-	let map = value
-		.as_object()
-		.ok_or_else(|| malformed("resolve の result が連想配列ではありません"))?;
+/// `let parsed = parse_stream(value)?;`
+fn parse_stream(value: Value) -> Result<ParsedStream, ResolveError> {
+	let Value::Object(mut map) = value else {
+		return Err(malformed("resolve の result が連想配列ではありません"));
+	};
 	let is_live = match map.get("is_live") {
 		None | Some(Value::Null) => false,
 		Some(Value::Bool(b)) => *b,
 		Some(_) => return Err(malformed("is_live が真偽値ではありません")),
 	};
-	let http_headers = match map.get("http_headers") {
+	let http_headers = match map.remove("http_headers") {
 		None | Some(Value::Null) => BTreeMap::new(),
 		Some(Value::Object(headers)) => headers
-			.iter()
+			.into_iter()
 			.map(|(k, v)| match v {
-				Value::String(text) => Ok((k.clone(), text.clone())),
+				Value::String(text) => Ok((k, text)),
 				_ => Err(malformed("http_headers の値が文字列ではありません")),
 			})
 			.collect::<Result<_, _>>()?,
@@ -436,30 +461,30 @@ fn parse_stream(value: &Value) -> Result<ParsedStream, ResolveError> {
 	};
 	let (protocol, format_id) = if is_live {
 		(
-			opt_string(map, "protocol")?.unwrap_or_default(),
-			opt_string(map, "format_id")?.unwrap_or_default(),
+			take_string(&mut map, "protocol")?.unwrap_or_default(),
+			take_string(&mut map, "format_id")?.unwrap_or_default(),
 		)
 	} else {
 		(
-			required_string(map, "protocol")?,
-			required_string(map, "format_id")?,
+			take_required_string(&mut map, "protocol")?,
+			take_required_string(&mut map, "format_id")?,
 		)
 	};
 	Ok(ParsedStream {
-		title: required_string(map, "title")?,
-		duration_s: opt_secs(map, "duration")?,
-		url: required_string(map, "url")?,
+		title: take_required_string(&mut map, "title")?,
+		duration_s: opt_secs(&map, "duration")?,
+		url: take_required_string(&mut map, "url")?,
 		http_headers,
 		// 0 以下は不明として扱う
-		filesize: opt_integer(map, "filesize")?
+		filesize: opt_integer(&map, "filesize")?
 			.and_then(|n| u64::try_from(n).ok().filter(|n| *n > 0)),
 		format_id,
-		expires_at: opt_integer(map, "expires_at")?,
-		available_at: opt_integer(map, "available_at")?,
+		expires_at: opt_integer(&map, "expires_at")?,
+		available_at: opt_integer(&map, "available_at")?,
 		is_live,
 		protocol,
-		thumbnail: lenient_string(map, "thumbnail"),
-		webpage_url: lenient_string(map, "webpage_url"),
+		thumbnail: take_lenient_string(&mut map, "thumbnail"),
+		webpage_url: take_lenient_string(&mut map, "webpage_url"),
 	})
 }
 
@@ -479,10 +504,10 @@ fn parse_stream(value: &Value) -> Result<ParsedStream, ResolveError> {
 /// # 例
 /// `let key = bandcamp_entry_key(&map)?;`
 fn bandcamp_entry_key(map: &Map<String, Value>) -> Result<Option<TrackKey>, ResolveError> {
-	let Some(text) = opt_string(map, "url")? else {
+	let Some(text) = opt_str(map, "url")? else {
 		return Ok(None);
 	};
-	let Ok(url) = Url::parse(&text) else {
+	let Ok(url) = Url::parse(text) else {
 		return Ok(None);
 	};
 	Ok(normalize_bandcamp_track(&url))
@@ -523,7 +548,7 @@ pub fn provisional_soundcloud_title(key: &TrackKey, loading: &str) -> String {
 /// - SoundCloud の曲 (`url` が `normalize_soundcloud_track` を通る要素) だけ、題名が無くても受け付け、仮の題名で埋める
 ///
 /// # 引数
-/// - `value`: 一覧応答の `entries` の要素
+/// - `value`: 一覧応答の `entries` の要素。消費する
 /// - `loading`: SoundCloud の曲の仮の題名に使う文面
 ///
 /// # 戻り値
@@ -534,28 +559,28 @@ pub fn provisional_soundcloud_title(key: &TrackKey, loading: &str) -> String {
 /// 連想配列でない、`id` が無い、`id` が動画 ID の形でなく `url` も Bandcamp・SoundCloud の曲でない、型が違う項目は `malformed` (`Internal`)
 ///
 /// # 例
-/// `let track = parse_entry(&json!({"id": "abcdefghijk", "title": "A", "duration": 1}), "Loading title")?;`
-fn parse_entry(value: &Value, loading: &str) -> Result<TrackMeta, ResolveError> {
-	let map = value
-		.as_object()
-		.ok_or_else(|| malformed("要素が連想配列ではありません"))?;
-	let id = required_string(map, "id")?;
+/// `let track = parse_entry(json!({"id": "abcdefghijk", "title": "A", "duration": 1}), "Loading title")?;`
+fn parse_entry(value: Value, loading: &str) -> Result<TrackMeta, ResolveError> {
+	let Value::Object(mut map) = value else {
+		return Err(malformed("要素が連想配列ではありません"));
+	};
+	let id = take_required_string(&mut map, "id")?;
 	let (key, provisional) = if is_video_id(&id) {
 		(TrackKey(id.clone()), None)
-	} else if let Some(key) = bandcamp_entry_key(map)? {
+	} else if let Some(key) = bandcamp_entry_key(&map)? {
 		(key, None)
-	} else if let Some(key) = soundcloud_entry_key(map)? {
+	} else if let Some(key) = soundcloud_entry_key(&map)? {
 		let title = provisional_soundcloud_title(&key, loading);
 		(key, Some(title))
 	} else {
 		return Err(malformed(format!("id が動画 ID の形ではありません: {id}")));
 	};
 	Ok(TrackMeta {
-		title: opt_string(map, "title")?
+		title: take_string(&mut map, "title")?
 			.or(provisional)
-			.unwrap_or_else(|| id.clone()),
+			.unwrap_or(id),
 		key,
-		duration_s: opt_secs(map, "duration")?,
+		duration_s: opt_secs(&map, "duration")?,
 		thumbnail: None,
 	})
 }
@@ -574,10 +599,10 @@ fn parse_entry(value: &Value, loading: &str) -> Result<TrackMeta, ResolveError> 
 /// # 例
 /// `let key = soundcloud_entry_key(&map)?;`
 fn soundcloud_entry_key(map: &Map<String, Value>) -> Result<Option<TrackKey>, ResolveError> {
-	let Some(text) = opt_string(map, "url")? else {
+	let Some(text) = opt_str(map, "url")? else {
 		return Ok(None);
 	};
-	let Ok(url) = Url::parse(&text) else {
+	let Ok(url) = Url::parse(text) else {
 		return Ok(None);
 	};
 	Ok(normalize_soundcloud_track(&url))
@@ -614,7 +639,7 @@ impl ParsedList {
 /// - `truncated` は任意の真偽値 (無い、null なら偽)
 ///
 /// # 引数
-/// - `value`: ワーカーの成功応答の `result`
+/// - `value`: ワーカーの成功応答の `result`。消費する
 /// - `loading`: SoundCloud の曲の仮の題名に使う文面
 ///
 /// # 戻り値
@@ -624,20 +649,20 @@ impl ParsedList {
 /// 応答全体の形が違うとき (`malformed`、`Internal`)
 ///
 /// # 例
-/// `let list = parse_list(&value, &self.loading_title)?;`
-fn parse_list(value: &Value, loading: &str) -> Result<ParsedList, ResolveError> {
-	let map = value
-		.as_object()
-		.ok_or_else(|| malformed("一覧の result が連想配列ではありません"))?;
-	let title = opt_string(map, "title")?;
+/// `let list = parse_list(value, &self.loading_title)?;`
+fn parse_list(value: Value, loading: &str) -> Result<ParsedList, ResolveError> {
+	let Value::Object(mut map) = value else {
+		return Err(malformed("一覧の result が連想配列ではありません"));
+	};
+	let title = take_string(&mut map, "title")?;
 	let truncated = match map.get("truncated") {
 		None | Some(Value::Null) => false,
 		Some(Value::Bool(flag)) => *flag,
 		Some(_) => return Err(malformed("truncated が真偽値ではありません")),
 	};
-	let raw = match map.get("entries") {
-		None | Some(Value::Null) => &[][..],
-		Some(Value::Array(items)) => items.as_slice(),
+	let raw = match map.remove("entries") {
+		None | Some(Value::Null) => Vec::new(),
+		Some(Value::Array(items)) => items,
 		Some(_) => return Err(malformed("entries が配列ではありません")),
 	};
 	let mut entries = Vec::with_capacity(raw.len());
@@ -784,7 +809,7 @@ impl CachedResolver {
 				return Err(error);
 			}
 		};
-		let parsed = parse_stream(&value)?;
+		let parsed = parse_stream(value)?;
 		// 全長が要るのは https で配信されるもののみ。ライブと他のプロトコルは PipeInput になる
 		let filesize = match parsed.filesize {
 			Some(size) => size,
@@ -908,7 +933,7 @@ impl Resolver for CachedResolver {
 			limit: SEARCH_LIMIT,
 		};
 		let value = self.client.submit(request, priority).await?;
-		let meta = parse_list(&value, &self.loading_title)?
+		let meta = parse_list(value, &self.loading_title)?
 			.entries
 			.into_iter()
 			.next()
@@ -942,7 +967,7 @@ impl Resolver for CachedResolver {
 			limit,
 		};
 		let value = self.client.submit(request, Priority::Interactive).await?;
-		let list = parse_list(&value, &self.loading_title)?;
+		let list = parse_list(value, &self.loading_title)?;
 		// 捨てた要素がある、またはワーカーが途中までにした一覧は、件数が上限に満たなくても全件とは言えない。
 		// 取得時の上限を保存件数に下げ、これより大きい limit では取り直させる
 		let fetch_limit = if list.incomplete() {

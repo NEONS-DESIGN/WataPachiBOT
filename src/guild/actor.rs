@@ -55,9 +55,6 @@ use crate::ui::embed::track_url;
 use supervise::Supervision;
 use tasks::TaskKind;
 
-/// ChunkedRequest で再生できるストリームの `protocol` の値 (yt-dlp の表記)。他は PipeInput で再生する。
-const CHUNKED_PROTOCOL: &str = "https";
-
 // 操作コマンドの処理。アクターの非公開の状態を直接扱うため、別ファイルにした子のモジュールとして持つ
 #[path = "commands.rs"]
 mod commands;
@@ -127,6 +124,7 @@ pub(crate) fn spawn(
 		tasks: JoinSet::new(),
 		task_kinds: HashMap::new(),
 		connect_cancel: Arc::new(AtomicBool::new(false)),
+		startup: None,
 	};
 	tokio::spawn(actor.run());
 	tx
@@ -217,6 +215,17 @@ struct GuildActor {
 	/// 最後に起動した接続のタスクの取り消しの印。立てると、まだ参加を始めていない接続を始めない
 	/// (接続のタスクは止めずに残すため、回復の切断の間に退出しても入り直さないようにする)
 	connect_cancel: Arc<AtomicBool>,
+	/// 再生の開始までの時間の記録。セッションを始めてから、最初の曲の再生を頼むまでの間だけ持つ。
+	startup: Option<StartupTiming>,
+}
+
+/// セッションを始めてから最初の曲の再生を頼むまでの時間の記録 (ログに出す計測)。
+#[derive(Debug, Clone, Copy)]
+struct StartupTiming {
+	/// セッションを始めた時刻
+	opened: Instant,
+	/// 接続が終わるまでにかかった時間。接続の前は None
+	connected: Option<Duration>,
 }
 
 impl GuildActor {
@@ -362,8 +371,7 @@ impl GuildActor {
 	/// self.on_play(&query, context).await;
 	/// ```
 	async fn on_play(&mut self, text: &str, context: CommandContext) {
-		let Some(voice) = context.voice_channel else {
-			self.notify(context.text_channel, plain(keys::NOT_IN_VOICE));
+		let Some(voice) = self.invoker_voice(&context) else {
 			return;
 		};
 		let query = query::classify(text);
@@ -380,13 +388,43 @@ impl GuildActor {
 			self.notify(context.text_channel, plain(key));
 			return;
 		}
-		if self.state == PlayerState::Idle {
-			self.begin_session(SessionChannels {
-				voice,
-				text: context.text_channel,
-			});
-		}
+		self.begin_session_if_idle(voice, context.text_channel);
 		self.spawn_lookup(query, context).await;
+	}
+
+	/// `?p` の実行者が入っているボイスチャンネルを返す。入っていなければ `error.not_in_voice` を通知する。
+	///
+	/// # 引数
+	/// - `context`: コマンドの発行元
+	///
+	/// # 戻り値
+	/// 実行者のボイスチャンネル。入っていなければ None
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// let Some(voice) = self.invoker_voice(&context) else { return; };
+	/// ```
+	fn invoker_voice(&self, context: &CommandContext) -> Option<ChannelId> {
+		if context.voice_channel.is_none() {
+			self.notify(context.text_channel, plain(keys::NOT_IN_VOICE));
+		}
+		context.voice_channel
+	}
+
+	/// Idle なら、準備中を通知して再生のセッションを始める (`begin_session`)。Idle でなければ何もしない。
+	///
+	/// # 引数
+	/// - `voice`: 接続するボイスチャンネル
+	/// - `text`: 通知先のテキストチャンネル
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// self.begin_session_if_idle(voice, context.text_channel);
+	/// ```
+	fn begin_session_if_idle(&mut self, voice: ChannelId, text: ChannelId) {
+		if self.state == PlayerState::Idle {
+			self.begin_session(SessionChannels { voice, text });
+		}
 	}
 
 	/// 引数なしの `?p` の音声の添付を受ける。
@@ -412,8 +450,7 @@ impl GuildActor {
 		attachments: Vec<AttachmentRef>,
 		context: CommandContext,
 	) {
-		let Some(voice) = context.voice_channel else {
-			self.notify(context.text_channel, plain(keys::NOT_IN_VOICE));
+		let Some(voice) = self.invoker_voice(&context) else {
 			return;
 		};
 		if !self.deps.config.direct.enabled {
@@ -425,12 +462,7 @@ impl GuildActor {
 			self.notify(context.text_channel, plain(keys::LOOKUP_FAILED));
 			return;
 		};
-		if self.state == PlayerState::Idle {
-			self.begin_session(SessionChannels {
-				voice,
-				text: context.text_channel,
-			});
-		}
+		self.begin_session_if_idle(voice, context.text_channel);
 		let streams: Vec<ResolvedStream> =
 			attachments.iter().map(AttachmentRef::to_stream).collect();
 		let rows = streams.clone();
@@ -542,7 +574,12 @@ impl GuildActor {
 		self.channels = Some(channels);
 		// Idle の間のコマンド (?loop、?vol) で読んだ設定を持ち越さず、セッションの始めに読み直す
 		self.settings = None;
-		self.slow = Some(Instant::now() + self.slow_threshold());
+		let now = Instant::now();
+		self.slow = Some(now + self.slow_threshold());
+		self.startup = Some(StartupTiming {
+			opened: now,
+			connected: None,
+		});
 		self.session += 1;
 		self.spawn_connect(channels.voice, None);
 	}
@@ -782,7 +819,8 @@ impl GuildActor {
 	///   復元の接続を待つ間 (`pending_restore`) は、保存されていた曲を先に再生するため、すぐ再生しない扱いにする
 	/// - 動画 URL の解決結果は先読みの状態へ預け、再生時に解決し直さない
 	/// - 接続を待つ間 (音声セッションが無い間) にすぐ再生する曲 (検索、プレイリストの 1 曲目) は、
-	///   接続の完了を待たずに解決を始める (`spawn_early_resolve`)
+	///   接続の完了を待たずに解決を始める (`spawn_early_resolve`)。解決済みの曲 (動画 URL) は、
+	///   取得先への接続を温める (`AudioBackend::warm_up`)
 	/// - 動画 URL がライブ配信なら、キューに入れずに `error.live_unsupported` を通知する
 	/// - 添付は添付の順に入れる。1 つなら動画 URL と同じく知らせ、2 つ以上ならプレイリストと同じく知らせる
 	///   (名前は最初の添付の題名、URL は元のメッセージへのリンク)。最初の添付の解決結果は先読みの状態へ預ける
@@ -864,11 +902,15 @@ impl GuildActor {
 		};
 		let before = appended.before;
 		let stashed = stash.is_some();
-		if let (Some(stream), true) = (stash, appended.added > 0) {
-			self.prefetch.stash(stream);
-		}
 		// 復元の接続を待つ間は、接続の後に保存されていた曲を先に再生するため、すぐには再生しない
 		let starts_now = self.current.is_none() && before == 0 && self.pending_restore.is_none();
+		if let (Some(stream), true) = (stash, appended.added > 0) {
+			// 接続を待つ間にすぐ再生する曲は、取得先への接続を先に温める
+			if starts_now && self.voice.is_none() {
+				self.deps.audio.warm_up(&stream);
+			}
+			self.prefetch.stash(stream);
+		}
 		// 接続を待つ間は、すぐ再生する曲の解決を先に始める (接続の後の最初の音を早める)
 		if let (true, true, false, None, Some(item)) = (
 			starts_now,
@@ -953,6 +995,9 @@ impl GuildActor {
 			}
 			Ok(VoiceLink(voice)) => {
 				self.attach_voice(voice);
+				if let Some(startup) = self.startup.as_mut() {
+					startup.connected = Some(startup.opened.elapsed());
+				}
 				if rejoining {
 					self.on_rejoined().await;
 				} else {
@@ -1354,7 +1399,6 @@ impl GuildActor {
 		}
 		let start_at = current.start_at;
 		let resume_at = current.restored.then_some(start_at);
-		let item = current.item.clone();
 		self.state = PlayerState::Playing;
 		self.slow = None;
 		self.sup.skip_streak = 0;
@@ -1363,7 +1407,11 @@ impl GuildActor {
 		if loaded_paused {
 			self.mark_paused_after_restart();
 		}
+		self.log_startup();
 		if first_start {
+			let Some(item) = self.current.as_ref().map(|current| current.item.clone()) else {
+				return;
+			};
 			// カード (再生中・復元) の待機数と先読みの対象を、1 回の読み取りでまとめて読む
 			match self.read_queue_head().await {
 				Ok((waiting, upcoming)) => {
@@ -1380,6 +1428,29 @@ impl GuildActor {
 		let paused = self.persisted_paused();
 		self.persist_position(start_at, paused).await;
 		self.kick_prefetch().await;
+	}
+
+	/// セッションの最初の曲の再生を頼んだときに、セッションの始めからの時間を INFO に 1 行残す。
+	///
+	/// - 記録はセッションごとに 1 回だけ出し、出したら捨てる (曲の作り直しや次の曲では出さない)
+	/// - 時間は再生を頼んだ時点まで。入力の最初の取得と送信の始まりは含まない
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// self.log_startup();
+	/// ```
+	fn log_startup(&mut self) {
+		let Some(startup) = self.startup.take() else {
+			return;
+		};
+		tracing::info!(
+			guild = self.guild.get(),
+			elapsed_ms = startup.opened.elapsed().as_millis() as u64,
+			connect_ms = startup
+				.connected
+				.map(|connected| connected.as_millis() as u64),
+			"セッションの最初の曲の再生を頼みました"
+		);
 	}
 
 	/// キューの曲数と、先頭から `playback.prefetch_tracks` 曲の動画を DbReader から 1 回で読む。
@@ -1435,8 +1506,10 @@ impl GuildActor {
 	/// 今の曲の解決を別タスクで始める。結果は今の世代を添えた `Resolved` で届く。
 	///
 	/// - 今の曲に取り直しの指定 (曲の失敗の後) があれば、キャッシュを使わずに同じ形式で取り直す
-	/// - PipeInput で流し直す SoundCloud の曲は、断片の目録を作らずに取り直す (`refresh_without_index`)。
-	///   PipeInput は目録を使わないため、断片の取得と待ちを省き、目録の失敗で飛ばされないようにする
+	/// - PipeInput で流す SoundCloud の曲は、取り直しの指定の有無によらず、断片の目録を作らずに取り直す
+	///   (`refresh_without_index`)。PipeInput は目録を使わないため、断片の取得と待ちを省き、目録の失敗で
+	///   飛ばされないようにする (回復の再接続のように、取り直しの指定が下りた後の解決も含む)。
+	///   SoundCloud の HLS の解決結果はキャッシュに書かないため、ワーカーへの問い合わせは 1 回のまま
 	///
 	/// # 引数
 	/// - `key`: 今の曲
@@ -1448,27 +1521,29 @@ impl GuildActor {
 	fn spawn_resolve(&mut self, key: TrackKey) {
 		let generation = self.generation;
 		let resolver = self.deps.resolver.clone();
-		let refresh = self
+		let plan = self
 			.current
 			.as_ref()
-			.filter(|current| current.refresh && current.item.key == key)
+			.filter(|current| current.item.key == key)
 			.map(|current| {
 				let without_index = current.use_pipe && key.kind() == TrackKind::SoundCloud;
-				(current.format_id.clone(), without_index)
+				(current.refresh, without_index, current.format_id.clone())
 			});
 		let kind = TaskKind::Resolve {
 			generation,
 			key: key.clone(),
 		};
 		self.spawn_task(kind, async move {
-			let result = match refresh {
-				Some((format_id, true)) => {
+			let result = match plan {
+				Some((_, true, format_id)) => {
 					resolver
 						.refresh_without_index(&key, format_id.as_deref())
 						.await
 				}
-				Some((format_id, false)) => resolver.refresh(&key, format_id.as_deref()).await,
-				None => resolver.resolve(&key, Priority::Interactive).await,
+				Some((true, false, format_id)) => {
+					resolver.refresh(&key, format_id.as_deref()).await
+				}
+				_ => resolver.resolve(&key, Priority::Interactive).await,
 			};
 			GuildMessage::Resolved {
 				generation,
@@ -1525,6 +1600,7 @@ impl GuildActor {
 	/// - 失敗した曲は再生するときに通常の優先度で解決し直す
 	/// - 先行の解決 (`spawn_early_resolve`) の結果で、今の曲がその結果を待っていれば、今の曲の解決の結果として
 	///   扱う (`on_resolved`。失敗もエラーコードごとの手順に乗る)。待っていなければ先読みの結果として預ける
+	/// - 先行の解決が接続より先に成功したら、取得先への接続を温める (`AudioBackend::warm_up`)
 	///
 	/// # 引数
 	/// - `session`: 先読みを起動したときのセッションの番号
@@ -1555,6 +1631,10 @@ impl GuildActor {
 				self.on_resolved(generation, key, result).await;
 				return;
 			}
+		}
+		// 接続より先に終わった先行の解決は、取得先への接続を先に温める
+		if let (true, None, Ok(stream)) = (early, self.voice.as_ref(), &result) {
+			self.deps.audio.warm_up(stream);
 		}
 		if let Err(error) = &result {
 			tracing::warn!(guild = self.guild.get(), key = %key.log_label(), %error, "先読みに失敗しました");
@@ -1663,21 +1743,37 @@ impl GuildActor {
 			self.preload(stream).await;
 		}
 		if let Some(key) = plan.resolve {
-			let resolver = self.deps.resolver.clone();
-			let session = self.session;
-			let kind = TaskKind::Prefetch {
-				session,
-				key: key.clone(),
-			};
-			self.spawn_task(kind, async move {
-				let result = resolver.resolve(&key, Priority::Prefetch).await;
-				GuildMessage::Prefetched {
-					session,
-					key,
-					result,
-				}
-			});
+			self.spawn_prefetch(key, Priority::Prefetch);
 		}
+	}
+
+	/// 先読みの解決を別タスクで始める。結果は今のセッションの番号を添えた `Prefetched` で届く。
+	///
+	/// - 結果は今のセッションの番号で照合する。退出やセッションの終わりの後の結果は捨てる
+	///
+	/// # 引数
+	/// - `key`: 解決する曲
+	/// - `priority`: 先読みは `Priority::Prefetch`、先行の解決は `Priority::Interactive`
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// self.spawn_prefetch(key, Priority::Prefetch);
+	/// ```
+	fn spawn_prefetch(&mut self, key: TrackKey, priority: Priority) {
+		let resolver = self.deps.resolver.clone();
+		let session = self.session;
+		let kind = TaskKind::Prefetch {
+			session,
+			key: key.clone(),
+		};
+		self.spawn_task(kind, async move {
+			let result = resolver.resolve(&key, priority).await;
+			GuildMessage::Prefetched {
+				session,
+				key,
+				result,
+			}
+		});
 	}
 
 	/// 接続を待つ間に、すぐ再生する曲の解決を別タスクで始める (先行の解決)。結果は `Prefetched` で届く。
@@ -1698,20 +1794,7 @@ impl GuildActor {
 			return;
 		}
 		tracing::debug!(guild = self.guild.get(), key = %key.log_label(), "接続を待つ間に解決を始めます");
-		let resolver = self.deps.resolver.clone();
-		let session = self.session;
-		let kind = TaskKind::Prefetch {
-			session,
-			key: key.clone(),
-		};
-		self.spawn_task(kind, async move {
-			let result = resolver.resolve(&key, Priority::Interactive).await;
-			GuildMessage::Prefetched {
-				session,
-				key,
-				result,
-			}
-		});
+		self.spawn_prefetch(key, Priority::Interactive);
 	}
 
 	/// 次の曲を `preload` で準備する。失敗したらその曲では繰り返さない。
@@ -1730,7 +1813,7 @@ impl GuildActor {
 	async fn preload(&mut self, stream: ResolvedStream) {
 		let key = stream.key.clone();
 		// ライブ配信と PipeInput の曲は準備しない (ライブ配信は play_stream で飛ばす)
-		if uses_pipe(&stream) {
+		if stream.uses_pipe() {
 			self.prefetch.mark_preload_failed(key);
 			return;
 		}
@@ -2027,6 +2110,7 @@ impl GuildActor {
 		self.sup.end_session();
 		self.save_at = None;
 		self.pending_restore = None;
+		self.startup = None;
 		self.abort_session_tasks();
 	}
 
@@ -2418,7 +2502,7 @@ fn play_request(
 	force_pipe: bool,
 	paused: bool,
 ) -> PlayRequest {
-	let use_pipe = force_pipe || uses_pipe(&stream);
+	let use_pipe = force_pipe || stream.uses_pipe();
 	PlayRequest {
 		key: stream.key.clone(),
 		stream: Some(stream),
@@ -2453,26 +2537,6 @@ fn lookup_kind(query: &Query) -> LookupKind {
 		| Query::SoundCloudShortLink(_)
 		| Query::Empty => LookupKind::Video,
 	}
-}
-
-/// 配信の種類から、PipeInput で再生するか (ライブ配信と、断片の目録を持たない https 以外の配信)。
-///
-/// - 断片の目録 (`hls`) を持つ SoundCloud の曲は、HLS の印 (`protocol`) が https でなくても PipeInput にしない
-///   (入力の層が目録から `HlsRequest` を作る)。目録を作れなかった曲は今までどおり PipeInput にする
-/// - YouTube と Bandcamp は目録を持たないため、判定は変わらない
-///
-/// # 引数
-/// - `stream`: 解決済みのストリーム
-///
-/// # 戻り値
-/// PipeInput で再生するなら true
-///
-/// # 呼び出し例
-/// ```ignore
-/// if uses_pipe(&stream) { /* 準備しない */ }
-/// ```
-fn uses_pipe(stream: &ResolvedStream) -> bool {
-	stream.is_live || (stream.protocol != CHUNKED_PROTOCOL && stream.hls.is_none())
 }
 
 /// 設定を読めないときの既定値。ループは無効。

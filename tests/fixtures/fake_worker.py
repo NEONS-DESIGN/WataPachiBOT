@@ -11,6 +11,8 @@ WorkerPool の試験用ワーカー。
 - --request-budget-secs <秒> (プールが足す) を受け取り、記録ファイルへ budget の行を書く
 - ping 以外の要求を受けるたびに、記録ファイルへ "received <PID> <URL>" の行を書く。試験はこれで
   ワーカーへ届いた要求を数える
+- URL が URL_PREFIXES のどれかで始まれば、その接頭辞を除いた残りで動作を決め、記録にも残りを書く。
+  プールが YouTube の URL かどうかで扱いを変える (一時停止の対象) ため、試験は本物に似た URL を送る
 
 URL と動作:
 	ok                 成功を返す
@@ -43,6 +45,8 @@ import time
 from typing import Any
 
 HUGE_SIZE = 10 * 1024 * 1024
+# 動作の名前の前に付く URL の接頭辞 (YouTube と SoundCloud の形)
+URL_PREFIXES = ("https://www.youtube.com/watch?v=", "https://soundcloud.com/fake/")
 NOISE_SIZE = 1024 * 1024
 FOREVER_SECS = 3600
 
@@ -140,6 +144,10 @@ def handle(request: dict[str, Any], log: str | None) -> None:
 		success(request_id, {"prefix": sys.prefix})
 		return
 	url = request["url"]
+	for prefix in URL_PREFIXES:
+		if url.startswith(prefix):
+			url = url[len(prefix):]
+			break
 	log_line(log, f"received {os.getpid()} {url}")
 	if url == "ok":
 		success(request_id, {"url": url})

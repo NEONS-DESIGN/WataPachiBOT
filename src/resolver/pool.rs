@@ -8,12 +8,12 @@
 //! - 共有するロックは一時停止の状態 (`PauseGate`) だけ。短い読み書きのみで、await をまたがない
 //!
 //! 一時停止 (`rate_limited`):
-//! - `resolve`・`flat_playlist`・`search` が `rate_limited` を受けたら、プール全体で解決を止める。
-//!   長さは `worker.rate_limit_backoff_secs` から倍々で、上限は `worker.rate_limit_backoff_max_secs`
-//! - 停止中に届いた要求と、停止中に待ち行列に残っていた要求は、ワーカーへ送らずに
-//!   `ResolveError::Paused` で返す。ping は止めない
+//! - YouTube へ問い合わせる要求 (`search` と、URL が YouTube の `resolve`・`flat_playlist`) が
+//!   `rate_limited` を受けたら、プール全体で解決を止める。長さは `worker.rate_limit_backoff_secs` から倍々で、上限は `worker.rate_limit_backoff_max_secs`
+//! - 停止中に届いた対象の要求と、停止中に待ち行列に残っていた対象の要求は、ワーカーへ送らずに
+//!   `ResolveError::Paused` で返す。ping と YouTube 以外 (SoundCloud・Bandcamp) の要求は止めない
 //! - 停止中に届いた `rate_limited` (停止の前に送った要求の応答) は数えない。
-//!   ping 以外の要求が成功すると、倍々の段階を初めに戻す
+//!   対象の要求が成功すると、倍々の段階を初めに戻す
 //!
 //! 起動の確認:
 //! - 起動 (再起動、入れ替えを含む) したワーカーは、`worker.startup_timeout_secs` 以内に ping に答えてから
@@ -61,7 +61,7 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::config::WorkerConfig;
-use crate::domain::{Priority, ResolveError, ResolveErrorCode};
+use crate::domain::{is_youtube_url, Priority, ResolveError, ResolveErrorCode};
 use crate::platform::job::Job;
 use crate::resolver::process::{CallError, WorkerProcess, WorkerSpec};
 use crate::resolver::protocol::WorkerRequest;
@@ -164,7 +164,7 @@ pub trait WorkerClient: Send + Sync {
 	/// - 再試行の後も上限を超えた: `ResolveError::Timeout`
 	/// - 再試行の後もワーカーが死んだ: `ResolveError::WorkerDied`
 	/// - 実行できるワーカーが無い、終了中: `ResolveError::Unavailable`
-	/// - 回数制限で一時停止中 (ping を除く): `ResolveError::Paused`
+	/// - 回数制限で一時停止中 (YouTube へ問い合わせる要求だけ): `ResolveError::Paused`
 	///
 	/// # 例
 	/// `let value = client.submit(WorkerRequest::Ping, Priority::Interactive).await?;`
@@ -419,7 +419,7 @@ impl Manager {
 	///
 	/// - Interactive を先に割り当てるため、Prefetch が追い越すことはない
 	/// - 呼び出し元が取り下げた要求は実行しない
-	/// - 一時停止中は ping 以外の要求を、空きを待たずに `Paused` で返す
+	/// - 一時停止中は対象の要求 (`is_pausable`) を、空きを待たずに `Paused` で返す
 	///
 	/// # 例
 	/// `self.pump();`
@@ -486,7 +486,7 @@ impl Manager {
 	/// 片方の待ち行列から、前の要求から順に割り当てる。
 	///
 	/// - Prefetch は割り当て前の空きが予約数を超えるときだけ実行する
-	/// - 一時停止中に取り出した ping 以外の要求は、ワーカーへ送らずに `Paused` で返す。
+	/// - 一時停止中に取り出した対象の要求 (`is_pausable`) は、ワーカーへ送らずに `Paused` で返す。
 	///   `pump` の確認の後に別の台が停止を始めた場合に当たる
 	///
 	/// # 引数
@@ -533,6 +533,9 @@ impl Manager {
 
 	/// 要求を任せるワーカーを選ぶ。
 	///
+	/// - Interactive は番号の小さい台から、Prefetch は番号の大きい台から選ぶ。
+	///   空いていれば Interactive は同じ台 (0 番から) を使い続け、温まった台 (読み込み済みの
+	///   プレイヤーや接続) を Prefetch に取られにくくする
 	/// - 再試行の要求は、空いている別のワーカーを優先する
 	/// - 別の台が空いていなければ、失敗した台でも空いていれば使う。
 	///   失敗した台は死亡かタイムアウトで再起動しており、`Idle` なら新しいプロセスで動いている。
@@ -548,10 +551,13 @@ impl Manager {
 	/// `let slot = self.pick_slot(&task);`
 	fn pick_slot(&self, task: &Task) -> Option<usize> {
 		let is_idle = |index: usize| self.slots[index].state == SlotState::Idle;
-		(0..self.slots.len())
-			.filter(|index| Some(*index) != task.avoid)
-			.find(|index| is_idle(*index))
-			.or_else(|| task.avoid.filter(|avoid| is_idle(*avoid)))
+		let usable = |index: &usize| Some(*index) != task.avoid && is_idle(*index);
+		let mut order = 0..self.slots.len();
+		let preferred = match task.priority {
+			Priority::Interactive => order.find(usable),
+			Priority::Prefetch => order.rev().find(usable),
+		};
+		preferred.or_else(|| task.avoid.filter(|avoid| is_idle(*avoid)))
 	}
 }
 
@@ -568,7 +574,7 @@ fn fail_all(queue: &mut VecDeque<Task>) {
 	}
 }
 
-/// 待ち行列のうち ping 以外の要求を `Paused` で終える。ping は順序を保って残す。
+/// 待ち行列のうち一時停止の対象 (`is_pausable`) の要求を `Paused` で終える。対象外は順序を保って残す。
 ///
 /// # 引数
 /// - `queue`: 対象の待ち行列
@@ -588,7 +594,10 @@ fn reject_paused(queue: &mut VecDeque<Task>, retry_at: Instant) {
 
 /// 一時停止の対象の要求か。
 ///
-/// - YouTube へ問い合わせる `resolve`・`flat_playlist`・`search` が対象。死活確認の ping は対象外
+/// - YouTube へ問い合わせる要求が対象。`search` (検索は YouTube だけ) と、URL のホストが YouTube の
+///   `resolve`・`flat_playlist`
+/// - SoundCloud・Bandcamp の URL の要求は対象外。その回数制限で YouTube の再生まで止めないため
+/// - 死活確認の ping は対象外
 ///
 /// # 引数
 /// - `request`: 要求
@@ -599,7 +608,13 @@ fn reject_paused(queue: &mut VecDeque<Task>, retry_at: Instant) {
 /// # 例
 /// `assert!(!is_pausable(&WorkerRequest::Ping));`
 fn is_pausable(request: &WorkerRequest) -> bool {
-	!matches!(request, WorkerRequest::Ping)
+	match request {
+		WorkerRequest::Search { .. } => true,
+		WorkerRequest::Resolve { url, .. } | WorkerRequest::FlatPlaylist { url, .. } => {
+			is_youtube_url(url)
+		}
+		WorkerRequest::Ping => false,
+	}
 }
 
 /// タイムアウトした要求を別の台で再試行するか。
@@ -761,7 +776,7 @@ impl PauseGate {
 		);
 	}
 
-	/// ping 以外の要求が成功した。段階を初めに戻す。再開の時刻は変えず、期限で明ける。
+	/// 一時停止の対象の要求が成功した。段階を初めに戻す。再開の時刻は変えず、期限で明ける。
 	///
 	/// # 例
 	/// `self.pause.on_success();`
@@ -1150,7 +1165,7 @@ impl Slot {
 	///   不正な応答は再試行しない。同じ要求で別の台まで再起動させないため
 	/// - `flat_playlist` のタイムアウトは再試行しない。長いプレイリストは別の台でも同じだけかかり、
 	///   2 台とも落として利用者を 2 倍待たせるため
-	/// - ping 以外の `rate_limited` で一時停止を始め、成功で段階を戻す。呼び出し元へ返す前と
+	/// - 一時停止の対象 (`is_pausable`) の `rate_limited` で一時停止を始め、対象の成功で段階を戻す。呼び出し元へ返す前と
 	///   `Ready` の前に更新し、続く要求と待ち行列の要求が必ず停止を見るようにする
 	///
 	/// # 引数
@@ -1520,7 +1535,7 @@ impl WorkerPool {
 #[async_trait]
 impl WorkerClient for WorkerPool {
 	async fn submit(&self, request: WorkerRequest, priority: Priority) -> Reply {
-		// 一時停止中は管理タスクへ送らない。ping は止めない
+		// 一時停止中は管理タスクへ送らない。ping と YouTube 以外の要求は止めない
 		if let Some(retry_at) = paused_for(&self.pause, &request) {
 			return Err(ResolveError::Paused { retry_at });
 		}
@@ -1575,6 +1590,47 @@ mod tests {
 		};
 		assert!(retries_after_timeout(&search));
 		assert!(retries_after_timeout(&WorkerRequest::Ping));
+	}
+
+	#[test]
+	fn only_requests_to_youtube_are_pausable() {
+		let resolve = |url: &str| WorkerRequest::Resolve {
+			url: url.to_owned(),
+			format_id: None,
+		};
+		let flat = |url: &str| WorkerRequest::FlatPlaylist {
+			url: url.to_owned(),
+			limit: 200,
+		};
+		for url in [
+			"https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+			"https://youtube.com/watch?v=dQw4w9WgXcQ",
+			"https://m.youtube.com/watch?v=dQw4w9WgXcQ",
+			"https://music.youtube.com/watch?v=dQw4w9WgXcQ",
+			"https://youtu.be/dQw4w9WgXcQ",
+			"https://WWW.YouTube.com/watch?v=dQw4w9WgXcQ",
+		] {
+			assert!(is_pausable(&resolve(url)), "{url}");
+		}
+		assert!(is_pausable(&flat(
+			"https://www.youtube.com/playlist?list=PLx"
+		)));
+		for url in [
+			"https://soundcloud.com/forss/flickermood",
+			"https://api-v2.soundcloud.com/tracks/1",
+			"https://artist.bandcamp.com/track/song",
+			"https://youtube.com.evil.example/watch?v=dQw4w9WgXcQ",
+			"not a url",
+		] {
+			assert!(!is_pausable(&resolve(url)), "{url}");
+		}
+		assert!(!is_pausable(&flat("https://soundcloud.com/forss/sets/ep")));
+		assert!(!is_pausable(&flat("https://artist.bandcamp.com/album/ep")));
+		assert!(is_pausable(&WorkerRequest::Search {
+			query: "q".to_owned(),
+			limit: 1,
+		}));
+		assert!(!is_pausable(&WorkerRequest::Ping));
 	}
 
 	#[test]

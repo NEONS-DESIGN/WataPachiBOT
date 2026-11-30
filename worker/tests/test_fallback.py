@@ -184,6 +184,29 @@ def test_not_found_without_cookies_skips_fallback(monkeypatch, deno_on_path):
 	assert len(fake.calls) == 1
 
 
+def test_bandcamp_not_found_with_cookies_skips_fallback(monkeypatch, deno_on_path):
+	"""Cookie ありでも Bandcamp の not_found (404) は確定した失敗として、予備設定で取り直さない"""
+	message = "Unable to download webpage: HTTP Error 404: Not Found"
+	fake = install_first_fails(monkeypatch, message)
+	from worker import Worker, build_options, classify_error
+
+	assert classify_error(message) == "not_found"
+	worker = Worker(build_options("cache", "firefox", None))
+	with pytest.raises(FakeDownloadError):
+		worker.resolve("https://artist.bandcamp.com/track/song", None)
+	assert len(fake.calls) == 1
+
+
+def test_youtube_short_url_not_found_with_cookies_uses_fallback(monkeypatch, deno_on_path):
+	"""Cookie ありの not_found の取り直しは、短縮 URL などホストが YouTube の URL なら行う"""
+	fake = install_first_fails(monkeypatch, "Video unavailable. This video is not available")
+	from worker import Worker, build_options
+
+	worker = Worker(build_options("cache", "firefox", None))
+	assert worker.resolve("https://youtu.be/jNQXAC9IVRw", None)["fallback"] is True
+	assert len(fake.calls) == 2
+
+
 def test_private_with_cookies_skips_fallback(monkeypatch, deno_on_path):
 	"""Cookie ありでも not_found 以外の確定した失敗 (private) は取り直さない"""
 	fake = install_first_fails(monkeypatch, "Private video")

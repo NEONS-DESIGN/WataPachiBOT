@@ -420,7 +420,8 @@ async fn paused_pool_skips_update() {
 		.pool
 		.submit(
 			WorkerRequest::Resolve {
-				url: "limited".to_owned(),
+				// 一時停止は YouTube への要求だけが起こすため、YouTube の形の URL で送る
+				url: "https://www.youtube.com/watch?v=limited".to_owned(),
 				format_id: None,
 			},
 			Priority::Interactive,

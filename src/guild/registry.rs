@@ -203,6 +203,28 @@ impl GuildRegistry {
 		})
 	}
 
+	/// 動いているアクターのメールボックスの送信口を返す。アクターを作らない。
+	///
+	/// - 満杯のメールボックスへ待って送る (`send` を上限付きで待つ) ときに使う
+	///
+	/// # 引数
+	/// - `guild`: 送り先のギルド
+	///
+	/// # 戻り値
+	/// 送信口。アクターが無い、または終了済みなら None
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// if let Some(tx) = registry.existing_sender(guild) { tx.send(message).await?; }
+	/// ```
+	pub fn existing_sender(&self, guild: GuildId) -> Option<mpsc::Sender<GuildMessage>> {
+		let actors = self.inner.lock();
+		actors
+			.get(&guild)
+			.filter(|entry| !entry.tx.is_closed())
+			.map(|entry| entry.tx.clone())
+	}
+
 	/// ギルドのアクターが動いているか。
 	///
 	/// # 引数

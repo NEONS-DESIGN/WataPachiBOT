@@ -64,8 +64,10 @@ use crate::audio::chunked::{ChunkCancel, ChunkConfig, ChunkFailure, ChunkedReque
 use crate::audio::hls::{HlsIndex, HlsRefreshConfig, HlsRequest};
 use crate::audio::limits::VoiceLimits;
 use crate::audio::pipe::{PipeCancel, PipeInput, PipeSpec};
+use crate::audio::ranged::header_map;
 use crate::audio::watch::ReadActivity;
 use crate::config::VoiceConfig;
+use crate::db::now_secs;
 use crate::domain::{ChannelId, GuildId, ResolvedStream, TrackKind};
 use crate::guild::message::GuildMessage;
 use crate::net::guard::GuardedClient;
@@ -95,6 +97,10 @@ const MSG_NO_PIPE_FOR_DIRECT: &str = "添付と音声ファイルの URL は Pip
 const MSG_INVALID_STREAM_URL: &str = "音声ファイルの URL を読めません";
 /// 添付と直リンクの曲の URL が守りの確認を通らないときの文言 (URL は入れない)。
 const MSG_BLOCKED_STREAM_URL: &str = "音声ファイルの URL へは接続しません";
+/// 接続を温める要求 (`InputFactory::warm_up`) の上限時間。温めは投げっぱなしで、誰も待たない
+const WARM_UP_TIMEOUT: Duration = Duration::from_secs(5);
+/// 接続を温める要求の範囲。先頭の 1 バイトだけを取り、接続を Client の接続の置き場へ戻す
+const WARM_UP_RANGE: &str = "bytes=0-0";
 
 /// 入力の取得の取り消しの口。
 #[derive(Clone)]
@@ -251,6 +257,42 @@ impl InputFactory {
 		})
 	}
 
+	/// YouTube の解決結果の取得先へ、先頭の 1 バイトの要求を投げっぱなしで送り、TLS の接続を温める。
+	///
+	/// - `ChunkedRequest` と同じ Client (`client`) を使うため、温めた接続を最初の取得が使い回す
+	///   (googlevideo のホストは動画ごとに違い、温めないと最初の取得で TLS の接続を確立する)
+	/// - 対象は YouTube の、`ChunkedRequest` で流す曲だけ (断片の目録・ライブ配信・https 以外は除く)。
+	///   `available_at` がまだ先の URL は 403 を返すため温めない
+	/// - 上限は `WARM_UP_TIMEOUT`。結果は捨て、失敗は debug に残すだけ (再生の取得は今までどおり)
+	/// - tokio のランタイムの中で呼ぶ
+	///
+	/// # 引数
+	/// - `stream`: すぐ再生する曲の解決結果
+	///
+	/// # 例
+	/// `inputs.warm_up(&stream);`
+	pub fn warm_up(&self, stream: &ResolvedStream) {
+		let chunked = stream.key.kind() == TrackKind::YouTube && !stream.uses_pipe();
+		let available = stream
+			.available_at
+			.is_none_or(|available_at| available_at <= now_secs());
+		if !chunked || !available {
+			return;
+		}
+		let request = self
+			.client
+			.get(&stream.url)
+			.headers(header_map(&stream.http_headers))
+			.header(reqwest::header::RANGE, WARM_UP_RANGE)
+			.timeout(WARM_UP_TIMEOUT);
+		tokio::spawn(async move {
+			let result = async { request.send().await?.bytes().await }.await;
+			if let Err(error) = result {
+				tracing::debug!(error = %error.without_url(), "取得先の接続を温められません");
+			}
+		});
+	}
+
 	/// 断片の目録から `HlsRequest` の入力を作る。通信は最初の中身の読み取りまで行わない。
 	///
 	/// - 取得は転送をたどらない `hls_client` で行う (許可の外のホストへ要求を送らないため)
@@ -373,6 +415,8 @@ impl EventHandler for TrackHandler {
 					PlayMode::Errored(error) => Some(error.to_string()),
 					_ => None,
 				});
+				// PipeInput の子の終了コードの確定を待ってから、自然な終わりか失敗かを決める
+				self.gate.wait_failure_settled().await;
 				match (self.hook, error) {
 					(TrackHook::Error, None) => self.gate.finish(Some(UNKNOWN_PLAY_ERROR)),
 					(_, error) => self.gate.finish(error.as_deref()),
@@ -1465,5 +1509,10 @@ impl AudioBackend for SongbirdBackend {
 		}
 		drop(owner);
 		Ok(Box::new(session))
+	}
+
+	/// 解決結果の取得先への接続を温める (`InputFactory::warm_up`)。待たずに返す。
+	fn warm_up(&self, stream: &ResolvedStream) {
+		self.inputs.warm_up(stream);
 	}
 }

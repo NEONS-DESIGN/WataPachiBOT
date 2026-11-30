@@ -46,6 +46,19 @@ const SHORT_LINK_REQUIRE_HTTPS: bool = true;
 const DISABLED_MESSAGE: &str = "SoundCloud の再生は無効です";
 /// 一覧の URL を読めないときのエラーの文言。
 const BAD_PLAYLIST_URL_MESSAGE: &str = "一覧の URL を読めません";
+/// 短縮リンクの要求先を判定が許さないときのエラーの文言。
+const SHORT_LINK_NOT_ALLOWED_MESSAGE: &str = "短縮リンクの要求先が許可されていません";
+/// 短縮リンクの要求の送受信に失敗したときのエラーの文言の頭。後ろに失敗の理由 (URL を除く) を付ける。
+const SHORT_LINK_REQUEST_FAILED_MESSAGE: &str = "短縮リンクの要求に失敗しました";
+/// 短縮リンクの転送の応答に `Location` が無いときのエラーの文言。
+const SHORT_LINK_NO_LOCATION_MESSAGE: &str = "短縮リンクの応答に Location がありません";
+/// 短縮リンクの `Location` を URL として読めないときのエラーの文言。
+const SHORT_LINK_BAD_LOCATION_MESSAGE: &str = "短縮リンクの Location を読めません";
+/// 短縮リンクの行き先が SoundCloud の曲でもプレイリストでもないときのエラーの文言。
+const SHORT_LINK_BAD_TARGET_MESSAGE: &str =
+	"短縮リンクの行き先が SoundCloud の曲でもプレイリストでもありません";
+/// 短縮リンクの応答が転送でないときのエラーの文言の頭。後ろに状態コードを付ける。
+const SHORT_LINK_NOT_REDIRECT_MESSAGE: &str = "短縮リンクの応答が転送ではありません";
 
 /// 設定で SoundCloud を断るときのエラーを作る。
 ///
@@ -71,7 +84,7 @@ fn disabled() -> ResolveError {
 /// `ResolveError::Worker`
 ///
 /// # 例
-/// `return Err(coded(ResolveErrorCode::UnsupportedUrl, "行き先が曲ではありません"));`
+/// `return Err(coded(ResolveErrorCode::UnsupportedUrl, SHORT_LINK_BAD_TARGET_MESSAGE));`
 fn coded(code: ResolveErrorCode, message: &str) -> ResolveError {
 	ResolveError::Worker {
 		code,
@@ -198,7 +211,7 @@ impl ShortLinkExpander {
 		if !self.policy.allows(url) {
 			return Err(coded(
 				ResolveErrorCode::UnsupportedUrl,
-				"短縮リンクの要求先が許可されていません",
+				SHORT_LINK_NOT_ALLOWED_MESSAGE,
 			));
 		}
 		let response = tokio::time::timeout(self.timeout, self.client.get(url.clone()).send())
@@ -208,7 +221,7 @@ impl ShortLinkExpander {
 				ResolveError::Worker {
 					code: ResolveErrorCode::Internal,
 					// URL には追跡の問い合わせが入りうるため、エラーの文言から除く
-					message: format!("短縮リンクの要求に失敗しました: {}", e.without_url()),
+					message: format!("{SHORT_LINK_REQUEST_FAILED_MESSAGE}: {}", e.without_url()),
 				}
 			})?;
 		let status = response.status();
@@ -222,13 +235,13 @@ impl ShortLinkExpander {
 			.ok_or_else(|| {
 				coded(
 					ResolveErrorCode::UnsupportedUrl,
-					"短縮リンクの応答に Location がありません",
+					SHORT_LINK_NO_LOCATION_MESSAGE,
 				)
 			})?;
 		let target = url.join(location).map_err(|_| {
 			coded(
 				ResolveErrorCode::UnsupportedUrl,
-				"短縮リンクの Location を読めません",
+				SHORT_LINK_BAD_LOCATION_MESSAGE,
 			)
 		})?;
 		match classify(target.as_str()) {
@@ -242,7 +255,7 @@ impl ShortLinkExpander {
 			}
 			_ => Err(coded(
 				ResolveErrorCode::UnsupportedUrl,
-				"短縮リンクの行き先が SoundCloud の曲でもプレイリストでもありません",
+				SHORT_LINK_BAD_TARGET_MESSAGE,
 			)),
 		}
 	}
@@ -268,7 +281,7 @@ fn status_error(status: StatusCode) -> ResolveError {
 	};
 	ResolveError::Worker {
 		code,
-		message: format!("短縮リンクの応答が転送ではありません: HTTP {status}"),
+		message: format!("{SHORT_LINK_NOT_REDIRECT_MESSAGE}: HTTP {status}"),
 	}
 }
 

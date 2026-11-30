@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, watch};
 use watapachi_bot::audio::backend::{
 	AudioBackend, AudioError, AudioEvent, PlayRequest, TrackId, VoiceHealth, VoiceSession,
 };
-use watapachi_bot::domain::{ChannelId, GuildId};
+use watapachi_bot::domain::{ChannelId, GuildId, ResolvedStream, TrackKey};
 use watapachi_bot::guild::message::GuildMessage;
 
 /// `fail_next` で失敗させる操作の種類。`AudioBackend` / `VoiceSession` のメソッドに 1 対 1 で対応する。
@@ -34,7 +34,10 @@ pub enum AudioOp {
 /// 記録された呼び出し。引数を持つ。
 #[derive(Debug, Clone, PartialEq)]
 pub enum AudioCall {
-	Connect { guild: GuildId, channel: ChannelId },
+	Connect {
+		guild: GuildId,
+		channel: ChannelId,
+	},
 	Play(PlayRequest),
 	Preload(PlayRequest),
 	StartPreloaded(TrackId),
@@ -47,6 +50,8 @@ pub enum AudioCall {
 	Position,
 	MoveTo(ChannelId),
 	Disconnect,
+	/// `AudioBackend::warm_up` (取得先の接続の温め) に渡された曲
+	WarmUp(TrackKey),
 }
 
 #[derive(Default)]
@@ -236,6 +241,12 @@ impl AudioBackend for FakeAudio {
 		Ok(Box::new(FakeSession {
 			state: self.state.clone(),
 		}))
+	}
+
+	fn warm_up(&self, stream: &ResolvedStream) {
+		if let Ok(mut s) = self.state.lock() {
+			s.calls.push(AudioCall::WarmUp(stream.key.clone()));
+		}
 	}
 }
 

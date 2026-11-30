@@ -16,8 +16,12 @@ use reqwest::StatusCode;
 use url::Url;
 
 use super::playlist::{read_body_limited, HlsPlaylist, PlaylistSegment};
-use super::remux::{parse_fragment, parse_init, remux_head, FragmentError, FragmentInfo, InitInfo};
+use super::remux::{
+	parse_fragment, parse_init, remux_head, FragmentError, FragmentInfo, InitInfo,
+	MAX_TOTAL_SAMPLES, TOO_MANY_TOTAL_SAMPLES,
+};
 use super::{HlsError, RedactedUrl};
+use crate::audio::ranged;
 use crate::config::SoundCloudConfig;
 
 /// 初期化の断片の大きさの上限 (バイト)。
@@ -206,7 +210,7 @@ struct FetchedFragment {
 /// - `Transport`: 送受信の失敗
 /// - `HostNotAllowed`: 転送された
 /// - `UnexpectedShape`: 初期化の断片や断片が想定の形から外れた、Range に応じない、`Content-Range` が読めない、
-///   断片の全長が取り直しで変わった
+///   断片の全長が取り直しで変わった、全断片のサンプルの数の合計が `MAX_TOTAL_SAMPLES` を超えた
 ///
 /// # 呼び出し例
 /// ```ignore
@@ -245,6 +249,7 @@ async fn build_index_inner(
 	let init = &init;
 	// 閉包の引数を番号 (借用でない型) にする。借用を引数に取る閉包は、呼び出し側の async_trait の
 	// Send の判定で寿命の一般化が通らないため
+	let mut total_samples = 0usize;
 	let mut results = stream::iter(0..segments.len())
 		.map(|index| async move {
 			let segment = segments
@@ -257,6 +262,11 @@ async fn build_index_inner(
 		.buffer_unordered(concurrency);
 	while let Some(result) = results.next().await {
 		let (index, fragment) = result?;
+		// 届くたびに合計を確かめ、超えたら残りの取得を待たずに断る (表の確保を合計の上限までに抑える)
+		total_samples = total_samples.saturating_add(fragment.info.sample_sizes.len());
+		if total_samples > MAX_TOTAL_SAMPLES {
+			return Err(HlsError::UnexpectedShape(TOO_MANY_TOTAL_SAMPLES));
+		}
 		if let Some(slot) = fetched.get_mut(index) {
 			*slot = Some(fragment);
 		}
@@ -534,14 +544,11 @@ fn check_not_redirected(response: &reqwest::Response, url: &Url) -> Result<(), H
 /// # 戻り値
 /// (開始, 終了 (含む), 全長)。全長が `*` や読めない形なら None
 ///
+/// - 断片は全長で位置を決めるため、全長の分からない形 (`*`) は受けない
+///
 /// # 呼び出し例
 /// `assert_eq!(parse_content_range("bytes 0-9/100"), Some((0, 9, 100)));`
 pub(crate) fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
-	let spec = value.trim().strip_prefix("bytes ")?;
-	let (range, total) = spec.split_once('/')?;
-	let (start, end) = range.split_once('-')?;
-	let start: u64 = start.trim().parse().ok()?;
-	let end: u64 = end.trim().parse().ok()?;
-	let total: u64 = total.trim().parse().ok()?;
-	(start <= end).then_some((start, end, total))
+	let (start, end, total) = ranged::parse_content_range(value)?;
+	Some((start, end, total?))
 }

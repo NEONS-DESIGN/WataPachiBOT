@@ -19,7 +19,7 @@ use symphonia::core::units::Time;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::runtime::Handle;
 use watapachi_bot::audio::chunked::ChunkError;
-use watapachi_bot::audio::hls::HlsRequest;
+use watapachi_bot::audio::hls::{HlsError, HlsRequest};
 
 /// io::Error から ChunkError を取り出す。
 fn chunk_error(error: &std::io::Error) -> Option<&ChunkError> {
@@ -542,4 +542,27 @@ async fn compose_path_reports_stalled_read() {
 	let expected = expected_virtual_bytes(&server, &index);
 	assert_eq!(out, expected[head_len as usize..head_len as usize + 10]);
 	assert!(activity.reading_for().is_none());
+}
+
+/// HLS の失敗を包んだ入力のエラーは、文言が「HLS の取得に失敗しました: …」のままで、中の `HlsError` をたどれること。
+///
+/// - アクターは文言だけを見るため、包み方を変えても文言を変えない
+#[test]
+fn hls_error_wrapped_in_chunk_error_keeps_text_and_source() {
+	let error = ChunkError::from(HlsError::HostNotAllowed);
+	assert_eq!(
+		error.to_string(),
+		format!("HLS の取得に失敗しました: {}", HlsError::HostNotAllowed)
+	);
+	let ChunkError::Source(source) = &error else {
+		panic!("Source に包まれていない: {error:?}");
+	};
+	assert_eq!(source.kind(), "HLS");
+	assert_eq!(
+		source.inner().downcast_ref::<HlsError>(),
+		Some(&HlsError::HostNotAllowed)
+	);
+	let chained =
+		std::error::Error::source(&error).and_then(|inner| inner.downcast_ref::<HlsError>());
+	assert_eq!(chained, Some(&HlsError::HostNotAllowed));
 }

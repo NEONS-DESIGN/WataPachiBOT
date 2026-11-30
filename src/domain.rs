@@ -33,6 +33,15 @@ const VIDEO_ID_LEN: usize = 11;
 pub const ATTACHMENT_KEY_PREFIX: &str = "discord:";
 /// 添付ファイルの識別子で、チャンネル・メッセージ・添付を区切る文字。
 const ATTACHMENT_KEY_SEPARATOR: char = '/';
+/// 動画とプレイリストのページを持つ YouTube のホスト (小文字)。
+pub const YOUTUBE_HOSTS: [&str; 4] = [
+	"youtube.com",
+	"www.youtube.com",
+	"m.youtube.com",
+	"music.youtube.com",
+];
+/// YouTube の短縮 URL のホスト。パスの先頭が動画 ID。
+pub const YOUTUBE_SHORT_HOST: &str = "youtu.be";
 /// Bandcamp のホストの末尾。
 const BANDCAMP_HOST_SUFFIX: &str = ".bandcamp.com";
 /// Bandcamp の曲のページのパスの先頭。
@@ -410,6 +419,42 @@ pub fn is_video_id(text: &str) -> bool {
 			.all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
+/// YouTube のホスト (`YOUTUBE_HOSTS` と短縮 URL のホスト) か。大文字と小文字は区別しない。
+///
+/// # 引数
+/// - `host`: URL のホスト名
+///
+/// # 戻り値
+/// YouTube のホストなら true
+///
+/// # 例
+/// `assert!(is_youtube_host("youtu.be"));`
+pub fn is_youtube_host(host: &str) -> bool {
+	host.eq_ignore_ascii_case(YOUTUBE_SHORT_HOST)
+		|| YOUTUBE_HOSTS
+			.iter()
+			.any(|known| host.eq_ignore_ascii_case(known))
+}
+
+/// URL のホストが YouTube のものか。
+///
+/// - パスや問い合わせの形は見ない (動画かプレイリストかを問わない)
+/// - URL として解釈できない文字列とホストの無い URL は偽
+///
+/// # 引数
+/// - `text`: 調べる URL
+///
+/// # 戻り値
+/// YouTube のホストの URL なら true
+///
+/// # 例
+/// `assert!(is_youtube_url("https://music.youtube.com/watch?v=dQw4w9WgXcQ"));`
+pub fn is_youtube_url(text: &str) -> bool {
+	Url::parse(text)
+		.ok()
+		.is_some_and(|url| url.host_str().is_some_and(is_youtube_host))
+}
+
 /// 題名の最大の文字数。
 pub(crate) const MAX_TITLE_CHARS: usize = 200;
 /// 題名から除く、表示を偽れる不可視の文字の範囲 (両端を含む)。
@@ -742,6 +787,28 @@ pub struct ResolvedStream {
 	/// 断片の目録。SoundCloud の HLS の曲で目録を作れたときだけ Some。DB にもワーカーとのやり取りにも載せない
 	#[serde(skip)]
 	pub hls: Option<Arc<HlsIndex>>,
+}
+
+/// ChunkedRequest で再生できるストリームの `protocol` の値 (yt-dlp の表記)。他は PipeInput で再生する。
+pub const CHUNKED_PROTOCOL: &str = "https";
+
+impl ResolvedStream {
+	/// PipeInput で再生するか (ライブ配信と、断片の目録を持たない https 以外の配信)。
+	///
+	/// - 断片の目録 (`hls`) を持つ SoundCloud の曲は、HLS の印 (`protocol`) が https でなくても PipeInput にしない
+	///   (入力の層が目録から `HlsRequest` を作る)。目録を作れなかった曲は PipeInput にする
+	/// - YouTube と Bandcamp は目録を持たないため、`protocol` とライブ配信かだけで決まる
+	///
+	/// # 戻り値
+	/// PipeInput で再生するなら true
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// if stream.uses_pipe() { /* 準備しない */ }
+	/// ```
+	pub fn uses_pipe(&self) -> bool {
+		self.is_live || (self.protocol != CHUNKED_PROTOCOL && self.hls.is_none())
+	}
 }
 
 impl PartialEq for ResolvedStream {

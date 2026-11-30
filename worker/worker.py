@@ -35,8 +35,8 @@ import speedups
 # 予備設定の記憶と失敗の型は別のモジュールに置く。従来どおり worker からも参照できるようにする
 from fallback import FallbackFailedError, FallbackMemory
 from protocol import (
-	UnsupportedUrlError, classify_error, cookie_failure, is_bot_check, is_drm_protected, is_soundcloud_url,
-	mask_soundcloud_text, soundcloud_log_label, validate_url,
+	ALLOWED_HOSTS, UnsupportedUrlError, classify_error, cookie_failure, is_bot_check, is_drm_protected,
+	is_soundcloud_url, mask_soundcloud_text, soundcloud_log_label, validate_url,
 )
 from runner import BoundedRunner
 
@@ -197,6 +197,10 @@ SPECIFIC_FALLBACK_CODES: frozenset[str] = frozenset(("private", "age_restricted"
 DEFAULT_PLAYLIST_LIMIT = 5000
 DEFAULT_SEARCH_LIMIT = 1
 
+# 検索用のインスタンスで省く youtubetab の取得。検索の前の www.youtube.com (ytcfg) の取得を省く
+# (ログイン Cookie があると大きなページになり、開発機で 1 回の検索が約 1.6 秒から約 0.4 秒になった)
+SEARCH_TAB_SKIP = ("webpage",)
+
 # 一覧の次の要素を読む (次のページの取得を含みうる) のに要る、最小の残り秒数。これより短ければ途中までの一覧を返す
 # (ページの取得は 1 回の読み取りが止まると SOCKET_TIMEOUT_SECONDS かかる。応答の直列化と書き出しの分を足す)
 FLAT_LIST_RESERVE_SECONDS = SOCKET_TIMEOUT_SECONDS + 1.0
@@ -330,6 +334,29 @@ def build_options(cachedir: str, cookies: str | None, user_agent: str | None) ->
 	if user_agent:
 		options["http_headers"] = {"User-Agent": user_agent}
 	return options
+
+
+def search_options(options: dict[str, Any]) -> dict[str, Any]:
+	"""
+	検索用の YoutubeDL のオプションを返す。一覧用と同じく要素を処理させず、Cookie を外して ytcfg の取得を省く。
+	- Cookie を外すのは、Cookie ありで ytcfg を省くと yt-dlp が検索のたびに認証の警告を出すため
+		(検索の結果は Cookie の有無で変わらない。再生の解決は今までどおり Cookie を使う)
+	- 他の extractor_args は引き継がない (build_options は extractor_args を持たない)
+
+	Args:
+		options: build_options の戻り値
+	Returns:
+		検索用の YoutubeDL に渡す辞書
+	Raises:
+		なし
+	Example:
+		search_options(build_options(".cache", "firefox", None))["extractor_args"] -> {"youtubetab": {"skip": ["webpage"]}}
+	"""
+	result = {key: value for key, value in options.items() if key not in COOKIE_OPTION_KEYS}
+	result["extract_flat"] = "in_playlist"
+	result["noplaylist"] = False
+	result["extractor_args"] = {"youtubetab": {"skip": list(SEARCH_TAB_SKIP)}}
+	return result
 
 
 def make_runner(name: str) -> BoundedRunner:
@@ -505,6 +532,26 @@ def is_soundcloud_target(url: str) -> bool:
 	return parsed.hostname is not None and is_soundcloud_url(parsed.hostname, parsed.path, parsed.query)
 
 
+def is_youtube_target(url: str) -> bool:
+	"""
+	検査済みの URL が YouTube のもの (ホストが ALLOWED_HOSTS) か返す。パスの形は見ない。
+
+	Args:
+		url: validate_url を通った URL
+	Returns:
+		YouTube の URL なら True。Bandcamp・SoundCloud と、解釈できない URL は False
+	Raises:
+		なし
+	Example:
+		is_youtube_target("https://youtu.be/jNQXAC9IVRw") -> True
+	"""
+	try:
+		host = urllib.parse.urlsplit(url).hostname
+	except ValueError:
+		return False
+	return host is not None and host in ALLOWED_HOSTS
+
+
 def expiry_from_url(stream_url: object) -> int | None:
 	"""
 	再生用 URL から期限 (unix 秒) を取り出す。YouTube の expire、無ければ Bandcamp の ts。
@@ -518,6 +565,38 @@ def expiry_from_url(stream_url: object) -> int | None:
 	"""
 	match = re.search(r"[?&/]expire[=/](\d+)", stream_url if isinstance(stream_url, str) else "")
 	return int(match.group(1)) if match else bandcamp_expiry(stream_url)
+
+
+def stream_result(info: dict[str, Any], used_fallback: bool, length_from_list: bool = False) -> dict[str, Any]:
+	"""
+	yt-dlp の 1 曲の情報から resolve の応答の result を組み立てる。
+	- 概算 (filesize_approx) は使わない。Rust 側が byte 単位で Range を取るため、正確な値だけ返す。
+		正確な値が無ければ None を返し、Rust 側が Range 要求で全長を得る
+	- length_from_list が True で、プロトコルが HLS (HLS_PROTOCOLS) なら filesize と expires_at を None にする
+		(Rust 側が一覧から決める)
+
+	Args:
+		info: yt-dlp の情報の辞書 (1 曲)
+		used_fallback: 予備設定 (Cookie なしを含む) で取得したか。応答の fallback になる
+		length_from_list: HLS の長さと期限を一覧に任せるか (SoundCloud)
+	Returns:
+		RESOLVE_KEYS と filesize、expires_at、is_live、available_at、fallback を含む辞書
+	Raises:
+		なし
+	Example:
+		stream_result({"url": "https://x.invalid/a?expire=99", "protocol": "https"}, False)["expires_at"] -> 99
+	"""
+	result = {key: info.get(key) for key in RESOLVE_KEYS}
+	if length_from_list and info.get("protocol") in HLS_PROTOCOLS:
+		result["filesize"] = None
+		result["expires_at"] = None
+	else:
+		result["filesize"] = info.get("filesize") or None
+		result["expires_at"] = expiry_from_url(info.get("url"))
+	result["is_live"] = bool(info.get("is_live"))
+	result["available_at"] = selected_available_at(info)
+	result["fallback"] = used_fallback
+	return result
 
 
 def collect_entries(raw: Any, limit: int) -> tuple[list[dict[str, Any]], bool]:
@@ -653,6 +732,8 @@ class Worker:
 		self._stream_base = {**options, **(stream_options or {})}
 		self.stream = yt_dlp.YoutubeDL({**self._stream_base, "format": DEFAULT_FORMAT})
 		self.flat = yt_dlp.YoutubeDL({**options, "extract_flat": "in_playlist", "noplaylist": False})
+		# 検索用のインスタンス (Cookie なし、ytcfg の取得を省く)。メインスレッドだけが使う
+		self.searcher = yt_dlp.YoutubeDL(search_options(options))
 		# SoundCloud 用の設定。Cookie を含めない。インスタンスは最初の SoundCloud の要求で作る (メインスレッドだけが使う)
 		self._soundcloud_base = {key: value for key, value in options.items() if key not in COOKIE_OPTION_KEYS}
 		# yt-dlp の失敗の文言や警告に限定公開の鍵が入るため、伏せるロガーに替える
@@ -828,6 +909,7 @@ class Worker:
 				try:
 					info = self._run_fallback(base, url, format_id, limit)
 				except Exception as error:
+					speedups.forget_player_url()
 					self._fallback_memory.forget(video_id)
 					speedups.log(f"fallback direct failed: {video_id}: {str(error)[:MAX_ERROR_MESSAGE_CHARS]}")
 					raise
@@ -839,6 +921,8 @@ class Worker:
 			with recorder as recorded:
 				return self._pinned_instance(format_id).extract_info(url, download=False), False
 		except self._yt_dlp.utils.DownloadError as error:
+			# 覚えたプレイヤーの版が失敗の原因でも、取り直しから iframe_api で読み直す
+			speedups.forget_player_url()
 			if self._cookieless_base is not None:
 				cookie_reason = cookie_failure(recorded, str(error))
 			if cookie_reason is None:
@@ -913,7 +997,10 @@ class Worker:
 		base = self._fallback_base
 		reason = str(first_error)
 		code = classify_error(reason)
-		not_found_with_cookies = code == "not_found" and bool(self._stream_base.get("cookiesfrombrowser"))
+		# Cookie ありの not_found を疑うのは YouTube だけ (Bandcamp の 404 は確定した失敗で、取り直すと通知が遅れる)
+		not_found_with_cookies = (
+			code == "not_found" and bool(self._stream_base.get("cookiesfrombrowser")) and is_youtube_target(url)
+		)
 		retryable = code == "internal" or is_bot_check(reason) or not_found_with_cookies
 		if base is None or not retryable:
 			raise first_error
@@ -989,15 +1076,7 @@ class Worker:
 		info, used_fallback = self._extract_stream(url, format_id)
 		if info.get("entries") is not None and not info.get("url"):
 			raise ValueError("resolve に再生リストの URL が渡されました")
-		result = {key: info.get(key) for key in RESOLVE_KEYS}
-		# 概算 (filesize_approx) は使わない。Rust 側が byte 単位で Range を取るため、正確な値だけ返す
-		# 正確な値が無ければ None を返し、Rust 側が Range 要求で全長を得る
-		result["filesize"] = info.get("filesize") or None
-		result["expires_at"] = expiry_from_url(info.get("url"))
-		result["is_live"] = bool(info.get("is_live"))
-		result["available_at"] = selected_available_at(info)
-		result["fallback"] = used_fallback
-		return result
+		return stream_result(info, used_fallback)
 
 	def _soundcloud_stream(self, format_id: str | None) -> Any:
 		"""
@@ -1057,17 +1136,7 @@ class Worker:
 			raise ValueError("resolve に再生リストの URL が渡されました")
 		if SOUNDCLOUD_PREVIEW_MARK in str(info.get("format_id") or "").lower():
 			raise PreviewOnlyError("soundcloud preview only")
-		result = {key: info.get(key) for key in RESOLVE_KEYS}
-		if info.get("protocol") in HLS_PROTOCOLS:
-			result["filesize"] = None
-			result["expires_at"] = None
-		else:
-			result["filesize"] = info.get("filesize") or None
-			result["expires_at"] = expiry_from_url(info.get("url"))
-		result["is_live"] = bool(info.get("is_live"))
-		result["available_at"] = selected_available_at(info)
-		result["fallback"] = False
-		return result
+		return stream_result(info, False, length_from_list=True)
 
 	def flat_playlist(self, url: str, limit: int) -> dict[str, Any]:
 		"""
@@ -1205,7 +1274,7 @@ class Worker:
 			worker.search("never gonna give you up", 1)["entries"][0]["id"]
 		"""
 		# 検索は固定の接頭辞 ytsearch で始まる文字列を作るため、URL の検査は不要
-		return self._extract_list(f"ytsearch{limit}:{query}", limit)
+		return self._extract_list(f"ytsearch{limit}:{query}", limit, self.searcher)
 
 	def handle(self, request: dict[str, Any]) -> dict[str, Any]:
 		"""
@@ -1249,7 +1318,7 @@ class Worker:
 
 	def _main_instances(self) -> list[Any]:
 		"""
-		メインスレッドが持つ YoutubeDL をすべて返す (形式の固定の分と一覧用)。予備設定の分は含めない。
+		メインスレッドが持つ YoutubeDL をすべて返す (形式の固定の分、一覧用、検索用)。予備設定の分は含めない。
 
 		Returns:
 			YoutubeDL のインスタンスの一覧
@@ -1257,7 +1326,9 @@ class Worker:
 			reset_connections(self._main_instances())
 		"""
 		soundcloud_flat = [] if self._soundcloud_flat is None else [self._soundcloud_flat]
-		return [*self._pinned.values(), self.flat, *self._soundcloud_streams.values(), *soundcloud_flat]
+		return [
+			*self._pinned.values(), self.flat, self.searcher, *self._soundcloud_streams.values(), *soundcloud_flat,
+		]
 
 	def after_response(self) -> None:
 		"""
@@ -1283,7 +1354,7 @@ class Worker:
 			reset_connections(self._main_instances())
 			pinned = [instance for instance in self._pinned.values() if instance is not self.stream]
 			targets = speedups.connection_targets(
-				self.stream, self.flat, bool(self._stream_base.get("cookiesfrombrowser")), pinned)
+				self.stream, self.flat, bool(self._stream_base.get("cookiesfrombrowser")), pinned, self.searcher)
 			warmed = speedups.warm_up_connections(targets, IDLE_REWARM_LIMIT_SECONDS)
 			speedups.log(f"idle_rewarm: {'ok' if warmed else 'partial'} in {_now() - started:.2f}s")
 		except Exception as error:  # 温めの失敗は次の要求で接続し直すだけ。メインループは止めない
@@ -1369,20 +1440,22 @@ def error_response(request_id: Any, error: Exception) -> dict[str, Any]:
 def encode_response(response: dict[str, Any]) -> bytes:
 	"""
 	応答を 1 行の UTF-8 (改行終端) にする。直列化に失敗したら internal の失敗応答へ置き換える。
+	- UTF-8 にできない文字 (題名などに混じる lone surrogate) は ? に置き換えて送る。解決そのものを失敗にしないため。
+		置き換えは JSON の文字列の中だけで起き、1 行の形 (改行は末尾の 1 つだけ) は保たれる
 
 	Args:
 		response: 応答の辞書
 	Returns:
 		改行で終わるバイト列
 	Raises:
-		なし (lone surrogate、NaN や Infinity、直列化できない値は失敗応答にし、標準エラーへ記録する)
+		なし (NaN や Infinity、直列化できない値は失敗応答にし、標準エラーへ記録する)
 	Example:
 		encode_response({"id": 1, "ok": True, "result": {}}) -> b'{"id": 1, "ok": true, "result": {}}' + 改行
 	"""
 	try:
 		# NaN と Infinity は JSON の外の表記になり、Rust 側が応答を読めずにワーカーを再起動するため拒む
-		return json.dumps(response, ensure_ascii=False, allow_nan=False).encode("utf-8") + b"\n"
-	except (UnicodeEncodeError, TypeError, ValueError) as error:
+		text = json.dumps(response, ensure_ascii=False, allow_nan=False)
+	except (TypeError, ValueError) as error:
 		request_id = response.get("id")
 		# 例外の文言には不正な文字や巨大な値が含まれうるため、型名と id だけを記録する
 		speedups.log(f"encode_response: {type(error).__name__}: id={request_id!r}")
@@ -1393,6 +1466,8 @@ def encode_response(response: dict[str, Any]) -> bytes:
 			"error": {"code": "internal", "message": "response could not be encoded"},
 		}
 		return json.dumps(fallback).encode("utf-8") + b"\n"
+	# surrogate は UTF-8 の符号化でだけ失敗する。置き換えの ? は JSON の文字列の中で有効な文字
+	return text.encode("utf-8", errors="replace") + b"\n"
 
 
 def main() -> None:
@@ -1421,7 +1496,7 @@ def main() -> None:
 	applied = speedups.apply(config)
 	worker = Worker(build_options(args.cachedir, args.cookies, args.user_agent), speedups.stream_options(config, applied))
 	applied["stream_fallback"] = worker.fallback_ready
-	applied.update(speedups.warm_up(worker.stream, worker.flat, config, applied))
+	applied.update(speedups.warm_up(worker.stream, worker.flat, config, applied, worker.searcher))
 	worker.mark_network_use()
 	# 予備設定の準備は実行スレッドで進め、ここでは待たない (起動を延ばさない)
 	applied["fallback_prepare"] = worker.prepare_fallback()

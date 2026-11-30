@@ -26,7 +26,8 @@
 //!
 //! 注意:
 //! - 取得中のタスクは 1 つだけ持つ。別のチャンクを要求するときは前のタスクを中断し、その結果は読まない
-//! - `available_at` (YouTube の URL の待ち) は扱わない。SoundCloud の解決結果には無いため
+//! - `available_at` (YouTube の URL の待ち) は扱わない。SoundCloud の解決結果には無いため。
+//!   取り直しの上限 (`refresh_timeout`) にもその待ちの分を含めない (`ChunkConfig::without_available_wait`)
 //! - 解決結果の `http_headers` は付けない。目録を作る取得 (`build_index`) と同じ要求にそろえるため
 //!
 //! 呼び出し方:
@@ -43,14 +44,13 @@
 use std::future::Future;
 use std::io::{Error as IoError, ErrorKind, Result as IoResult, SeekFrom};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use reqwest::{Client, StatusCode};
 use songbird::input::{
@@ -64,9 +64,9 @@ use url::Url;
 
 use super::index::{expires_of, parse_content_range};
 use super::{fetch_playlist, HlsError, HlsIndex, HostPolicy};
-use crate::audio::chunked::{
-	ChunkCancel, ChunkConfig, ChunkError, ChunkFailure, UrlRefresher, ADAPTER_BUFFER,
-	PREFETCH_DENOMINATOR, PREFETCH_NUMERATOR, RETRY_DELAY,
+use crate::audio::ranged::{
+	read_exact_body, ChunkCancel, ChunkConfig, ChunkError, ChunkFailure, ExpiryGate, UrlRefresher,
+	ADAPTER_BUFFER, PREFETCH_DENOMINATOR, PREFETCH_NUMERATOR, RETRY_DELAY,
 };
 use crate::audio::watch::{ReadActivity, WatchedSource};
 use crate::config::Config;
@@ -127,8 +127,8 @@ struct HlsFetcher {
 	refresher: Arc<dyn UrlRefresher>,
 	chunk: ChunkConfig,
 	hls: HlsRefreshConfig,
-	/// 期限前の取り直しを次に試みてよい時刻 (UNIX 秒)
-	next_expiry_check: AtomicI64,
+	/// 期限前の取り直しを `expiry_recheck_interval` に 1 回ずつ許す門
+	expiry: ExpiryGate,
 	failure: ChunkFailure,
 	cancel: ChunkCancel,
 }
@@ -199,15 +199,21 @@ impl HlsFetcher {
 		)
 	}
 
-	/// 断片の今の URL を返す。取り直していれば取り直した URL。
+	/// 断片の今の URL を返す。取り直していれば取り直した URL。写さずに借りる。
+	///
+	/// # 引数
+	/// - `sources`: 今の取得先 (`self.sources.load_full()` で得たもの)
+	/// - `segment`: 断片の番号
+	///
+	/// # 戻り値
+	/// 断片の URL。番号が範囲の外なら None
 	///
 	/// # 例
-	/// `let url = self.url_of(3)?;`
-	fn url_of(&self, segment: usize) -> Option<Url> {
-		let sources = self.sources.load();
+	/// `let sources = self.sources.load_full(); let url = self.url_in(&sources, 3)?;`
+	fn url_in<'a>(&'a self, sources: &'a SegmentSources, segment: usize) -> Option<&'a Url> {
 		match &sources.urls {
-			Some(urls) => urls.get(segment).cloned(),
-			None => self.index.segments().get(segment).map(|s| s.url().clone()),
+			Some(urls) => urls.get(segment),
+			None => self.index.segments().get(segment).map(|s| s.url()),
 		}
 	}
 
@@ -225,32 +231,16 @@ impl HlsFetcher {
 	/// # 例
 	/// `if let Some(expires_at) = self.refresh_due(prefetch) { ... }`
 	fn refresh_due(&self, prefetch: bool) -> Option<i64> {
-		let expires_at = self.sources.load().expires_at?;
 		let margin = if prefetch {
-			i64::try_from(self.chunk.refresh_margin.as_secs()).unwrap_or(i64::MAX)
+			self.chunk.refresh_margin
 		} else {
-			0
+			Duration::ZERO
 		};
-		let now = now_secs();
-		if now.saturating_add(margin) < expires_at {
-			return None;
-		}
-		let next = self.next_expiry_check.load(Ordering::Relaxed);
-		if now < next {
-			return None;
-		}
-		let interval =
-			i64::try_from(self.chunk.expiry_recheck_interval.as_secs()).unwrap_or(i64::MAX);
-		// 先読みと並んで呼ばれても 1 回だけ取り直す
-		self.next_expiry_check
-			.compare_exchange(
-				next,
-				now.saturating_add(interval),
-				Ordering::Relaxed,
-				Ordering::Relaxed,
-			)
-			.ok()?;
-		Some(expires_at)
+		self.expiry.due(
+			self.sources.load().expires_at,
+			margin,
+			self.chunk.expiry_recheck_interval,
+		)
 	}
 
 	/// 一覧を取り直し、断片の URL を差し替える。見出しは取り直さない。
@@ -260,7 +250,7 @@ impl HlsFetcher {
 	///
 	/// # エラー
 	/// - `Refresh`: `UrlRefresher` の失敗。打ち切りは `Refresh(ResolveError::Timeout)`
-	/// - `Hls`: 一覧の URL が読めない (`UnexpectedShape`)・許可の外 (`HostNotAllowed`)、一覧の取得や読み取りの失敗
+	/// - `Source` (`HlsError`): 一覧の URL が読めない (`UnexpectedShape`)・許可の外 (`HostNotAllowed`)、一覧の取得や読み取りの失敗
 	/// - `PlaylistChanged`: 断片の数か `EXTINF` が目録と違う。URL は差し替えない
 	///
 	/// # 例
@@ -274,7 +264,7 @@ impl HlsFetcher {
 		.map_err(|_| ChunkError::Refresh(ResolveError::Timeout))?
 		.map_err(ChunkError::Refresh)?;
 		let url = Url::parse(&fresh.url)
-			.map_err(|_| ChunkError::Hls(HlsError::UnexpectedShape("invalid playlist url")))?;
+			.map_err(|_| ChunkError::from(HlsError::UnexpectedShape("invalid playlist url")))?;
 		let playlist = fetch_playlist(
 			&self.client,
 			&url,
@@ -283,7 +273,7 @@ impl HlsFetcher {
 			self.hls.playlist_timeout,
 		)
 		.await
-		.map_err(ChunkError::Hls)?;
+		.map_err(ChunkError::from)?;
 		let indexed = self.index.segments();
 		let same_shape = playlist.segments().len() == indexed.len()
 			&& playlist
@@ -321,19 +311,20 @@ impl HlsFetcher {
 	///
 	/// # エラー
 	/// `Forbidden`、`Status`、`Request`、`Timeout`、`Length`、`SegmentLengthChanged`、
-	/// `Hls` (許可の外の URL、転送された、`Content-Range` が読めない・範囲が違う)
+	/// `Source` (`HlsError`。許可の外の URL、転送された、`Content-Range` が読めない・範囲が違う)
 	///
 	/// # 例
 	/// `let data = self.fetch_once(3, 1200, 5296).await?;`
 	async fn fetch_once(&self, segment: usize, start: u64, end: u64) -> Result<Bytes, ChunkError> {
-		let (Some(url), Some(indexed)) = (self.url_of(segment), self.index.segments().get(segment))
-		else {
-			return Err(ChunkError::Hls(HlsError::UnexpectedShape(
-				"segment out of range",
-			)));
+		let sources = self.sources.load_full();
+		let (Some(url), Some(indexed)) = (
+			self.url_in(&sources, segment),
+			self.index.segments().get(segment),
+		) else {
+			return Err(HlsError::UnexpectedShape("segment out of range").into());
 		};
-		if !self.hls.policy.allows(&url) {
-			return Err(ChunkError::Hls(HlsError::HostNotAllowed));
+		if !self.hls.policy.allows(url) {
+			return Err(HlsError::HostNotAllowed.into());
 		}
 		let file_len = indexed.file_len();
 		let expected = end - start;
@@ -342,9 +333,9 @@ impl HlsFetcher {
 			.get(url.clone())
 			.header(RANGE, format!("bytes={start}-{}", end - 1));
 		timeout(self.chunk.fetch_timeout, async {
-			let mut response = request.send().await.map_err(ChunkError::request)?;
-			if response.url() != &url {
-				return Err(ChunkError::Hls(HlsError::HostNotAllowed));
+			let response = request.send().await.map_err(ChunkError::request)?;
+			if response.url() != url {
+				return Err(HlsError::HostNotAllowed.into());
 			}
 			let status = response.status();
 			if status == StatusCode::FORBIDDEN {
@@ -358,9 +349,9 @@ impl HlsFetcher {
 				.get(CONTENT_RANGE)
 				.and_then(|value| value.to_str().ok())
 				.and_then(parse_content_range)
-				.ok_or(ChunkError::Hls(HlsError::UnexpectedShape(
-					"invalid Content-Range",
-				)))?;
+				.ok_or_else(|| {
+					ChunkError::from(HlsError::UnexpectedShape("invalid Content-Range"))
+				})?;
 			if total != file_len {
 				return Err(ChunkError::SegmentLengthChanged {
 					segment,
@@ -369,34 +360,9 @@ impl HlsFetcher {
 				});
 			}
 			if range_start != start || range_end.saturating_add(1) != end {
-				return Err(ChunkError::Hls(HlsError::UnexpectedShape(
-					"unexpected Content-Range",
-				)));
+				return Err(HlsError::UnexpectedShape("unexpected Content-Range").into());
 			}
-			if let Some(length) = response.content_length() {
-				if length != expected {
-					return Err(ChunkError::Length {
-						got: length,
-						expected,
-					});
-				}
-			}
-			// 範囲の大きさで確保する (expected は chunk_size 以下)
-			let mut data = BytesMut::with_capacity(usize::try_from(expected).unwrap_or(0));
-			while let Some(part) = response.chunk().await.map_err(ChunkError::request)? {
-				let got = (data.len() + part.len()) as u64;
-				if got > expected {
-					return Err(ChunkError::Length { got, expected });
-				}
-				data.extend_from_slice(&part);
-			}
-			if data.len() as u64 != expected {
-				return Err(ChunkError::Length {
-					got: data.len() as u64,
-					expected,
-				});
-			}
-			Ok(data.freeze())
+			read_exact_body(response, expected).await
 		})
 		.await
 		.map_err(|_| ChunkError::Timeout)?
@@ -449,7 +415,7 @@ impl HlsFetcher {
 	/// 取得したバイト列 (長さは `end - start`)
 	///
 	/// # エラー
-	/// 試行回数を使い切ったときは最後の失敗。範囲が 1 つの断片の中身に収まらなければ `Hls(UnexpectedShape)`
+	/// 試行回数を使い切ったときは最後の失敗。範囲が 1 つの断片の中身に収まらなければ `Source` (`HlsError::UnexpectedShape`)
 	///
 	/// # 例
 	/// `let data = self.fetch_with_retry(start, end, true).await?;`
@@ -459,11 +425,9 @@ impl HlsFetcher {
 		end: u64,
 		prefetch: bool,
 	) -> Result<Bytes, ChunkError> {
-		let (segment, file_start, file_end) =
-			self.file_range(start, end)
-				.ok_or(ChunkError::Hls(HlsError::UnexpectedShape(
-					"range outside segment payload",
-				)))?;
+		let (segment, file_start, file_end) = self.file_range(start, end).ok_or_else(|| {
+			ChunkError::from(HlsError::UnexpectedShape("range outside segment payload"))
+		})?;
 		let attempts = self.chunk.attempts.max(1);
 		let mut last_error = ChunkError::Timeout;
 		for attempt in 0..attempts {
@@ -720,12 +684,12 @@ impl AsyncRead for HlsStream {
 				return Poll::Ready(Err(this.fail(ChunkError::Cancelled)));
 			}
 			let Some(start) = this.chunk_start(this.pos) else {
-				return Poll::Ready(Err(this.fail(ChunkError::Hls(HlsError::UnexpectedShape(
+				return Poll::Ready(Err(this.fail(ChunkError::from(HlsError::UnexpectedShape(
 					"position outside segment payload",
 				)))));
 			};
 			if !this.request_chunk(start, false) {
-				return Poll::Ready(Err(this.fail(ChunkError::Hls(HlsError::UnexpectedShape(
+				return Poll::Ready(Err(this.fail(ChunkError::from(HlsError::UnexpectedShape(
 					"position outside segment payload",
 				)))));
 			}
@@ -821,7 +785,8 @@ impl HlsRequest {
 	/// - `stream`: 解決結果。取り直しに `key` と `format_id` を使う (`url` の一覧の URL は使わない)
 	/// - `index`: 断片の目録 (`build_index` で作ったもの)
 	/// - `refresher`: 一覧の URL の取り直しに使う
-	/// - `chunk`: チャンク取得の設定 (`ChunkedRequest` と同じもの)
+	/// - `chunk`: チャンク取得の設定 (`ChunkedRequest` と同じもの)。`available_at` を扱わないため、
+	///   取り直しの上限からその待ちの分を外して使う (`ChunkConfig::without_available_wait`)
 	/// - `hls`: 一覧の取り直しの設定
 	///
 	/// # 例
@@ -838,6 +803,7 @@ impl HlsRequest {
 			urls: None,
 			expires_at: index.expires_at(),
 		};
+		let activity = ReadActivity::labeled(stream.key.log_label());
 		let fetcher = HlsFetcher {
 			client,
 			key: stream.key,
@@ -845,15 +811,15 @@ impl HlsRequest {
 			index,
 			sources: ArcSwap::from_pointee(sources),
 			refresher,
-			chunk,
+			chunk: chunk.without_available_wait(),
 			hls,
-			next_expiry_check: AtomicI64::new(i64::MIN),
+			expiry: ExpiryGate::new(),
 			failure: ChunkFailure::default(),
 			cancel: ChunkCancel::new(),
 		};
 		Self {
 			fetcher: Arc::new(fetcher),
-			activity: ReadActivity::new(),
+			activity,
 		}
 	}
 

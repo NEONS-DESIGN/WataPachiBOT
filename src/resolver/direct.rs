@@ -55,6 +55,40 @@ const MPEG_SYNC_FIRST: u8 = 0xFF;
 const MPEG_SYNC_SECOND_MASK: u8 = 0xE0;
 /// 転送の回数が上限を超えたときの文言。
 const MSG_TOO_MANY_REDIRECTS: &str = "転送が多すぎます";
+/// 設定で直リンクと添付の再生が無効なときの文言。
+const MSG_DISABLED: &str = "direct url disabled";
+/// 添付の識別子を分けられないときの文言。
+const MSG_INVALID_ATTACHMENT_KEY: &str = "invalid attachment key";
+/// メッセージの履歴を読む権限が無いときの文言。
+const MSG_NO_HISTORY_PERMISSION: &str = "cannot read message history";
+/// 取り直したメッセージに同じ添付が無いときの文言。
+const MSG_ATTACHMENT_REMOVED: &str = "attachment removed";
+/// 取り直した添付の大きさが前と違うときの文言。
+const MSG_ATTACHMENT_SIZE_CHANGED: &str = "attachment size changed";
+/// URL として読めないときの文言。
+const MSG_INVALID_URL: &str = "invalid url";
+/// 添付の URL が https でないときの文言。
+const MSG_ATTACHMENT_NOT_HTTPS: &str = "attachment url is not https";
+/// 音声のファイルでないときの文言。
+const MSG_NOT_AUDIO: &str = "not an audio file";
+/// 部分の応答に全長が無いときの文言。
+const MSG_NO_CONTENT_LENGTH: &str = "no content length";
+/// 空のファイルのときの文言。
+const MSG_EMPTY_FILE: &str = "empty file";
+/// Range の要求に全体の応答 (200) が返ったときの文言。
+const MSG_RANGE_IGNORED: &str = "range ignored";
+/// 想定外の状態コードのときの文言の頭。後ろに状態コードを付ける。
+const MSG_UNEXPECTED_STATUS: &str = "unexpected status";
+/// 接続先のアドレスを断ったときの文言。
+const MSG_BLOCKED_ADDRESS: &str = "blocked address";
+/// 使えるアドレスが無いときの文言。
+const MSG_NO_USABLE_ADDRESS: &str = "no usable address";
+/// スキームや認証情報で受け付けない URL のときの文言。
+const MSG_UNSUPPORTED_URL: &str = "unsupported url";
+/// HTTP の送信の準備ができないときの文言。
+const MSG_CLIENT_UNAVAILABLE: &str = "client unavailable";
+/// 送信に失敗したときの文言の頭。後ろに失敗の理由 (URL を除く) を付ける。
+const MSG_REQUEST_FAILED: &str = "request failed";
 /// RFC 5987 の `filename*` の値で、文字集合と言語と値を分ける区切り。
 const EXT_VALUE_SEPARATOR: char = '\'';
 /// 題名に使える文字集合 (`filename*` の先頭の指定)。
@@ -151,14 +185,11 @@ impl DirectResolver {
 		force: bool,
 	) -> Result<ResolvedStream, ResolveError> {
 		if !self.config.enabled {
-			return Err(coded(
-				ResolveErrorCode::DirectDisabled,
-				"direct url disabled",
-			));
+			return Err(coded(ResolveErrorCode::DirectDisabled, MSG_DISABLED));
 		}
 		let parts = key
 			.attachment_parts()
-			.ok_or_else(|| coded(ResolveErrorCode::UnsupportedUrl, "invalid attachment key"))?;
+			.ok_or_else(|| coded(ResolveErrorCode::UnsupportedUrl, MSG_INVALID_ATTACHMENT_KEY))?;
 		let cached = self.read_attachment_cache(key, force).await;
 		if let Some(stream) = cached.fresh {
 			return Ok(stream);
@@ -168,7 +199,7 @@ impl DirectResolver {
 			HistoryAccess::Denied => {
 				return Err(coded(
 					ResolveErrorCode::NoHistoryPermission,
-					"cannot read message history",
+					MSG_NO_HISTORY_PERMISSION,
 				));
 			}
 			HistoryAccess::Unknown => return Err(ResolveError::Unavailable),
@@ -180,24 +211,24 @@ impl DirectResolver {
 		if fetched.id != parts.attachment {
 			return Err(coded(
 				ResolveErrorCode::AttachmentGone,
-				"attachment removed",
+				MSG_ATTACHMENT_REMOVED,
 			));
 		}
 		if let Some(previous) = &cached.previous {
 			if previous.filesize != fetched.size {
 				return Err(coded(
 					ResolveErrorCode::AttachmentGone,
-					"attachment size changed",
+					MSG_ATTACHMENT_SIZE_CHANGED,
 				));
 			}
 		}
 		let url = Url::parse(&fetched.url)
-			.map_err(|_| coded(ResolveErrorCode::UnsupportedUrl, "invalid url"))?;
+			.map_err(|_| coded(ResolveErrorCode::UnsupportedUrl, MSG_INVALID_URL))?;
 		// 確認役は http も通すため、添付の URL は https だけをここで受け付ける
 		if url.scheme() != ATTACHMENT_SCHEME {
 			return Err(coded(
 				ResolveErrorCode::UnsupportedUrl,
-				"attachment url is not https",
+				MSG_ATTACHMENT_NOT_HTTPS,
 			));
 		}
 		self.client.check(&url).map_err(|e| guard_error(&url, e))?;
@@ -280,13 +311,10 @@ impl DirectResolver {
 	/// `let stream = resolver.resolve_direct(&key).await?;`
 	pub async fn resolve_direct(&self, key: &TrackKey) -> Result<ResolvedStream, ResolveError> {
 		if !self.config.enabled {
-			return Err(coded(
-				ResolveErrorCode::DirectDisabled,
-				"direct url disabled",
-			));
+			return Err(coded(ResolveErrorCode::DirectDisabled, MSG_DISABLED));
 		}
 		let url = Url::parse(&key.0)
-			.map_err(|_| coded(ResolveErrorCode::UnsupportedUrl, "invalid url"))?;
+			.map_err(|_| coded(ResolveErrorCode::UnsupportedUrl, MSG_INVALID_URL))?;
 		let request = self
 			.client
 			.get(&url)
@@ -311,7 +339,7 @@ impl DirectResolver {
 			StatusCode::OK | StatusCode::PARTIAL_CONTENT
 		);
 		if is_body_status && class == TypeClass::Other {
-			return Err(coded(ResolveErrorCode::NotAudio, "not an audio file"));
+			return Err(coded(ResolveErrorCode::NotAudio, MSG_NOT_AUDIO));
 		}
 		let total = match response.status() {
 			StatusCode::PARTIAL_CONTENT => {
@@ -320,18 +348,18 @@ impl DirectResolver {
 					.get(CONTENT_RANGE)
 					.and_then(|v| v.to_str().ok())
 					.and_then(parse_content_range_total)
-					.ok_or_else(|| coded(ResolveErrorCode::NoRange, "no content length"))?;
+					.ok_or_else(|| coded(ResolveErrorCode::NoRange, MSG_NO_CONTENT_LENGTH))?;
 				// 空のファイルは再生できない
 				if total == 0 {
-					return Err(coded(ResolveErrorCode::NotAudio, "empty file"));
+					return Err(coded(ResolveErrorCode::NotAudio, MSG_EMPTY_FILE));
 				}
 				total
 			}
-			StatusCode::OK => return Err(coded(ResolveErrorCode::NoRange, "range ignored")),
+			StatusCode::OK => return Err(coded(ResolveErrorCode::NoRange, MSG_RANGE_IGNORED)),
 			status => {
 				return Err(coded(
 					ResolveErrorCode::DirectUnreachable,
-					format!("unexpected status {}", status.as_u16()),
+					format!("{MSG_UNEXPECTED_STATUS} {}", status.as_u16()),
 				))
 			}
 		};
@@ -341,7 +369,7 @@ impl DirectResolver {
 				.map_err(|_| ResolveError::Timeout)?
 				.map_err(|e| send_error(&url, e))?;
 			if !has_audio_signature(&head) {
-				return Err(coded(ResolveErrorCode::NotAudio, "not an audio file"));
+				return Err(coded(ResolveErrorCode::NotAudio, MSG_NOT_AUDIO));
 			}
 		}
 
@@ -384,13 +412,13 @@ fn guard_error(url: &Url, error: GuardError) -> ResolveError {
 	match error {
 		GuardError::Blocked(ip) => {
 			warn_blocked(url, &ip.to_string());
-			coded(ResolveErrorCode::Blocked, "blocked address")
+			coded(ResolveErrorCode::Blocked, MSG_BLOCKED_ADDRESS)
 		}
-		GuardError::NoAddress => coded(ResolveErrorCode::Blocked, "no usable address"),
+		GuardError::NoAddress => coded(ResolveErrorCode::Blocked, MSG_NO_USABLE_ADDRESS),
 		GuardError::Scheme | GuardError::Credentials => {
-			coded(ResolveErrorCode::UnsupportedUrl, "unsupported url")
+			coded(ResolveErrorCode::UnsupportedUrl, MSG_UNSUPPORTED_URL)
 		}
-		GuardError::Build(_) => coded(ResolveErrorCode::Internal, "client unavailable"),
+		GuardError::Build(_) => coded(ResolveErrorCode::Internal, MSG_CLIENT_UNAVAILABLE),
 	}
 }
 
@@ -409,7 +437,7 @@ fn guard_error(url: &Url, error: GuardError) -> ResolveError {
 fn send_error(url: &Url, error: reqwest::Error) -> ResolveError {
 	if let Some(ip) = blocked_cause(&error) {
 		warn_blocked(url, &ip.to_string());
-		return coded(ResolveErrorCode::Blocked, "blocked address");
+		return coded(ResolveErrorCode::Blocked, MSG_BLOCKED_ADDRESS);
 	}
 	if error.is_timeout() {
 		return ResolveError::Timeout;
@@ -419,7 +447,7 @@ fn send_error(url: &Url, error: reqwest::Error) -> ResolveError {
 	}
 	coded(
 		ResolveErrorCode::DirectUnreachable,
-		format!("request failed: {}", error.without_url()),
+		format!("{MSG_REQUEST_FAILED}: {}", error.without_url()),
 	)
 }
 
@@ -433,7 +461,7 @@ fn send_error(url: &Url, error: reqwest::Error) -> ResolveError {
 /// `ResolveError::Worker`
 ///
 /// # 例
-/// `coded(ResolveErrorCode::NotAudio, "not an audio file")`
+/// `coded(ResolveErrorCode::NotAudio, MSG_NOT_AUDIO)`
 fn coded(code: ResolveErrorCode, message: impl Into<String>) -> ResolveError {
 	ResolveError::Worker {
 		code,

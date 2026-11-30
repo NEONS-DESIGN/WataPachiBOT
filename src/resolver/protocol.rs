@@ -12,7 +12,7 @@ pub const OPS: [&str; 4] = ["resolve", "flat_playlist", "search", "ping"];
 
 /// プロトコルの解釈で起きるエラー。
 ///
-/// - `parse_response` と `WorkerRequest::to_line` が返す
+/// - `parse_response`・`parse_response_bytes` と `WorkerRequest::to_line` が返す
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
 	/// 行が JSON として不正、または型が合わない。
@@ -144,12 +144,17 @@ impl WorkerRequest {
 	/// # 例
 	/// `let line = WorkerRequest::Ping.to_line(4)?;  // {"op":"ping","id":4}`
 	pub fn to_line(&self, id: u64) -> Result<String, ProtocolError> {
-		let mut value = serde_json::to_value(self)?;
-		if let Value::Object(map) = &mut value {
-			map.insert("id".to_string(), Value::from(id));
-		}
-		Ok(serde_json::to_string(&value)?)
+		// 中間の `Value` を作らず、要求の項目の後ろに id を並べて 1 回で直列化する
+		Ok(serde_json::to_string(&RequestLine { request: self, id })?)
 	}
+}
+
+/// 送信する 1 行の形。要求の項目 (`op` を含む) と `id` を同じ階層に並べる。
+#[derive(Serialize)]
+struct RequestLine<'a> {
+	#[serde(flatten)]
+	request: &'a WorkerRequest,
+	id: u64,
 }
 
 /// ワーカーからの応答。
@@ -195,7 +200,27 @@ struct RawError {
 /// # 例
 /// `let response = parse_response(r#"{"id":1,"ok":true,"result":{}}"#)?;`
 pub fn parse_response(line: &str) -> Result<WorkerResponse, ProtocolError> {
-	let raw: RawResponse = serde_json::from_str(line)?;
+	parse_response_bytes(line.as_bytes())
+}
+
+/// ワーカーの応答 1 行をバイト列のまま解釈する。文字列への変換と UTF-8 の検査を JSON の解釈と 1 回で済ませる。
+///
+/// - 前後の空白 (末尾の改行を含む) は無視する
+///
+/// # 引数
+/// - `line`: 標準出力から読んだ 1 行 (改行を含んでよい)
+///
+/// # 戻り値
+/// `parse_response` と同じ
+///
+/// # エラー
+/// - JSON として不正、UTF-8 として不正: `ProtocolError::Json`
+/// - `ok` が真なのに `result` が無い、偽なのに `error` が無い: `ProtocolError::Malformed`
+///
+/// # 例
+/// `let response = parse_response_bytes(br#"{"id":1,"ok":true,"result":{}}"#)?;`
+pub fn parse_response_bytes(line: &[u8]) -> Result<WorkerResponse, ProtocolError> {
+	let raw: RawResponse = serde_json::from_slice(line)?;
 	if raw.ok {
 		let result = raw.result.ok_or(ProtocolError::Malformed(
 			"ok が真なのに result がありません",

@@ -21,7 +21,7 @@ use actor_env::*;
 use fake_audio::{AudioCall, AudioOp, FakeAudio};
 use fake_notifier::Logged::{Edited, Sent};
 use hls_server::{HlsServer, TEST_HOST};
-use watapachi_bot::audio::backend::{AudioError, AudioEvent, PlayRequest};
+use watapachi_bot::audio::backend::{AudioError, AudioEvent, DisconnectKind, PlayRequest};
 use watapachi_bot::audio::hls::{build_index, HlsIndex};
 use watapachi_bot::config::SoundCloudConfig;
 use watapachi_bot::db::queue::NewQueueItem;
@@ -636,6 +636,65 @@ async fn search_resolves_while_connecting() {
 		1,
 		"接続の後に解決し直さない"
 	);
+}
+
+/// 接続を待つ間に解決が終わった曲は、取得先への接続を 1 回だけ温めること。接続の後の曲では温めない。
+///
+/// - 動画 URL (問い合わせの解決結果) と、検索の後の先行の解決の結果の両方で温める
+#[tokio::test]
+async fn resolved_track_warms_up_while_connecting() {
+	let env = Env::new();
+	let (a, b) = (vid('a'), vid('b'));
+	env.set_videos(&[&a, &b]);
+	env.audio.hold_connect();
+
+	env.play(&watch_url(&a));
+	wait_until("接続を待つ間の温め", || {
+		warm_ups(&env.audio) == vec![a.clone()]
+	})
+	.await;
+	env.barrier().await;
+	assert!(plays(&env.audio).is_empty(), "接続の前には再生しない");
+	env.audio.release_connect();
+	wait_until("再生の開始", || started(&env.audio, &a)).await;
+	env.barrier().await;
+
+	// 接続の後に入れた曲は温めない
+	env.play(&watch_url(&b));
+	env.barrier().await;
+	assert_eq!(warm_ups(&env.audio), vec![a.clone()]);
+}
+
+/// 検索の後の先行の解決が接続より先に終わったら、その曲の取得先への接続を温めること。
+#[tokio::test]
+async fn early_resolve_warms_up_while_connecting() {
+	let env = Env::new();
+	let a = vid('a');
+	env.set_videos(&[&a]);
+	env.resolver.set_search("song", Ok(meta(&a)));
+	env.audio.hold_connect();
+
+	env.play("song");
+	wait_until("先行の解決の後の温め", || {
+		warm_ups(&env.audio) == vec![a.clone()]
+	})
+	.await;
+	env.audio.release_connect();
+	wait_until("再生の開始", || started(&env.audio, &a)).await;
+	env.barrier().await;
+	assert_eq!(warm_ups(&env.audio), vec![a.clone()]);
+}
+
+/// `warm_up` に渡された曲を、呼ばれた順に返す。
+fn warm_ups(audio: &FakeAudio) -> Vec<TrackKey> {
+	audio
+		.calls()
+		.into_iter()
+		.filter_map(|call| match call {
+			AudioCall::WarmUp(key) => Some(key),
+			_ => None,
+		})
+		.collect()
 }
 
 /// 接続を待つ間に始めた解決が接続の後も終わっていなければ、解決を重ねずにその結果を待って再生すること。
@@ -1389,6 +1448,48 @@ async fn soundcloud_failure_falls_back_to_pipe_with_key_url() {
 		env.resolver.refresh_without_index_calls(),
 		vec![(a.clone(), format)]
 	);
+}
+
+/// PipeInput で再生中の SoundCloud の曲は、回復の再接続の後も目録を作らずに取り直すこと。
+///
+/// - 再生を始めると取り直しの指定は下りるが、PipeInput の曲には目録が要らないため
+#[tokio::test]
+async fn piped_soundcloud_track_rejoins_without_index() {
+	let env = Env::new();
+	let (_server, index) = hls_index().await;
+	let a = sc_key(SC_TRACK_A);
+	env.resolver.set_result(&a, Ok(sc_stream(&a, Some(index))));
+
+	env.play(SC_TRACK_A);
+	wait_until("再生", || started(&env.audio, &a)).await;
+	env.barrier().await;
+	fail_track(&env, &a).await;
+	wait_until("1 回目の再開", || plays(&env.audio).len() == 2).await;
+	env.barrier().await;
+	fail_track(&env, &a).await;
+	wait_until("PipeInput の段", || plays(&env.audio).len() == 3).await;
+	env.barrier().await;
+	assert!(plays(&env.audio)[2].use_pipe);
+
+	env.audio
+		.emit(AudioEvent::Disconnected {
+			reason: DisconnectKind::Lost,
+		})
+		.await;
+	wait_until("回復の再接続", || {
+		connects(&env.audio) == 2 && plays(&env.audio).len() == 4
+	})
+	.await;
+	env.barrier().await;
+
+	let format = Some("hls_aac_160k".to_string());
+	assert_eq!(
+		env.resolver.refresh_without_index_calls(),
+		vec![(a.clone(), format.clone()), (a.clone(), format)],
+		"回復の取り直しも目録を作らない"
+	);
+	assert_eq!(env.resolver.refresh_calls().len(), 1);
+	assert!(plays(&env.audio)[3].use_pipe, "回復の後も PipeInput で流す");
 }
 
 /// プレイリストの SoundCloud の曲は、仮の題名と不明の長さを、再生の開始で解決の値に替えること。
