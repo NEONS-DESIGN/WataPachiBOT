@@ -869,17 +869,41 @@ def _latest_cached_player_url(ydl: Any) -> str | None:
 	return urllib.parse.unquote(files[0].stem.replace(",", "%"))[len(PLAYER_CACHE_KEY_PREFIX):]
 
 
+def _current_player_url(ie: Any) -> str | None:
+	"""
+	今の解決で使うプレイヤーの URL を yt-dlp に求める (iframe_api の取得。speedups が覚えた値があればそれを返す)。
+	- 解決と同じインスタンスの extractor を使うため、URL を組み立てる設定 (player_js_variant など) も解決と同じになる
+	- 取れなければ None (呼び出し側はキャッシュの最新の版を使う)
+
+	Args:
+		ie: 解決用の YoutubeDL の YouTube の extractor (初期化済み)
+	Returns:
+		プレイヤーの URL。取れなければ None
+	Example:
+		_current_player_url(ydl.get_info_extractor("Youtube")) -> "https://www.youtube.com/s/player/<版>/..."
+	"""
+	try:
+		url = ie._download_player_url(None)
+	except Exception as error:  # 取れなければキャッシュの最新の版で温めるだけ
+		print(f"[resident_jsc] warm_up: player url: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+		return None
+	return url if isinstance(url, str) and url else None
+
+
 def warm_up(ydl: Any, timeout: float) -> bool:
 	"""
-	常駐 Deno を起動し、キャッシュにある最新のプレイヤーを読み込ませる (最初の解読の待ちを無くす)。
-	- プレイヤーが更新されていれば、最初の解読で新しい版を読み込ませるだけなので、失敗しても抽出には影響しない
+	常駐 Deno を起動し、今の解決で使うプレイヤーを読み込ませる (最初の解読の待ちを無くす)。
+	- 読み込む版は、yt-dlp が解決で使う版 (_current_player_url) を優先し、取れなければキャッシュの最新の版にする。
+		キャッシュの最新の版は YouTube が今配る版と違うことがあり、そのときは最初の解読で Deno を起動し直していた
+	- 今の版がキャッシュに無ければ、プレイヤーを取得して前処理させ、キャッシュに入れる
+	- 失敗しても最初の解読で読み込ませ直すだけで、抽出には影響しない
 	- 失敗した場合は Deno を終了させる (_server が通信の失敗として扱う)
 
 	Args:
 		ydl: 解決用の YoutubeDL
 		timeout: 各往復の上限秒数
 	Returns:
-		準備できたら True。プロバイダやキャッシュが無い、失敗した場合は False
+		準備できたら True。プロバイダやプレイヤーが無い、失敗した場合は False
 	Raises:
 		なし (失敗は標準エラーへ記録する)
 	Example:
@@ -890,8 +914,10 @@ def warm_up(ydl: Any, timeout: float) -> bool:
 		ie.initialize()
 		provider = next(
 			(provider for provider in ie._jsc_director.providers.values() if isinstance(provider, ResidentDenoJCP)), None)
-		player_url = _latest_cached_player_url(ydl)
-		if provider is None or player_url is None or not provider.is_available():
+		if provider is None or not provider.is_available():
+			return False
+		player_url = _current_player_url(ie) or _latest_cached_player_url(ydl)
+		if player_url is None:
 			return False
 		provider._solve(player_url, [], timeout=timeout)
 	except Exception as error:  # 準備の失敗は最初の解読で起動し直すだけ。起動は止めない

@@ -481,13 +481,13 @@ def warm_up_connections(targets: list[tuple[Any, tuple[str, ...]]], total_limit:
 
 def _warm_up_resident_jsc(ydl: Any, applied: dict[str, bool]) -> bool:
 	"""
-	常駐 Deno を起動し、キャッシュにある最新のプレイヤーを読み込ませる。
+	常駐 Deno を起動し、今の解決で使うプレイヤー (取れなければキャッシュの最新の版) を読み込ませる。
 
 	Args:
 		ydl: 解決用の YoutubeDL
 		applied: apply の戻り値
 	Returns:
-		準備できたら True。常駐 Deno が無い、キャッシュが無い場合は False
+		準備できたら True。常駐 Deno が無い、プレイヤーを決められない場合は False
 	Raises:
 		なし (resident_jsc.warm_up が失敗を False にする)
 	Example:
@@ -505,7 +505,9 @@ def warm_up(
 ) -> dict[str, bool]:
 	"""
 	起動時の準備をする。最初の要求の待ちを減らす。YoutubeDL を作ったスレッドで呼ぶ。
-	- 掃除は常駐 Deno の準備より前に行う (準備で読むのは最新の版のため、消す対象と重ならない)
+	- 掃除は常駐 Deno の準備より前に行う。準備で読むのは今の版で、ふつうは新しい方の版として残る。
+		消えていても、準備がプレイヤーを取得して前処理し直すだけ
+	- 常駐 Deno の準備はプレイヤーの URL を iframe_api から取る (プレイヤーの URL の記憶にも入り、最初の解決で取らずに済む)
 
 	Args:
 		stream: 解決用の YoutubeDL

@@ -1,6 +1,6 @@
 """
 yt-dlp の前処理済みプレイヤーのキャッシュの場所と名前の扱い。
-- speedups (古い版の掃除) と resident_jsc (最新の版の読み込み) の両方が使う。
+- speedups (古い版の掃除) と resident_jsc (今の版が取れないときの、最新の版の読み込み) の両方が使う。
 	どちらからも import できるよう、この 2 つを import しない
 - yt-dlp の内部 API (EJSBaseJCP のキャッシュの区画名) は関数の中で import する。
 	import するだけでは yt-dlp を読み込まない (ワーカーの起動を遅らせないため)

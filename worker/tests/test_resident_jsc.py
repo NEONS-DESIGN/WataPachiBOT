@@ -604,3 +604,53 @@ def test_player_cache_helpers_are_shared_without_a_cycle(monkeypatch):
 	resident_jsc = import_resident_jsc(monkeypatch)
 	assert resident_jsc.player_cache_files is player_cache.player_cache_files
 	assert not hasattr(resident_jsc, "speedups")
+
+
+def warm_up_ydl(resident_jsc: types.ModuleType, player_url: Any) -> tuple[Any, list[str]]:
+	"""
+	warm_up に渡す偽の YoutubeDL と、常駐 Deno に読み込ませたプレイヤーの URL の記録を作る。
+
+	Args:
+		resident_jsc: 読み込んだ resident_jsc モジュール
+		player_url: extractor の _download_player_url が返す値。例外なら送出する
+	Returns:
+		(偽の YoutubeDL、_solve に渡された URL の一覧)
+	Example:
+		ydl, solved = warm_up_ydl(resident_jsc, "https://www.youtube.com/s/player/abc/base.js")
+	"""
+	solved: list[str] = []
+	provider = resident_jsc.ResidentDenoJCP()
+	provider.is_available = lambda: True
+	provider._solve = lambda url, requests, timeout=None: solved.append(url)
+
+	def download_player_url(video_id: Any) -> Any:
+		"""Returns: player_url。Raises: player_url が例外ならそれ"""
+		if isinstance(player_url, Exception):
+			raise player_url
+		return player_url
+
+	ie = types.SimpleNamespace(
+		initialize=lambda: None,
+		_jsc_director=types.SimpleNamespace(providers={"resident": provider}),
+		_download_player_url=download_player_url,
+	)
+	return types.SimpleNamespace(get_info_extractor=lambda key: ie), solved
+
+
+def test_warm_up_loads_the_player_used_for_resolving(monkeypatch):
+	"""温めは yt-dlp が今の解決で使うプレイヤーを読み込ませる。取れなければキャッシュの最新の版を使う"""
+	resident_jsc = import_resident_jsc(monkeypatch)
+	monkeypatch.setattr(resident_jsc, "_latest_cached_player_url", lambda ydl: "https://www.youtube.com/s/player/old/base.js")
+	current = "https://www.youtube.com/s/player/new/base.js"
+	ydl, solved = warm_up_ydl(resident_jsc, current)
+	assert resident_jsc.warm_up(ydl, 10) is True
+	assert solved == [current], "キャッシュの最新の版でなく、今の版を読み込ませる"
+	for unavailable in (None, RuntimeError("offline")):
+		ydl, solved = warm_up_ydl(resident_jsc, unavailable)
+		assert resident_jsc.warm_up(ydl, 10) is True
+		assert solved == ["https://www.youtube.com/s/player/old/base.js"]
+	# どちらも無ければ温めない
+	monkeypatch.setattr(resident_jsc, "_latest_cached_player_url", lambda ydl: None)
+	ydl, solved = warm_up_ydl(resident_jsc, None)
+	assert resident_jsc.warm_up(ydl, 10) is False
+	assert solved == []
