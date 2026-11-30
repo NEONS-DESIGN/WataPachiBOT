@@ -10,12 +10,12 @@ use watapachi_bot::config::{Config, UiConfig};
 use watapachi_bot::domain::TrackKey;
 use watapachi_bot::error::ConfigError;
 use watapachi_bot::gateway::requester::{requester_from, RequesterSource};
-use watapachi_bot::guild::notifier::{Card, Notice, PlaylistCard, TrackCard};
+use watapachi_bot::guild::notifier::{Card, Notice, PlaylistCard, RestoredCard, TrackCard};
 use watapachi_bot::lang::{GuildLangs, Lang};
 use watapachi_bot::messages::{MessageCatalog, Messages};
 use watapachi_bot::ui::embed::{
-	card_fallback_embed, format_duration, notice_embed, thumbnail_for, title_link, track_page,
-	track_url, Requester, TrackLine, COLOR_BLUE, COLOR_GREEN, COLOR_RED, COLOR_YELLOW,
+	card_fallback_embed, format_duration, format_position, notice_embed, thumbnail_for, title_link,
+	track_page, track_url, Requester, TrackLine, COLOR_BLUE, COLOR_GREEN, COLOR_RED, COLOR_YELLOW,
 	DESCRIPTION_LIMIT, PER_PAGE,
 };
 use watapachi_bot::ui::pagination::{
@@ -606,6 +606,102 @@ fn now_playing_without_card_is_plain() {
 	assert!(embed.fields.is_empty());
 	assert!(embed.image.is_none());
 	assert_eq!(embed.title.as_deref(), Some("🎵 再生中"));
+}
+
+/// 試験用の復元のカード (10 分 1 秒から再開)。
+fn restored_card() -> RestoredCard {
+	RestoredCard {
+		track: TrackCard {
+			duration_s: Some(1200),
+			..track_card()
+		},
+		position_s: 601,
+	}
+}
+
+#[test]
+fn restored_card_fields() {
+	let r = requester();
+	let embed = card_notice_embed("play.restored", Card::Restored(restored_card()), Some(&r));
+	assert_eq!(embed.title.as_deref(), Some("▶️ 再生の復元"));
+	assert_eq!(embed.color, Some(COLOR_GREEN));
+	assert_eq!(
+		embed.description.as_deref(),
+		Some("再起動の前の続きから再生します。")
+	);
+	assert_eq!(
+		fields(&embed),
+		vec![
+			(
+				"タイトル".to_owned(),
+				"[曲名](https://www.youtube.com/watch?v=abcdefghijk)".to_owned(),
+				false
+			),
+			("再生時間".to_owned(), "20:00".to_owned(), true),
+			("再開箇所".to_owned(), "10:01".to_owned(), true),
+			("待機数".to_owned(), "2 曲".to_owned(), true),
+		]
+	);
+	assert_eq!(
+		embed.image.unwrap().url,
+		"https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg"
+	);
+	assert_eq!(embed.footer.unwrap().text, "Requested by: 花子");
+}
+
+#[test]
+fn restored_card_omits_waiting_and_shows_start_position() {
+	let mut card = restored_card();
+	card.track.waiting = 0;
+	card.position_s = 0;
+	let embed = card_notice_embed("play.restored", Card::Restored(card), None);
+	let shown: Vec<(String, String)> = fields(&embed)
+		.into_iter()
+		.map(|(name, value, _)| (name, value))
+		.collect();
+	// 頭からの再開は長さ不明の --:-- でなく 00:00。待機数の代わりにメンションの項目が続く
+	assert_eq!(
+		shown[1..3],
+		[
+			("再生時間".to_owned(), "20:00".to_owned()),
+			("再開箇所".to_owned(), "00:00".to_owned()),
+		]
+	);
+	assert!(!shown.iter().any(|(name, _)| name == "待機数"));
+}
+
+#[test]
+fn restored_paused_card_fills_prefix() {
+	let mut n = notice("play.restored_paused");
+	n.args = vec![("prefix", "!".to_owned())];
+	n.card = Some(Card::Restored(restored_card()));
+	let embed = notice_embed(&messages(), &ui(), "?", &n, None);
+	assert_eq!(embed.title.as_deref(), Some("⏸️ 再生の復元"));
+	assert_eq!(embed.color, Some(COLOR_YELLOW));
+	assert_eq!(
+		embed.description.as_deref(),
+		Some("再起動の前の曲を一時停止の状態で復元しました。!resume で再開できます。")
+	);
+	assert_eq!(fields(&embed)[2].0, "再開箇所");
+}
+
+#[test]
+fn restored_card_fallback_uses_title() {
+	let embed = card_fallback_embed(
+		&messages(),
+		"play.restored",
+		&Card::Restored(restored_card()),
+	);
+	assert_eq!(embed.title.as_deref(), Some("▶️ 再生の復元"));
+	assert_eq!(embed.color, Some(COLOR_RED));
+	assert!(embed.description.unwrap().starts_with("曲名\n"));
+}
+
+#[test]
+fn format_position_cases() {
+	assert_eq!(format_position(0), "00:00");
+	assert_eq!(format_position(601), "10:01");
+	assert_eq!(format_position(3725), "01:02:05");
 }
 
 #[test]

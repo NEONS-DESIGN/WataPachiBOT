@@ -122,6 +122,7 @@ pub const TEXT_KEYS: &[&str] = &[
 	"play.title_loading",
 	"ui.field_title",
 	"ui.field_duration",
+	"ui.field_resume_at",
 	"ui.field_waiting_name",
 	"ui.field_waiting",
 	"ui.field_playlist_name",

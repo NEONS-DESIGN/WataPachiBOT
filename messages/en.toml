@@ -12,8 +12,9 @@ playlist_truncated = { title = "📝 Playlist Added to Queue", color = "blue" }
 queue_full = { title = "⚠️ Load Error", text = "The queue is full (limit: {limit}), so nothing more can be added.", color = "yellow" }
 rate_limited = { title = "⏳ Waiting", text = "YouTube is rate limiting requests. Retrying shortly: {title}", color = "yellow" }
 pipe_fallback = { title = "🔄 Switching Playback Method", text = "A playback problem occurred, so the track will restart from the beginning using another method: {title}", color = "yellow" }
-restored = { title = "▶️ Playback Restored", text = "Resuming from where playback stopped before the restart: {title}", color = "green" }
-restored_paused = { title = "⏸️ Playback Restored", text = "Restored the track from before the restart in a paused state. Use {prefix}resume to continue: {title}", color = "yellow" }
+# 復元のカード。本文のほかに、項目を [ui] の部品で組み立てる
+restored = { title = "▶️ Playback Restored", text = "Resuming from where playback stopped before the restart.", color = "green" }
+restored_paused = { title = "⏸️ Playback Restored", text = "Restored the track from before the restart in a paused state. Use {prefix}resume to continue.", color = "yellow" }
 attachment_no_history = { title = "⚠️ Notice", text = "The bot lacks the \"Read Message History\" permission in this channel, so attached tracks will stop being playable after about 24 hours. Grant the permission if you plan to keep them queued.", color = "yellow" }
 title_loading = "Loading title"
 completed = { title = "✅ Finished playing all tracks.", color = "green" }
@@ -123,6 +124,7 @@ lang = { title = "✅ Settings Updated", text = "Bot language set to **English**
 [ui]
 field_title = "Title"
 field_duration = "Duration"
+field_resume_at = "Resumed At"
 field_waiting_name = "In Queue"
 field_waiting = "{count}"
 field_playlist_name = "Playlist"

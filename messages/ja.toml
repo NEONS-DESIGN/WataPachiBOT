@@ -16,8 +16,9 @@ playlist_truncated = { title = "📝 プレイリストをキューに追加", c
 queue_full = { title = "⚠️ 読み込みエラー", text = "キューの上限({limit}曲)に達しているため追加できません。", color = "yellow" }
 rate_limited = { title = "⏳ 待機中", text = "YouTube の利用制限のため、少し待ってから再試行します: {title}", color = "yellow" }
 pipe_fallback = { title = "🔄 再生方式の切り替え", text = "再生に問題が発生したため、別の方式で最初から再生し直します: {title}", color = "yellow" }
-restored = { title = "▶️ 再生の復元", text = "再起動の前の続きから再生します: {title}", color = "green" }
-restored_paused = { title = "⏸️ 再生の復元", text = "再起動の前の曲を一時停止の状態で復元しました。{prefix}resume で再開できます: {title}", color = "yellow" }
+# 復元のカード。本文のほかに、項目を [ui] の部品で組み立てる
+restored = { title = "▶️ 再生の復元", text = "再起動の前の続きから再生します。", color = "green" }
+restored_paused = { title = "⏸️ 再生の復元", text = "再起動の前の曲を一時停止の状態で復元しました。{prefix}resume で再開できます。", color = "yellow" }
 attachment_no_history = { title = "⚠️ 通知", text = "BOT にこのチャンネルの「メッセージ履歴を読む」権限が無いため、添付ファイルの曲は約 24 時間後から再生できなくなります。長く使う場合は権限を付けてください。", color = "yellow" }
 title_loading = "題名を読み込み中"
 completed = { title = "✅ 全てのトラックの再生が終了しました。", color = "green" }
@@ -127,6 +128,7 @@ lang = { title = "✅ 設定更新", text = "Bot の言語を **日本語** に�
 [ui]
 field_title = "タイトル"
 field_duration = "再生時間"
+field_resume_at = "再開箇所"
 field_waiting_name = "待機数"
 field_waiting = "{count} 曲"
 field_playlist_name = "プレイリスト名"

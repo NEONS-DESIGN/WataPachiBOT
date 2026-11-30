@@ -153,7 +153,7 @@ pub(super) fn titled(key: &'static str, title: &str) -> Notice {
 
 /// 曲名を地の文へ差し込む通知を作る。曲名の Markdown を逃がす。
 ///
-/// - 文面の `{title}` が囲み無しで置かれている通知 (`play.restored` など) に使う
+/// - 文面の `{title}` が囲み無しで置かれている通知 (`play.rate_limited` など) に使う
 ///
 /// # 引数
 /// - `key`: メッセージのキー
@@ -164,7 +164,7 @@ pub(super) fn titled(key: &'static str, title: &str) -> Notice {
 ///
 /// # 呼び出し例
 /// ```ignore
-/// self.notify(channel, titled_text(keys::RESTORED, &title));
+/// self.notify(channel, titled_text(keys::RATE_LIMITED, &title));
 /// ```
 pub(super) fn titled_text(key: &'static str, title: &str) -> Notice {
 	titled(key, &escape_markdown(title))

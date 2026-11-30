@@ -9,7 +9,7 @@ use crate::domain::{ChannelId, GuildId, MessageId, TrackKey, UserId};
 pub struct Notice {
 	pub key: &'static str,
 	pub args: Vec<(&'static str, String)>,
-	/// 曲のカード。`play.now_playing`・`play.queued`・`play.playlist_*` だけが持つ
+	/// 曲のカード。`play.now_playing`・`play.queued`・`play.playlist_*`・`play.restored*` だけが持つ
 	pub card: Option<Card>,
 	/// 通知の言語で描く部品の並びの差し込み。差し込みの名前と、部品の文字列のキー (`TEXT_KEYS`) の並び。
 	/// 描くときに各キーを描画し、`ui.list_separator` でつないで本文へ差し込む (権限の名前など)
@@ -46,6 +46,8 @@ pub enum Card {
 	Queued(TrackCard),
 	/// キューに足したプレイリスト (`play.playlist_queued`・`play.playlist_truncated`)
 	Playlist(PlaylistCard),
+	/// 再起動の前の続きから再生を始めた曲 (`play.restored`・`play.restored_paused`)
+	Restored(RestoredCard),
 }
 
 impl Card {
@@ -58,6 +60,7 @@ impl Card {
 	pub fn requester(&self) -> (GuildId, UserId) {
 		match self {
 			Card::NowPlaying(track) | Card::Queued(track) => (track.guild, track.requester),
+			Card::Restored(restored) => (restored.track.guild, restored.track.requester),
 			Card::Playlist(list) => (list.guild, list.requester),
 		}
 	}
@@ -71,6 +74,7 @@ impl Card {
 	pub fn waiting(&self) -> Option<u32> {
 		match self {
 			Card::NowPlaying(track) | Card::Queued(track) => Some(track.waiting),
+			Card::Restored(restored) => Some(restored.track.waiting),
 			Card::Playlist(_) => None,
 		}
 	}
@@ -106,6 +110,14 @@ pub struct TrackCard {
 	pub requester: UserId,
 	/// カードを作った時点のキューの曲数 (キューに追加のカードは追加した後の曲数)
 	pub waiting: u32,
+}
+
+/// 復元のカードの中身。再生中のカードの中身と、再開した位置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredCard {
+	pub track: TrackCard,
+	/// 再開した位置の秒数 (曲の頭からの位置。0 は頭から)
+	pub position_s: u32,
 }
 
 /// 送信済みのメッセージの場所。後から編集するために持つ。

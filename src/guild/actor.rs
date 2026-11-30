@@ -1306,7 +1306,8 @@ impl GuildActor {
 
 	/// 再生の開始を記録し、通知して先読みを進める。
 	///
-	/// - 再生中の通知は曲ごとに 1 回。失敗や回復の後の再開では通知しない。復元の曲は復元の通知を送る
+	/// - 再生中の通知は曲ごとに 1 回。失敗や回復の後の再開では通知しない。復元の曲は復元のカード (再開箇所付き) を送る
+	/// - 最初の再生では、カードの待機数と先読みの対象をキューから 1 回で読む (復元の曲も同じ)
 	/// - 一時停止に戻す予定 (`pause_on_start`) のある曲は一時停止のまま載せてある (`play_stream`) ため、
 	///   音声は呼ばずに Paused として記録する (通知の前に)。
 	///   準備済みの曲 (`start_preloaded`) は、キューから取り出したばかりで予定を持たないため一時停止にならない
@@ -1351,8 +1352,8 @@ impl GuildActor {
 		if current.item.key.kind() == TrackKind::SoundCloud && !title.is_empty() {
 			current.item.title = title;
 		}
-		let restored = current.restored;
 		let start_at = current.start_at;
+		let resume_at = current.restored.then_some(start_at);
 		let item = current.item.clone();
 		self.state = PlayerState::Playing;
 		self.slow = None;
@@ -1362,26 +1363,22 @@ impl GuildActor {
 		if loaded_paused {
 			self.mark_paused_after_restart();
 		}
-		if first_start && !restored {
-			// 再生中のカードの待機数と先読みの対象を、1 回の読み取りでまとめて読む
+		if first_start {
+			// カード (再生中・復元) の待機数と先読みの対象を、1 回の読み取りでまとめて読む
 			match self.read_queue_head().await {
 				Ok((waiting, upcoming)) => {
-					self.announce_start(&item, waiting, thumbnail, webpage_url, restored);
+					self.announce_start(&item, waiting, thumbnail, webpage_url, resume_at);
 					self.prefetch_upcoming(upcoming).await;
 				}
 				Err(error) => {
 					tracing::warn!(guild = self.guild.get(), %error, "キューを読めません。待機数を 0 として扱い、先読みしません");
-					self.announce_start(&item, 0, thumbnail, webpage_url, restored);
+					self.announce_start(&item, 0, thumbnail, webpage_url, resume_at);
 				}
 			}
 			return;
 		}
-		if first_start {
-			self.announce_start(&item, 0, thumbnail, webpage_url, restored);
-		} else {
-			let paused = self.persisted_paused();
-			self.persist_position(start_at, paused).await;
-		}
+		let paused = self.persisted_paused();
+		self.persist_position(start_at, paused).await;
 		self.kick_prefetch().await;
 	}
 

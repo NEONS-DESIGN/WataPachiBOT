@@ -7,7 +7,7 @@
 //! - 保存する一時停止の状態は、Paused か、一時停止に戻す予定 (`pause_on_start`) があるか
 //! - 復元: Idle のときだけ受ける。保存されていたボイスチャンネルへ接続し、解決し (`Priority::Interactive`)、
 //!   保存した位置から再生する。一時停止していた曲は一時停止のまま載せる (`PlayRequest::paused`。音を出さない)。
-//!   最初の再生で、保存されていたテキストチャンネルへ復元を通知する (再生中の通知の代わり)
+//!   最初の再生で、保存されていたテキストチャンネルへ復元のカードを送る (再生中のカードの代わり。再開箇所を足す)
 //! - Idle 以外で復元が届いたら、2 つ目のセッションは始めず、`playback_state` も消さない。
 //!   曲が今のセッションの曲でなければ、キューの先頭へ戻す
 //! - 聞き手が 0 人 (チャンネルが無い場合を含む) の復元が Idle で届いたら、再参加しない。
@@ -28,11 +28,10 @@ use crate::db::playback::{self, PlaybackState};
 use crate::db::queue::{self, NewQueueItem};
 use crate::db::DbError;
 use crate::guild::message::RestoreRequest;
-use crate::guild::notices::{keys, titled, titled_text, with_args};
-use crate::guild::notifier::{Card, TrackCard};
+use crate::guild::notices::{keys, plain, titled, with_args};
+use crate::guild::notifier::{Card, RestoredCard, TrackCard};
 use crate::guild::state::{PlayerState, SessionChannels};
 use crate::guild::store;
-use crate::ui::embed::escape_markdown;
 
 impl GuildActor {
 	/// 定期的な保存の時刻を更新する。`run` のループの先頭で呼ぶ。
@@ -322,18 +321,18 @@ impl GuildActor {
 
 	/// 再生を始めた曲を通知する (曲ごとに最初の再生で 1 回)。
 	///
-	/// - 通常の曲は再生中のカード付きの通知 、復元の曲は復元の通知。一時停止に戻した復元の曲は、`?resume` の案内を添える
+	/// - 通常の曲は再生中のカード、復元の曲は復元のカード (再開箇所を足す)。一時停止に戻した復元の曲は、`?resume` の案内を添える
 	///
 	/// # 引数
 	/// - `item`: 再生を始めた曲
-	/// - `waiting`: 通知を作る時点のキューの曲数 (再生中のカードに載せる)
-	/// - `thumbnail`: 解決で分かった画像の URL (再生中のカードに載せる)
-	/// - `webpage_url`: 解決で分かった曲のページの URL (SoundCloud の番号の形の曲の、再生中のカードのリンクに使う)
-	/// - `restored`: 復元の曲か
+	/// - `waiting`: 通知を作る時点のキューの曲数 (カードに載せる)
+	/// - `thumbnail`: 解決で分かった画像の URL (カードに載せる)
+	/// - `webpage_url`: 解決で分かった曲のページの URL (SoundCloud の番号の形の曲の、カードのリンクに使う)
+	/// - `resume_at`: 復元の曲なら再開した位置、通常の曲なら None
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// self.announce_start(&item, waiting, thumbnail, webpage_url, restored);
+	/// self.announce_start(&item, waiting, thumbnail, webpage_url, resume_at);
 	/// ```
 	pub(super) fn announce_start(
 		&self,
@@ -341,36 +340,40 @@ impl GuildActor {
 		waiting: u32,
 		thumbnail: Option<String>,
 		webpage_url: Option<String>,
-		restored: bool,
+		resume_at: Option<Duration>,
 	) {
 		let Some(channels) = self.channels else {
 			return;
 		};
 		let title = item.title.as_str();
-		let notice = match (restored, self.state) {
-			(false, _) => {
-				let mut notice = titled(keys::NOW_PLAYING, title);
-				notice.card = Some(Card::NowPlaying(TrackCard {
-					guild: self.guild,
-					key: item.key.clone(),
-					title: title.to_owned(),
-					duration_s: item.duration_s,
-					thumbnail,
-					webpage_url,
-					requester: item.requester_id,
-					waiting,
-				}));
-				notice
-			}
-			(true, PlayerState::Paused) => with_args(
-				keys::RESTORED_PAUSED,
-				[
-					(keys::ARG_PREFIX, self.deps.config.bot.prefix.clone()),
-					(keys::ARG_TITLE, escape_markdown(title)),
-				],
-			),
-			(true, _) => titled_text(keys::RESTORED, title),
+		let track = TrackCard {
+			guild: self.guild,
+			key: item.key.clone(),
+			title: title.to_owned(),
+			duration_s: item.duration_s,
+			thumbnail,
+			webpage_url,
+			requester: item.requester_id,
+			waiting,
 		};
+		let Some(position) = resume_at else {
+			let mut notice = titled(keys::NOW_PLAYING, title);
+			notice.card = Some(Card::NowPlaying(track));
+			self.notify_outcome(channels.text, notice);
+			return;
+		};
+		let mut notice = match self.state {
+			PlayerState::Paused => with_args(
+				keys::RESTORED_PAUSED,
+				[(keys::ARG_PREFIX, self.deps.config.bot.prefix.clone())],
+			),
+			_ => plain(keys::RESTORED),
+		};
+		notice.card = Some(Card::Restored(RestoredCard {
+			track,
+			// u32 の秒 (約 136 年) を超える位置は無いが、超えたら上限で表示する
+			position_s: u32::try_from(position.as_secs()).unwrap_or(u32::MAX),
+		}));
 		self.notify_outcome(channels.text, notice);
 	}
 

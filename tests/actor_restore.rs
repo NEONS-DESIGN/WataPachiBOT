@@ -28,6 +28,7 @@ use watapachi_bot::domain::{
 	ChannelId, GuildId, Priority, ResolveError, ResolveErrorCode, TrackKey, UserId,
 };
 use watapachi_bot::guild::message::{GuildCommand, GuildMessage, RestoreRequest};
+use watapachi_bot::guild::notifier::Card;
 use watapachi_bot::guild::restore::restore_all;
 
 /// 時間を止めた試験で、時刻の直前を見るために引く時間。
@@ -336,6 +337,17 @@ async fn restore_keeps_paused_state() {
 	assert_eq!(saved_position(&env), Some((millis(SAVED_AT), true)));
 	assert!(env.has_notice("play.restored_paused"));
 	assert!(!env.has_notice("play.restored"));
+	// 一時停止の復元も、案内の接頭辞を差し込んだ復元のカードにする
+	let (_, notice) = env
+		.notices()
+		.into_iter()
+		.find(|(_, n)| n.key == "play.restored_paused")
+		.expect("一時停止の復元の通知");
+	assert_eq!(notice.args, vec![("prefix", env.config.bot.prefix.clone())]);
+	assert!(matches!(
+		notice.card,
+		Some(Card::Restored(ref card)) if card.position_s == SAVED_AT.as_secs() as u32
+	));
 
 	// ?resume で再開できる (一時停止中として扱われている)
 	// 偽の音声は `start_at` で位置を変えないため、シークした後の位置を指定しておく
@@ -389,7 +401,7 @@ async fn restore_notifies_text_channel() {
 	wait_until("復元の通知", || env.has_notice("play.restored")).await;
 	env.barrier().await;
 
-	// 保存されていたテキストチャンネルへ、曲名を添えて 1 回だけ通知する (再生中の通知は送らない)
+	// 保存されていたテキストチャンネルへ、復元のカードを 1 回だけ送る (再生中の通知は送らない)
 	let restored: Vec<_> = env
 		.notices()
 		.into_iter()
@@ -397,7 +409,16 @@ async fn restore_notifies_text_channel() {
 		.collect();
 	assert_eq!(restored.len(), 1);
 	assert_eq!(restored[0].0, saved_text());
-	assert_eq!(restored[0].1.args, vec![("title", title(&a))]);
+	assert!(restored[0].1.args.is_empty());
+	let Some(Card::Restored(card)) = restored[0].1.card.clone() else {
+		panic!("復元のカードがありません");
+	};
+	assert_eq!(card.position_s, SAVED_AT.as_secs() as u32);
+	assert_eq!(card.track.key, a);
+	assert_eq!(card.track.title, title(&a));
+	assert_eq!(card.track.duration_s, Some(10));
+	assert_eq!(card.track.requester, UserId::new(USER));
+	assert_eq!(card.track.waiting, 0);
 	assert!(!env.has_notice("play.now_playing"));
 	assert!(!env.has_notice("play.preparing"));
 }
@@ -529,6 +550,14 @@ async fn restart_round_trip() {
 	assert_eq!(env.queue_ids(), vec![b.clone()]);
 	assert_eq!(env.playback()[0].item.key, a);
 	assert!(env.has_notice("play.restored"));
+	// 復元のカードの待機数は、残りのキューの曲数
+	let waiting = env
+		.notices()
+		.into_iter()
+		.find(|(_, n)| n.key == "play.restored")
+		.and_then(|(_, n)| n.card)
+		.and_then(|card| card.waiting());
+	assert_eq!(waiting, Some(1));
 	end_track(&env, &a).await;
 	wait_until("2 曲目の再生", || started(&env.audio, &b)).await;
 }

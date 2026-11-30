@@ -103,9 +103,30 @@ pub fn truncate(text: &str, limit: usize) -> String {
 /// assert_eq!(format_duration(None), "--:--");
 /// ```
 pub fn format_duration(secs: Option<u32>) -> String {
-	let Some(secs) = secs.filter(|s| *s > 0) else {
-		return UNKNOWN_DURATION.to_owned();
-	};
+	match secs.filter(|s| *s > 0) {
+		Some(secs) => format_position(secs),
+		None => UNKNOWN_DURATION.to_owned(),
+	}
+}
+
+/// 曲の中の位置の秒数を `MM:SS` (1 時間以上は `HH:MM:SS`) にする。0 は曲の頭の `00:00`。
+///
+/// - 長さの表示 (`format_duration`) と違い、0 を不明として扱わない
+///
+/// # 引数
+/// - `secs`: 曲の頭からの秒数
+///
+/// # 戻り値
+/// 表示用の文字列
+///
+/// # 例
+/// ```
+/// # use watapachi_bot::ui::embed::format_position;
+/// assert_eq!(format_position(601), "10:01");
+/// assert_eq!(format_position(0), "00:00");
+/// assert_eq!(format_position(3661), "01:01:01");
+/// ```
+pub fn format_position(secs: u32) -> String {
 	let (hours, minutes, seconds) = (secs / 3600, secs / 60 % 60, secs % 60);
 	if hours > 0 {
 		format!("{hours:02}:{minutes:02}:{seconds:02}")
@@ -479,7 +500,7 @@ pub struct Requester {
 /// - `notice.lists` の部品は通知の言語で描き、`ui.list_separator` でつないで差し込む
 ///   (題名は 256 文字、本文は 4096 文字で切る)
 /// - 管理者向けの文があれば、`ui.admin_field` の項目 (横に並べない) にする
-/// - `card` があれば、`card_embed` でカードにする
+/// - `card` があれば、`card_embed` でカードにする (本文の差し込みは同じ `args` と `{prefix}`)
 ///
 /// # 引数
 /// - `messages`: メッセージ表
@@ -502,9 +523,6 @@ pub fn notice_embed(
 	notice: &Notice,
 	requester: Option<&Requester>,
 ) -> Embed {
-	if let Some(card) = &notice.card {
-		return card_embed(messages, ui, notice.key, card, requester);
-	}
 	let separator = messages.render(LIST_SEPARATOR_KEY, &[]);
 	let lists: Vec<(&str, String)> = notice
 		.lists
@@ -522,6 +540,9 @@ pub fn notice_embed(
 		.collect();
 	if !args.iter().any(|(name, _)| *name == "prefix") {
 		args.push(("prefix", prefix));
+	}
+	if let Some(card) = &notice.card {
+		return card_embed(messages, ui, notice.key, &args, card, requester);
 	}
 	let rendered = messages.notice(notice.key, &args);
 	let mut builder = titled_builder(&rendered);
@@ -557,16 +578,19 @@ fn titled_builder(rendered: &RenderedNotice) -> EmbedBuilder {
 	}
 }
 
-/// 曲のカードの Embed。題名と色は `key` の通知から取る。
+/// 曲のカードの Embed。題名・本文・色は `key` の通知を `args` で描画したものから取る。
 ///
 /// - 曲 (再生中・キューに追加)：タイトル (100 文字で切ったリンク)、再生時間と待機数 (横並び。待機数は 1 以上のときだけ)、サムネイル
+/// - 復元：曲と同じ項目に、再生時間と待機数の間へ再開箇所 (横並び) を足す
 /// - プレイリスト：プレイリスト名のリンク、追加曲数 (と断った曲数。横並び)、1 曲目のサムネイル
+/// - 通知に本文があれば説明にする (4096 文字で切る)
 /// - `requester` があれば「Requested by: 名前」とアイコンのフッター、無ければメンションの項目 (横並び) を足す
 ///
 /// # 引数
 /// - `messages`: メッセージ表
 /// - `ui`: URL の雛形
 /// - `key`: 通知のキー (`play.now_playing` など)
+/// - `args`: 本文への差し込み (`{prefix}` など)
 /// - `card`: カードの中身
 /// - `requester`: 頼んだ人の表示
 ///
@@ -575,20 +599,29 @@ fn titled_builder(rendered: &RenderedNotice) -> EmbedBuilder {
 ///
 /// # 例
 /// ```ignore
-/// let embed = card_embed(&messages, &config.ui, "play.queued", &card, Some(&requester));
+/// let embed = card_embed(&messages, &config.ui, "play.queued", &[], &card, Some(&requester));
 /// ```
-pub fn card_embed(
+fn card_embed(
 	messages: &Messages,
 	ui: &UiConfig,
 	key: &str,
+	args: &[(&str, &str)],
 	card: &Card,
 	requester: Option<&Requester>,
 ) -> Embed {
-	let rendered = messages.notice(key, &[]);
+	let rendered = messages.notice(key, args);
 	let mut builder = titled_builder(&rendered);
+	if let Some(text) = &rendered.text {
+		builder = builder.description(truncate(text, DESCRIPTION_LIMIT));
+	}
 	let image = match card {
 		Card::NowPlaying(track) | Card::Queued(track) => {
-			builder = track_fields(builder, messages, ui, track);
+			builder = track_fields(builder, messages, ui, track, None);
+			thumbnail_for(ui, &track.key, track.thumbnail.as_deref())
+		}
+		Card::Restored(restored) => {
+			let track = &restored.track;
+			builder = track_fields(builder, messages, ui, track, Some(restored.position_s));
 			thumbnail_for(ui, &track.key, track.thumbnail.as_deref())
 		}
 		Card::Playlist(list) => {
@@ -628,6 +661,7 @@ pub fn card_fallback_embed(messages: &Messages, key: &str, card: &Card) -> Embed
 	let rendered = messages.notice(key, &[]);
 	let name = match card {
 		Card::NowPlaying(track) | Card::Queued(track) => track.title.clone(),
+		Card::Restored(restored) => restored.track.title.clone(),
 		Card::Playlist(list) => list
 			.title
 			.clone()
@@ -644,9 +678,10 @@ pub fn card_fallback_embed(messages: &Messages, key: &str, card: &Card) -> Embed
 	builder.build()
 }
 
-/// 曲のカードの項目 (タイトル、再生時間、待機数) を足す。
+/// 曲のカードの項目 (タイトル、再生時間、再開箇所、待機数) を足す。
 ///
-/// - タイトルは 100 文字で切ってリンクにする。再生時間と待機数は横に並べる
+/// - タイトルは 100 文字で切ってリンクにする。再生時間・再開箇所・待機数は横に並べる
+/// - 再開箇所は `resume_at` があるとき (復元のカード) だけ足す
 /// - 待機数が 0 (キューに次の曲が無い) のときは、待機数の項目を足さない
 ///
 /// # 引数
@@ -654,26 +689,28 @@ pub fn card_fallback_embed(messages: &Messages, key: &str, card: &Card) -> Embed
 /// - `messages`: メッセージ表
 /// - `ui`: URL の雛形
 /// - `track`: 曲のカードの中身
+/// - `resume_at`: 再開した位置の秒数。復元のカードでなければ None
 ///
 /// # 戻り値
 /// 項目を足した組み立て途中の Embed
 ///
 /// # 例
 /// ```ignore
-/// builder = track_fields(builder, messages, ui, track);
+/// builder = track_fields(builder, messages, ui, track, None);
 /// ```
 fn track_fields(
 	builder: EmbedBuilder,
 	messages: &Messages,
 	ui: &UiConfig,
 	track: &TrackCard,
+	resume_at: Option<u32>,
 ) -> EmbedBuilder {
 	let link = title_link(
 		&truncate(&track.title, CARD_TITLE_LIMIT),
 		&card_track_url(ui, track),
 		FIELD_VALUE_LIMIT,
 	);
-	let builder = builder
+	let mut builder = builder
 		.field(EmbedFieldBuilder::new(
 			messages.render("ui.field_title", &[]),
 			link,
@@ -685,6 +722,15 @@ fn track_fields(
 			)
 			.inline(),
 		);
+	if let Some(secs) = resume_at {
+		builder = builder.field(
+			EmbedFieldBuilder::new(
+				messages.render("ui.field_resume_at", &[]),
+				format_position(secs),
+			)
+			.inline(),
+		);
+	}
 	if track.waiting == 0 {
 		return builder;
 	}
