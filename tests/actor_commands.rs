@@ -1295,8 +1295,9 @@ async fn direct_lookup_failure_keys_by_code() {
 	assert!(env.queue_ids().is_empty());
 }
 
+/// 参加の前の確認が権限の不足で断ったら、理由を知らせ、同時に始めた参加の接続は使わずに切断すること。
 #[tokio::test]
-async fn play_denied_by_permission_skips_connect_and_explains() {
+async fn play_denied_by_permission_drops_connection_and_explains() {
 	let env = Env::new();
 	let a = vid('a');
 	env.set_videos(&[&a]);
@@ -1319,10 +1320,37 @@ async fn play_denied_by_permission_skips_connect_and_explains() {
 		Some(vec![("permissions", vec!["ui.perm_connect"])])
 	);
 	assert_eq!(env.access.calls(), vec![(guild(), voice())]);
-	assert_eq!(connects(&env.audio), 0);
+	wait_until("参加の接続の切断", || disconnects(&env.audio) == 1).await;
+	assert_eq!(connects(&env.audio), 1, "確認と参加は同時に始める");
+	assert!(plays(&env.audio).is_empty());
 	assert!(!env.has_notice("error.connect_failed"));
 	assert!(env.queue_ids().is_empty());
 	assert!(env.playback().is_empty());
+}
+
+/// 参加が終わる前に確認が断ったら、参加を待たずに理由を知らせ、遅れて終わった参加の接続を切断すること。
+#[tokio::test]
+async fn denial_before_join_finishes_is_reported_at_once() {
+	let env = Env::new();
+	let a = vid('a');
+	env.set_videos(&[&a]);
+	env.audio.hold_connect();
+	env.access.set(AccessVerdict::Denied(Denial::Full));
+
+	env.play(&watch_url(&a));
+	wait_until("満員の通知", || env.has_notice("error.voice_full")).await;
+	env.barrier().await;
+	assert_eq!(connects(&env.audio), 1);
+	assert_eq!(disconnects(&env.audio), 0, "参加の終わりの前に切断した");
+
+	env.audio.release_connect();
+	wait_until("遅れた参加の接続の切断", || {
+		disconnects(&env.audio) == 1
+	})
+	.await;
+	env.barrier().await;
+	assert!(plays(&env.audio).is_empty());
+	assert!(env.queue_ids().is_empty());
 }
 
 #[tokio::test]
@@ -1339,7 +1367,8 @@ async fn play_into_full_channel_explains() {
 		env.notice_args("error.voice_full"),
 		Some(vec![("channel", format!("<#{VOICE}>"))])
 	);
-	assert_eq!(connects(&env.audio), 0);
+	wait_until("参加の接続の切断", || disconnects(&env.audio) == 1).await;
+	assert!(plays(&env.audio).is_empty());
 	assert!(!env.has_notice("error.connect_failed"));
 }
 
@@ -1381,7 +1410,9 @@ async fn move_denied_does_not_move() {
 	assert_eq!(stops(&env.audio), 0);
 }
 
-/// `?p` の参加の前の確認が応答しなければ、上限時間の後に確かめずに参加すること。
+/// `?p` の参加の前の確認が応答しなければ、上限時間の後に確かめずに参加の接続を使うこと。
+///
+/// - 参加は確認と同時に始めるが、確認の結果が出るまで接続を使わない (再生しない)
 #[tokio::test(start_paused = true)]
 async fn play_check_hang_falls_back_to_joining() {
 	let env = Env::new();
@@ -1392,16 +1423,17 @@ async fn play_check_hang_falls_back_to_joining() {
 	env.play(&watch_url(&a));
 	wait_until("参加の前の確認", || env.access.calls().len() == 1).await;
 	env.barrier().await;
-	assert_eq!(connects(&env.audio), 0, "確認の前に接続した");
+	assert_eq!(connects(&env.audio), 1, "確認と参加は同時に始める");
+	assert!(plays(&env.audio).is_empty(), "確認の結果の前に再生した");
 	let limit = watapachi_bot::audio::limits::VoiceLimits::new(&env.config.voice).access();
 	tokio::time::advance(limit).await;
 	wait_until("再生の開始", || started(&env.audio, &a)).await;
 	assert_eq!(connects(&env.audio), 1);
 }
 
-/// 参加の前の確認の最中に `?leave` したら、確認が終わっても接続しないこと。
+/// 参加の前の確認の最中に `?leave` したら、確認が終わった後に届いた接続を切断し、再生しないこと。
 #[tokio::test(start_paused = true)]
-async fn leave_during_access_check_does_not_connect() {
+async fn leave_during_access_check_drops_late_connection() {
 	let env = Env::new();
 	let a = vid('a');
 	env.set_videos(&[&a]);
@@ -1415,7 +1447,7 @@ async fn leave_during_access_check_does_not_connect() {
 	tokio::time::advance(limit).await;
 	settle().await;
 	env.barrier().await;
-	assert_eq!(connects(&env.audio), 0, "退出の後に接続した");
+	wait_until("遅れた接続の切断", || disconnects(&env.audio) == 1).await;
 	assert!(plays(&env.audio).is_empty());
 	assert!(env.playback().is_empty());
 }

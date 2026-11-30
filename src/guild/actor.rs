@@ -591,8 +591,11 @@ impl GuildActor {
 	///   切断は `VoiceLimits::disconnect` で打ち切り、失敗はログに残すだけ
 	/// - 参加を始める前に取り消しの印 (`connect_cancel`) が立っていたら接続せず、
 	///   `AudioError::NotConnected` を返す (`on_connected` が古い結果として捨てる)
-	/// - 参加の前に権限と満員を確かめる (`check_access`)。断られたら接続せずに `AudioError::Denied` を返す。
-	///   確認の後にも取り消しの印を見る (確認は REST を待つことがあるため)
+	/// - 権限と満員の確認 (`check_access`。REST を待つことがある) と参加を同時に始める (確認の REST の分だけ
+	///   参加を遅らせないため)。確認が断ったら `AudioError::Denied` を返し、参加の結果は使わずに切断する
+	///   (参加が先に終わっていればその場で、まだなら終わるのを別タスクで待って)。
+	///   参加が先に終わっても確認の結果を待つ (話す権限が無いのに入ったままにしないため)
+	/// - 確認の最中の `?leave` では参加は止めない。届いた接続は `on_connected` が古いものとして切断する
 	/// - セッションの始めと、回復の再接続で使う (回復ではセッションの番号を変えない)
 	///
 	/// # 引数
@@ -625,24 +628,30 @@ impl GuildActor {
 			if cancel.load(Ordering::Acquire) {
 				return cancelled();
 			}
-			if let Some(denial) = check_access(
+			// 参加は別タスクへ渡すことがあるため、Box に入れて持つ
+			let mut joining: VoiceCall<'static, Box<dyn VoiceSession>> = Box::pin(async move {
+				with_timeout(limit, audio.connect(guild, channel, events)).await
+			});
+			let checking = check_access(
 				access.as_ref(),
 				access_limit,
 				guild,
 				channel,
 				AccessPurpose::Join,
-			)
-			.await
-			{
-				return GuildMessage::Connected {
-					session,
-					result: Err(AudioError::Denied(denial)),
-				};
-			}
-			if cancel.load(Ordering::Acquire) {
-				return cancelled();
-			}
-			let result = with_timeout(limit, audio.connect(guild, channel, events)).await;
+			);
+			tokio::pin!(checking);
+			let (denial, joined) = tokio::select! {
+				denial = &mut checking => (denial, None),
+				joined = &mut joining => (checking.await, Some(joined)),
+			};
+			let result = match (denial, joined) {
+				(Some(denial), joined) => {
+					abandon_join(guild, disconnect_limit, joined, joining);
+					Err(AudioError::Denied(denial))
+				}
+				(None, Some(joined)) => joined,
+				(None, None) => joining.await,
+			};
 			GuildMessage::Connected {
 				session,
 				result: result.map(VoiceLink),
@@ -2461,6 +2470,40 @@ impl GuildActor {
 	fn slow_threshold(&self) -> Duration {
 		Duration::from_secs(self.deps.config.playback.slow_notice_secs)
 	}
+}
+
+/// 確認が断った参加の結果を使わずに切断する。待たずに返す。
+///
+/// - 参加が終わっていれば (`joined`)、その接続を別タスクで切断する
+/// - まだなら (`joined` が None)、残りの参加 (`joining`) の終わりを別タスクで待ち、接続できていたら切断する
+///   (Songbird の参加は future を捨てても続くため、捨てずに最後まで待つ)
+///
+/// # 引数
+/// - `guild`: ログに出すギルド
+/// - `limit`: 切断の上限時間 (`VoiceLimits::disconnect`)
+/// - `joined`: 終わった参加の結果。まだなら None
+/// - `joining`: 参加の future (`joined` があれば使わない)
+///
+/// # 呼び出し例
+/// ```ignore
+/// abandon_join(guild, disconnect_limit, joined, joining);
+/// ```
+fn abandon_join(
+	guild: GuildId,
+	limit: Duration,
+	joined: Option<Result<Box<dyn VoiceSession>, AudioError>>,
+	joining: VoiceCall<'static, Box<dyn VoiceSession>>,
+) {
+	tokio::spawn(async move {
+		let joined = match joined {
+			Some(joined) => joined,
+			None => joining.await,
+		};
+		if let Ok(voice) = joined {
+			tracing::debug!(guild = guild.get(), "確認が断った参加の接続を切断します");
+			disconnect_within(guild, limit, voice).await;
+		}
+	});
 }
 
 /// 時刻まで待つ。None なら永遠に待つ (`select!` の枝を止めるため)。

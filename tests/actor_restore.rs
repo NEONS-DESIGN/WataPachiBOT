@@ -990,11 +990,16 @@ async fn restore_denied_keeps_queue_and_uses_restore_notice() {
 	env.barrier().await;
 	assert!(!env.has_notice("error.voice_no_permission"));
 	assert!(!env.has_notice("error.connect_failed"));
+	// 確認と参加は同時に始め、断られた参加の接続は再生に使わずに切断する
+	wait_until("断られた参加の接続の切断", || {
+		env.audio.calls().contains(&AudioCall::Disconnect)
+	})
+	.await;
 	assert!(env
 		.audio
 		.calls()
 		.iter()
-		.all(|c| !matches!(c, AudioCall::Connect { .. })));
+		.all(|c| !matches!(c, AudioCall::Play(_))));
 	assert_eq!(env.queue_ids(), vec![a.clone(), b.clone()]);
 	assert!(env.playback().is_empty());
 }

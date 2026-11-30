@@ -1315,7 +1315,13 @@ async fn rejoin_denied_uses_rejoin_failed() {
 	env.barrier().await;
 	assert_left_keeping_queue(&env, &[a.clone(), b.clone()]);
 	assert!(!env.has_notice("error.voice_full"));
-	assert_eq!(connects(&env.audio), 1);
+	// 確認と参加は同時に始め、断られた参加の接続は使わずに切断する
+	assert_eq!(connects(&env.audio), 2);
+	assert_eq!(plays(&env.audio).len(), 1, "断られた参加の接続で再生しない");
+	wait_until("断られた参加の接続の切断", || {
+		env.audio.calls().last() == Some(&AudioCall::Disconnect)
+	})
+	.await;
 }
 
 /// 試験の添付の識別子 (`discord:10/20/<n>`)。
