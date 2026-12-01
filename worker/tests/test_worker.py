@@ -1467,6 +1467,7 @@ def test_niconico_paid_by_login_message(monkeypatch, deno_on_path) -> None:
 		("ERROR: [niconico] sm9: Sensitive content, login required", "age_restricted"),
 		("ERROR: [niconico] sm9: Sensitive content, adjust display settings to watch", "age_restricted"),
 		("ERROR: [niconico] sm9: HTTP Error 404: Not Found", "not_found"),
+		("ERROR: [niconico] sm9: Video unavailable, set to private", "private"),
 	):
 		worker, calls = niconico_worker(monkeypatch, {NICONICO_VIDEO_URL: FakeDownloadError(message)})
 		with pytest.raises(worker_module.NiconicoFailedError) as raised:

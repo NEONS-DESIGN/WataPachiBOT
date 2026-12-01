@@ -314,7 +314,7 @@ pub fn is_niconico_video_id(id: &str) -> bool {
 	})
 }
 
-/// URL のパスを区間に分ける。末尾の `/` による空の区間は除く。
+/// URL のパスを区間に分ける (SoundCloud とニコニコ動画で使う)。末尾の `/` による空の区間は除く。
 ///
 /// # 引数
 /// - `url`: 解釈済みの URL
@@ -323,8 +323,8 @@ pub fn is_niconico_video_id(id: &str) -> bool {
 /// パスの区間。パスを持てない URL なら空
 ///
 /// # 例
-/// `assert_eq!(soundcloud_path_segments(&url), vec!["forss", "flickermood"]);`
-pub fn soundcloud_path_segments(url: &Url) -> Vec<&str> {
+/// `assert_eq!(url_path_segments(&url), vec!["forss", "flickermood"]);`
+pub fn url_path_segments(url: &Url) -> Vec<&str> {
 	let mut segments: Vec<&str> = url.path_segments().map_or_else(Vec::new, Iterator::collect);
 	if segments.last().is_some_and(|last| last.is_empty()) {
 		segments.pop();
@@ -423,7 +423,7 @@ pub fn is_soundcloud_api_segments(segments: &[&str]) -> bool {
 /// # 戻り値
 /// SoundCloud の曲なら true
 fn is_soundcloud_track_url(url: &Url) -> bool {
-	let segments = soundcloud_path_segments(url);
+	let segments = url_path_segments(url);
 	match url.host_str() {
 		Some(SOUNDCLOUD_HOST) => is_soundcloud_track_segments(&segments),
 		Some(SOUNDCLOUD_API_HOST) => is_soundcloud_api_segments(&segments),
@@ -439,7 +439,7 @@ fn is_soundcloud_track_url(url: &Url) -> bool {
 /// # 例
 /// `mask_soundcloud_private_segment(&mut url);`
 fn mask_soundcloud_private_segment(url: &mut Url) {
-	let masked: Vec<String> = soundcloud_path_segments(url)
+	let masked: Vec<String> = url_path_segments(url)
 		.into_iter()
 		.map(|segment| {
 			if is_soundcloud_private_segment(segment) {

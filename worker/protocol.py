@@ -84,6 +84,8 @@ PAID_PATTERN = r"premium members only|ppv video, payment information required|ch
 SENSITIVE_PATTERN = r"sensitive content"
 # ニコニコ動画の有料動画 (PPV など) で、ゲストには形式が出ないときの yt-dlp の失敗の文言。ニコニコ動画の経路だけで paid にする
 NO_FORMATS_PATTERN = r"no video formats found"
+# 投稿者が非公開にした動画 (yt-dlp の HIDDEN_VIDEO) の文言。ニコニコ動画だけ private にする (汎用の分類は not_found)
+HIDDEN_PATTERN = r"set to private"
 
 
 def is_paid_restriction(message: str) -> bool:
@@ -105,7 +107,7 @@ def is_paid_restriction(message: str) -> bool:
 def classify_niconico_error(message: str) -> str:
 	"""
 	ニコニコ動画の取得の失敗をエラーコードへ分類する。
-	- 有料・会員限定と、形式が見つからない失敗 (NO_FORMATS_PATTERN) は paid、センシティブな動画は age_restricted、それ以外は classify_error
+	- 有料・会員限定と、形式が見つからない失敗 (NO_FORMATS_PATTERN) は paid、センシティブな動画は age_restricted、非公開の動画は private、それ以外は classify_error
 	- 形式が見つからない失敗を paid にするのはニコニコ動画だけ (YouTube と SoundCloud は classify_error のまま)
 
 	Args:
@@ -121,6 +123,8 @@ def classify_niconico_error(message: str) -> str:
 		return "paid"
 	if re.search(SENSITIVE_PATTERN, message.lower()):
 		return "age_restricted"
+	if re.search(HIDDEN_PATTERN, message.lower()):
+		return "private"
 	return classify_error(message)
 
 

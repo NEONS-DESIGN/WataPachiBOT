@@ -80,7 +80,7 @@ use crate::audio::ranged::{
 use crate::audio::watch::{ReadActivity, WatchedSource};
 use crate::config::{Config, HlsSourceConfig};
 use crate::db::now_secs;
-use crate::domain::{HlsCookie, ResolveError, ResolvedStream, TrackKey};
+use crate::domain::{HlsCookie, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey};
 
 /// 最初の取得先 (目録の URL・鍵・解決結果の Cookie) の世代。
 const FIRST_GENERATION: u64 = 0;
@@ -119,6 +119,24 @@ impl HlsRefreshConfig {
 			&HlsSourceConfig::from(&config.soundcloud),
 			Duration::from_secs(config.playback.chunk_fetch_timeout_secs),
 			Encryption::Reject,
+		)
+	}
+
+	/// ニコニコ動画の設定 (`[niconico]`) から作る。暗号化 (AES-128) した一覧を受ける。
+	///
+	/// # 引数
+	/// - `config`: 全体の設定
+	///
+	/// # 戻り値
+	/// 一覧の取り直しの設定
+	///
+	/// # 例
+	/// `let hls = HlsRefreshConfig::niconico_from_config(&cfg);`
+	pub fn niconico_from_config(config: &Config) -> Self {
+		Self::from_source(
+			&HlsSourceConfig::from(&config.niconico),
+			Duration::from_secs(config.playback.chunk_fetch_timeout_secs),
+			Encryption::AllowAes128,
 		)
 	}
 
@@ -171,6 +189,34 @@ struct SegmentSources {
 	cookie: Option<HlsCookie>,
 	/// 取得先の世代。取り直すたびに増やし、解いた断片の持ち分をこの世代に結び付ける
 	generation: u64,
+}
+
+/// 取り直しの解決結果に Cookie が無かったときの失敗の文面。
+const MISSING_REFRESH_COOKIE_MESSAGE: &str = "取り直した解決結果に配信の Cookie がありません";
+
+/// 取得先を、今のものより世代が新しいときだけ差し替える。
+///
+/// - 取り直しが重なり、世代の小さい結果が後から届いても、新しい取得先を古いもので上書きしない
+///
+/// # 引数
+/// - `sources`: 今の取得先の入れ物
+/// - `fresh`: 差し替える候補
+///
+/// # 戻り値
+/// 差し替えたら true。今の世代が候補以上なら何もせず false
+///
+/// # 例
+/// `let stored = store_if_newer(&self.sources, fresh);`
+fn store_if_newer(sources: &ArcSwap<SegmentSources>, fresh: SegmentSources) -> bool {
+	let fresh = Arc::new(fresh);
+	let previous = sources.rcu(|current| {
+		if current.generation >= fresh.generation {
+			Arc::clone(current)
+		} else {
+			Arc::clone(&fresh)
+		}
+	});
+	previous.generation < fresh.generation
 }
 
 /// 取得の共有部分。ストリームと取得タスクが `Arc` で共有する。
@@ -342,7 +388,17 @@ impl HlsFetcher {
 		let url = Url::parse(&fresh.url)
 			.map_err(|_| ChunkError::from(HlsError::UnexpectedShape("invalid playlist url")))?;
 		let encrypted = self.is_encrypted();
-		let cookie = if encrypted { fresh.hls_cookie } else { None };
+		let cookie = if encrypted {
+			// 暗号化した配信は Cookie なしでは取れない。付けずに要求せず、最初の解決と同じく内部の失敗にする
+			Some(fresh.hls_cookie.ok_or_else(|| {
+				ChunkError::Refresh(ResolveError::Worker {
+					code: ResolveErrorCode::Internal,
+					message: MISSING_REFRESH_COOKIE_MESSAGE.to_owned(),
+				})
+			})?)
+		} else {
+			None
+		};
 		let cookie_str = cookie.as_ref().map(HlsCookie::as_str);
 		let playlist = fetch_playlist(
 			&self.client,
@@ -396,14 +452,19 @@ impl HlsFetcher {
 			.collect();
 		let expires_at = urls.iter().filter_map(expires_of).min();
 		let generation = self.generations.fetch_add(1, Ordering::SeqCst) + 1;
-		self.sources.store(Arc::new(SegmentSources {
-			urls: Some(urls),
-			expires_at,
-			cipher,
-			cookie,
-			generation,
-		}));
-		self.decrypted.reset(generation);
+		let stored = store_if_newer(
+			&self.sources,
+			SegmentSources {
+				urls: Some(urls),
+				expires_at,
+				cipher,
+				cookie,
+				generation,
+			},
+		);
+		if stored {
+			self.decrypted.reset(generation);
+		}
 		tracing::info!(key = %self.key.log_label(), encrypted, "断片の URL を取り直しました");
 		Ok(())
 	}
@@ -1163,5 +1224,32 @@ impl From<HlsRequest> for Input {
 	/// `let input: Input = request.into();`
 	fn from(request: HlsRequest) -> Self {
 		Input::Lazy(Box::new(request))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// 世代だけを変えた取得先を作る。
+	fn sources_at(generation: u64) -> SegmentSources {
+		SegmentSources {
+			urls: None,
+			expires_at: None,
+			cipher: None,
+			cookie: None,
+			generation,
+		}
+	}
+
+	#[test]
+	fn older_generation_does_not_overwrite_newer() {
+		let sources = ArcSwap::from_pointee(sources_at(1));
+		assert!(store_if_newer(&sources, sources_at(3)));
+		assert!(!store_if_newer(&sources, sources_at(2)));
+		assert_eq!(sources.load().generation, 3);
+		assert!(!store_if_newer(&sources, sources_at(3)));
+		assert!(store_if_newer(&sources, sources_at(4)));
+		assert_eq!(sources.load().generation, 4);
 	}
 }

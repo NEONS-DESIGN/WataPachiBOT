@@ -53,10 +53,10 @@ use twilight_http::Client;
 use crate::audio::access::VoiceAccess;
 use crate::audio::backend::AudioBackend;
 use crate::audio::chunked::{ChunkConfig, UrlRefresher};
-use crate::audio::hls::{Encryption, HlsRefreshConfig};
+use crate::audio::hls::HlsRefreshConfig;
 use crate::audio::pipe::PipeSpec;
 use crate::audio::songbird_backend::{InputFactory, SongbirdBackend};
-use crate::config::{Config, HlsSourceConfig};
+use crate::config::Config;
 use crate::db::{settings, Database};
 use crate::gateway::attachments::{AttachmentSource, DiscordAttachments};
 use crate::gateway::dispatcher::{Dispatcher, DispatcherParts};
@@ -543,11 +543,7 @@ async fn connect(
 		refresher: Arc::clone(&resolver) as Arc<dyn UrlRefresher>,
 		chunk: ChunkConfig::from_config(config),
 		hls_soundcloud: HlsRefreshConfig::soundcloud_from_config(config),
-		hls_niconico: HlsRefreshConfig::from_source(
-			&HlsSourceConfig::from(&config.niconico),
-			Duration::from_secs(config.playback.chunk_fetch_timeout_secs),
-			Encryption::AllowAes128,
-		),
+		hls_niconico: HlsRefreshConfig::niconico_from_config(config),
 		pipe: Arc::clone(pipe),
 		job: Arc::clone(job),
 		watch_url: config.ui.watch_url.clone(),

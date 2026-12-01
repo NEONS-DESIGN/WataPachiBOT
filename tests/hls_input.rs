@@ -21,6 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::runtime::Handle;
 use watapachi_bot::audio::chunked::ChunkError;
 use watapachi_bot::audio::hls::{HlsError, HlsRequest, HlsStream};
+use watapachi_bot::domain::{ResolveError, ResolveErrorCode};
 
 /// io::Error から ChunkError を取り出す。
 fn chunk_error(error: &std::io::Error) -> Option<&ChunkError> {
@@ -846,6 +847,31 @@ async fn encrypted_refresh_replaces_key() {
 	assert_eq!(fixture.server.playlist_fetches(), 1);
 	// 新しい鍵は 1 回だけ取る
 	assert_eq!(fixture.server.request_count(FRESH_KEY_PATH), 1);
+}
+
+#[tokio::test]
+async fn encrypted_refresh_without_cookie_fails() {
+	let fixture = encrypted_fixture(&[]).await;
+	switch_to_fresh_key(&fixture, 3);
+	let mark = fixture.server.requests().len();
+	let refresher = fixture.server.fresh_refresher();
+	let failure = read_until_error(encrypted_request(&fixture, refresher.clone()))
+		.await
+		.expect("失敗が記録されていない");
+	assert!(
+		matches!(
+			*failure,
+			ChunkError::Refresh(ResolveError::Worker {
+				code: ResolveErrorCode::Internal,
+				..
+			})
+		),
+		"想定外のエラー: {failure:?}"
+	);
+	assert_eq!(refresher.calls(), 1, "再試行している");
+	// Cookie なしでは一覧も鍵も要求しない
+	assert_eq!(requests_since(&fixture.server, mark, PLAYLIST_PATH), 0);
+	assert_eq!(requests_since(&fixture.server, mark, FRESH_KEY_PATH), 0);
 }
 
 #[tokio::test]

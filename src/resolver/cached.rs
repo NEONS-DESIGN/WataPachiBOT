@@ -37,8 +37,8 @@ use crate::config::{CacheConfig, PlaybackConfig};
 use crate::db::cache::SECS_PER_DAY;
 use crate::db::{cache, now_secs, Connection, DbError, DbHandles, DbWriter};
 use crate::domain::{
-	is_video_id, HlsCookie, PlaylistMeta, Priority, ResolveError, ResolveErrorCode, ResolvedStream,
-	TrackKey, TrackKind, TrackMeta,
+	is_niconico_video_id, is_video_id, HlsCookie, PlaylistMeta, Priority, ResolveError,
+	ResolveErrorCode, ResolvedStream, TrackKey, TrackKind, TrackMeta, NICONICO_WATCH_PREFIX,
 };
 use crate::guild::query::{
 	normalize_bandcamp_track, normalize_niconico_video, normalize_soundcloud_track,
@@ -572,6 +572,9 @@ fn parse_entry(value: Value, loading: &str) -> Result<TrackMeta, ResolveError> {
 	// ニコニコ動画の ID は 11 文字になりうる (YouTube の動画 ID と同じ形) ため、URL の判定を先にする
 	let (key, provisional) = if let Some(key) = niconico_entry_key(&map)? {
 		(key, None)
+	} else if let Some(key) = niconico_id_key(&id) {
+		// url の無い要素で、id がニコニコ動画の形 (sm + 9 桁は 11 文字) なら YouTube の鍵にしない
+		(key, None)
 	} else if is_video_id(&id) {
 		(TrackKey(id.clone()), None)
 	} else if let Some(key) = bandcamp_entry_key(&map)? {
@@ -614,6 +617,21 @@ fn niconico_entry_key(map: &Map<String, Value>) -> Result<Option<TrackKey>, Reso
 		return Ok(None);
 	};
 	Ok(normalize_niconico_video(&url))
+}
+
+/// 一覧の要素の `id` がニコニコ動画の動画 ID の形なら、その曲の鍵にそろえる。
+///
+/// # 引数
+/// - `id`: 一覧の要素の `id`
+///
+/// # 戻り値
+/// ニコニコ動画の鍵 (ID は小文字にする)。その形でなければ `None`
+///
+/// # 例
+/// `let key = niconico_id_key("sm123456789");`
+fn niconico_id_key(id: &str) -> Option<TrackKey> {
+	let lower = id.to_ascii_lowercase();
+	is_niconico_video_id(&lower).then(|| TrackKey(format!("{NICONICO_WATCH_PREFIX}{lower}")))
 }
 
 /// 一覧の要素の `url` から SoundCloud の曲の鍵を得る。

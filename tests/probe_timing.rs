@@ -717,13 +717,7 @@ async fn niconico_index_and_seek_timing() {
 		hls_http.clone(),
 		config.niconico.clone(),
 	);
-	let hls_config = || {
-		HlsRefreshConfig::from_source(
-			&HlsSourceConfig::from(&config.niconico),
-			Duration::from_secs(config.playback.chunk_fetch_timeout_secs),
-			Encryption::AllowAes128,
-		)
-	};
+	let hls_config = || HlsRefreshConfig::niconico_from_config(&config);
 
 	for key in &keys {
 		let label = key.log_label();
@@ -742,10 +736,12 @@ async fn niconico_index_and_seek_timing() {
 		let Some(first_index) = first.hls.clone() else {
 			// 目録なしで流す失敗 (想定の形から外れた一覧など) は解決の失敗にならないため、
 			// 手順をやり直して理由を表示し、この動画を飛ばす
-			let stream = cached.resolve(key, Priority::Interactive).await.unwrap();
-			let reason = match niconico_index(&hls_http, &stream, &config).await {
-				Ok(_) => "やり直しでは作れた".to_owned(),
-				Err(reason) => reason,
+			let reason = match cached.resolve(key, Priority::Interactive).await {
+				Ok(stream) => match niconico_index(&hls_http, &stream, &config).await {
+					Ok(_) => "やり直しでは作れた".to_owned(),
+					Err(reason) => reason,
+				},
+				Err(error) => format!("やり直しの解決に失敗: {error}"),
 			};
 			println!("[niconico {label}] 目録が作られなかったため飛ばす: {reason}");
 			continue;

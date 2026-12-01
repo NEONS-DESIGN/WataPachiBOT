@@ -1,8 +1,8 @@
 //! `?p` の引数の分類。
-//! - URL なら YouTube の動画かプレイリストか、SoundCloud の曲かプレイリストか、Bandcamp の曲かアルバムか、
+//! - URL なら YouTube の動画かプレイリストか、SoundCloud の曲かプレイリストか、ニコニコ動画の動画かマイリストか、Bandcamp の曲かアルバムか、
 //!   それ以外の直リンクかを見分ける
-//! - YouTube と SoundCloud と Bandcamp の知らない形の URL、認証情報つきの URL、長すぎる URL は受け付けない
-//! - 上の 3 つのサイト以外の http(s) の URL は、音声ファイルの直リンクの曲として扱う
+//! - YouTube と SoundCloud とニコニコ動画と Bandcamp の知らない形の URL、認証情報つきの URL、長すぎる URL は受け付けない
+//! - 上の 4 つのサイト以外の http(s) の URL は、音声ファイルの直リンクの曲として扱う
 //! - `watch?v=X&list=Y` は動画 X だけを再生する (プレイリストとして扱わない)
 //! - URL でない文字列は検索語として扱う。囲みと空白を除いて何も残らなければ `Empty` (検索しない)
 //! - 呼び出し: `match query::classify(text) { Query::Track(key) => ..., ... }`
@@ -12,7 +12,7 @@ use url::Url;
 use crate::domain::{
 	is_niconico_video_id, is_soundcloud_api_segments, is_soundcloud_name,
 	is_soundcloud_private_segment, is_soundcloud_track_segments, is_video_id, is_youtube_host,
-	soundcloud_path_segments, TrackKey, NICONICO_MYLIST_PREFIX, NICONICO_WATCH_PREFIX,
+	url_path_segments, TrackKey, NICONICO_MYLIST_PREFIX, NICONICO_WATCH_PREFIX,
 	SOUNDCLOUD_API_HOST, SOUNDCLOUD_HOST, SOUNDCLOUD_RESERVED, SOUNDCLOUD_SECRET_QUERY,
 	SOUNDCLOUD_SHORT_HOST, YOUTUBE_HOSTS, YOUTUBE_SHORT_HOST as SHORT_HOST,
 };
@@ -97,7 +97,7 @@ pub enum Query {
 /// `?p` の引数を分類する。
 ///
 /// - 前後の空白と、Discord で埋め込みを抑える `<...>` の囲みを外し、囲みの内側の前後の空白も除いてから見る
-/// - `http://` か `https://` で始まるもの、または空白を含まず YouTube のホストと `/` で始まるものを URL とみなす
+/// - `http://` か `https://` で始まるもの、または空白を含まず YouTube かニコニコ動画のホストと `/` で始まるものを URL とみなす
 ///
 /// # 引数
 /// - `text`: `?p` の後ろの文字列
@@ -142,6 +142,8 @@ fn starts_with_known_host(lower: &str) -> bool {
 	YOUTUBE_HOSTS
 		.iter()
 		.chain(std::iter::once(&SHORT_HOST))
+		.chain(std::iter::once(&NICONICO_SHORT_HOST))
+		.chain(NICONICO_PAGE_HOSTS.iter())
 		.any(|host| {
 			lower
 				.strip_prefix(host)
@@ -155,7 +157,7 @@ fn starts_with_known_host(lower: &str) -> bool {
 /// - `url`: http または https の URL
 ///
 /// # 戻り値
-/// 曲、プレイリスト、または `Unsupported`。判定は YouTube、SoundCloud、Bandcamp、直リンクの順
+/// 曲、プレイリスト、または `Unsupported`。判定は YouTube、SoundCloud、ニコニコ動画、Bandcamp、直リンクの順
 fn classify_url(url: &Url) -> Query {
 	let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
 		return Query::Unsupported;
@@ -256,7 +258,7 @@ pub fn normalize_niconico_video(url: &Url) -> Option<TrackKey> {
 		return None;
 	}
 	let host = url.host_str()?.to_ascii_lowercase();
-	let segments = soundcloud_path_segments(url);
+	let segments = url_path_segments(url);
 	let id = if host == NICONICO_SHORT_HOST {
 		match segments.as_slice() {
 			[id] => *id,
@@ -300,7 +302,7 @@ pub fn normalize_niconico_mylist(url: &Url) -> Option<String> {
 		return None;
 	}
 	let host = url.host_str()?.to_ascii_lowercase();
-	let segments = soundcloud_path_segments(url);
+	let segments = url_path_segments(url);
 	let number = if host == NICONICO_SHORT_HOST {
 		match segments.as_slice() {
 			[kind, number] if *kind == NICONICO_MYLIST_SEGMENT => *number,
@@ -377,7 +379,7 @@ fn classify_niconico(url: &Url) -> Query {
 /// ```
 pub fn normalize_soundcloud_track(url: &Url) -> Option<TrackKey> {
 	let host = url.host_str()?.to_ascii_lowercase();
-	let segments = soundcloud_path_segments(url);
+	let segments = url_path_segments(url);
 	if host == SOUNDCLOUD_API_HOST {
 		if !is_soundcloud_api_segments(&segments) {
 			return None;
@@ -429,7 +431,7 @@ pub fn normalize_soundcloud_set(url: &Url) -> Option<String> {
 	if !is_soundcloud_page_host(&host) {
 		return None;
 	}
-	let segments = soundcloud_path_segments(url);
+	let segments = url_path_segments(url);
 	let shape_ok = match segments.len() {
 		SOUNDCLOUD_SET_SEGMENTS => true,
 		SOUNDCLOUD_PRIVATE_SET_SEGMENTS => {
@@ -469,7 +471,7 @@ fn classify_soundcloud(url: &Url, host: &str) -> Query {
 		return Query::SoundCloudUnsupported;
 	}
 	if host == SOUNDCLOUD_SHORT_HOST {
-		return match soundcloud_path_segments(url).as_slice() {
+		return match url_path_segments(url).as_slice() {
 			[code] if is_soundcloud_name(code) => Url::parse(&format!(
 				"{SOUNDCLOUD_SCHEME}://{SOUNDCLOUD_SHORT_HOST}/{code}"
 			))
@@ -957,6 +959,8 @@ mod tests {
 			"https://nico.ms/sm9",
 			"<https://nico.ms/sm9>",
 			"http://www.nicovideo.jp/watch/sm9",
+			"nico.ms/sm9",
+			"sp.nicovideo.jp/watch/sm9",
 		] {
 			assert_eq!(classify(text), watch, "{text}");
 		}
@@ -965,11 +969,13 @@ mod tests {
 			"https://www.nicovideo.jp/mylist/3291521",
 			"https://www.nicovideo.jp/user/317063/mylist/3291521",
 			"https://nico.ms/mylist/3291521",
+			"www.nicovideo.jp/mylist/3291521",
 		] {
 			assert_eq!(classify(text), mylist, "{text}");
 		}
 		for text in [
 			"https://nico.ms/l/sm9",
+			"nico.ms/l/sm9",
 			"https://www.nicovideo.jp/watch/lv123",
 			"https://www.nicovideo.jp/series/1",
 			"https://www.nicovideo.jp/user/317063",

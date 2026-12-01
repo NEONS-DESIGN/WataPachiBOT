@@ -1251,7 +1251,8 @@ async fn niconico_entry_parsing() {
 			{"id": "sm1405937", "url": "https://www.nicovideo.jp/watch/sm1405937", "title": "Nico A", "duration": 211},
 			{"id": "so2", "url": "https://www.nicovideo.jp/watch/so2", "title": null, "duration": null},
 			{"id": "9", "url": "https://www.nicovideo.jp/user/9", "title": "Not video", "duration": 1},
-			{"id": "10", "title": null}
+			{"id": "10", "title": null},
+			{"id": "SM123456789", "title": "No url", "duration": 5}
 		]
 	}))]);
 	let list = f
@@ -1264,7 +1265,8 @@ async fn niconico_entry_parsing() {
 		keys,
 		[
 			"https://www.nicovideo.jp/watch/sm1405937",
-			"https://www.nicovideo.jp/watch/so2"
+			"https://www.nicovideo.jp/watch/so2",
+			"https://www.nicovideo.jp/watch/sm123456789"
 		]
 	);
 	assert_eq!(list.entries[0].title, "Nico A");
