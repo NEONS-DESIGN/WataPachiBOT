@@ -7,6 +7,9 @@
 //! - 環境変数 `WATAPACHI_PROBE_SOUNDCLOUD_URL` があれば、その SoundCloud の曲を本物のワーカーで解決し、
 //!   目録・最初のパケット・シーク・位置からの作り直しの時間を測る (`soundcloud_index_and_seek_timing`)。
 //!   設定は `config.toml` (無ければ `config.example.toml`)、python は Bot と同じ選び方 (`current.json`) で決める
+//! - 環境変数 `NICONICO_PROBE_URLS` (カンマ区切り) があれば、そのニコニコ動画の動画を本物のワーカーで解決し、
+//!   解決から最初のパケット・目録・シーク・位置からの作り直しの時間を測る (`niconico_index_and_seek_timing`)。
+//!   Cookie はワーカーの設定 (`worker.cookies_browser`) のブラウザのものを使う
 //!
 //! 実行: `cargo test --release --test probe_timing -- --ignored --nocapture`
 
@@ -31,7 +34,8 @@ use watapachi_bot::audio::chunked::{
 	ChunkConfig, ChunkedRequest, UrlRefresher, EXPIRY_RECHECK_INTERVAL,
 };
 use watapachi_bot::audio::hls::{
-	build_index, fetch_playlist, Encryption, HlsIndex, HlsRefreshConfig, HlsRequest, HostPolicy,
+	build_index, fetch_key, fetch_playlist, Encryption, HlsIndex, HlsRefreshConfig, HlsRequest,
+	HostPolicy, SegmentCipher,
 };
 use watapachi_bot::config::{Config, HlsSourceConfig};
 use watapachi_bot::db::Database;
@@ -39,8 +43,10 @@ use watapachi_bot::domain::{Priority, ResolveError, ResolvedStream, TrackKey, Tr
 use watapachi_bot::guild::query::{classify, Query};
 use watapachi_bot::platform::job::Job;
 use watapachi_bot::resolver::cached::{CachedResolver, HttpStreamLength};
+use watapachi_bot::resolver::niconico::NiconicoResolver;
 use watapachi_bot::resolver::pool::{WorkerClient, WorkerPool};
 use watapachi_bot::resolver::soundcloud::SoundCloudResolver;
+use watapachi_bot::resolver::Resolver;
 use watapachi_bot::update::envs::{select_python, EnvStore};
 
 use range_server::RangeServer;
@@ -73,6 +79,12 @@ const CONFIG_PATH: &str = "config.toml";
 const CONFIG_EXAMPLE_PATH: &str = "config.example.toml";
 /// SoundCloud の曲の題名が分かるまでの仮の題名 (計測では表示しない)。
 const LOADING_TITLE: &str = "probe";
+/// ニコニコ動画の動画の URL (カンマ区切り) を持つ環境変数。
+const ENV_NICONICO: &str = "NICONICO_PROBE_URLS";
+/// ニコニコ動画の計測の回数 (動画ごとに中央値を出す)。
+const NICONICO_RUNS: usize = 3;
+/// ニコニコ動画でシークする位置 (長さに対する割合)。
+const NICONICO_SEEK_RATIO: f64 = 0.8;
 
 /// 取り直しを使わない偽の UrlRefresher。呼ばれたら失敗を返す。
 struct NoRefresh;
@@ -282,7 +294,8 @@ fn describe(times: &[Duration]) -> String {
 /// - `client`: 転送をたどらない HTTP クライアント
 /// - `stream`: 解決結果
 /// - `index`: 断片の目録
-/// - `config`: 設定全体 (チャンクと取り直しの設定に使う)
+/// - `config`: 設定全体 (チャンクの設定に使う)
+/// - `hls`: 一覧の取り直しの設定 (曲の種類に合うもの)
 /// - `start_at`: シークの先 (秒)
 ///
 /// # 戻り値
@@ -292,6 +305,7 @@ async fn open_hls(
 	stream: &ResolvedStream,
 	index: Arc<HlsIndex>,
 	config: &Config,
+	hls: HlsRefreshConfig,
 	start_at: Option<f64>,
 ) -> Result<(Parsed, Option<f64>), String> {
 	let request = HlsRequest::new(
@@ -300,7 +314,7 @@ async fn open_hls(
 		index,
 		Arc::new(NoRefresh),
 		ChunkConfig::from_config(config),
-		HlsRefreshConfig::soundcloud_from_config(config),
+		hls,
 	);
 	let input: Input = request.into();
 	let playable = input
@@ -518,9 +532,16 @@ async fn soundcloud_index_and_seek_timing() {
 		assert_eq!(rebuilt.total_len(), index.total_len());
 
 		let started = Instant::now();
-		let (parsed, _) = open_hls(&hls_http, &stream, Arc::clone(&index), &config, None)
-			.await
-			.unwrap();
+		let (parsed, _) = open_hls(
+			&hls_http,
+			&stream,
+			Arc::clone(&index),
+			&config,
+			HlsRefreshConfig::soundcloud_from_config(&config),
+			None,
+		)
+		.await
+		.unwrap();
 		firsts.push(started.elapsed());
 
 		let started = Instant::now();
@@ -534,10 +555,16 @@ async fn soundcloud_index_and_seek_timing() {
 			.unwrap();
 		restore_resolves.push(started.elapsed());
 		let fresh_index = fresh.hls.clone().expect("作り直しで目録が作られなかった");
-		let (_restored, restored_at) =
-			open_hls(&hls_http, &fresh, fresh_index, &config, Some(target))
-				.await
-				.unwrap();
+		let (_restored, restored_at) = open_hls(
+			&hls_http,
+			&fresh,
+			fresh_index,
+			&config,
+			HlsRefreshConfig::soundcloud_from_config(&config),
+			Some(target),
+		)
+		.await
+		.unwrap();
 		restores.push(started.elapsed());
 		println!(
 			"[soundcloud] {} 回目: シークの着地 {:.2} 秒、作り直しの着地 {:.2} 秒",
@@ -564,5 +591,252 @@ async fn soundcloud_index_and_seek_timing() {
 		"[soundcloud] 作り直しのうち解決 + 目録: {}",
 		describe(&restore_resolves)
 	);
+	pool.shutdown().await;
+}
+
+/// ニコニコ動画の解決結果から、一覧を取り、鍵を 1 回だけ取って暗号化した断片の目録を作る。
+///
+/// - `NiconicoResolver` が解決の中で行う手順 (一覧 → 鍵 → 目録) と同じ。時間を解決と分けて測るために使う
+/// - 鍵の URL は 1 回しか使えない配信があるため、同じ解決結果で 2 回呼ばない
+///
+/// # 引数
+/// - `client`: 転送をたどらない HTTP クライアント
+/// - `stream`: ワーカーの解決結果 (`url` は一覧の URL、`hls_cookie` を要求に付ける)
+/// - `config`: 設定全体 (`[niconico]` を使う)
+///
+/// # 戻り値
+/// 断片の目録。失敗なら理由の文字列 (URL・鍵・Cookie は含めない)
+///
+/// # 例
+/// `let index = niconico_index(&hls_http, &stream, &config).await?;`
+async fn niconico_index(
+	client: &reqwest::Client,
+	stream: &ResolvedStream,
+	config: &Config,
+) -> Result<HlsIndex, String> {
+	let source = HlsSourceConfig::from(&config.niconico);
+	let policy = HostPolicy::from_source(&source);
+	let limit = Duration::from_secs(config.niconico.index_timeout_secs);
+	let url = Url::parse(&stream.url).map_err(|_| "一覧の URL を読めない".to_owned())?;
+	let cookie = stream
+		.hls_cookie
+		.as_ref()
+		.map(|cookie| cookie.as_str().to_owned())
+		.ok_or_else(|| "解決結果に配信の Cookie が無い".to_owned())?;
+	let playlist = fetch_playlist(
+		client,
+		&url,
+		&policy,
+		config.niconico.max_segments,
+		limit,
+		Some(&cookie),
+		Encryption::AllowAes128,
+	)
+	.await
+	.map_err(|e| format!("一覧の取得に失敗: {e}"))?;
+	let cipher = match playlist.key() {
+		Some(key_ref) => {
+			let key = fetch_key(client, key_ref.uri(), &policy, Some(&cookie), limit)
+				.await
+				.map_err(|e| format!("鍵の取得に失敗: {e}"))?;
+			Some(SegmentCipher::new(
+				key,
+				key_ref.iv(),
+				playlist.media_sequence(),
+			))
+		}
+		None => None,
+	};
+	build_index(client, playlist, &source, cipher, Some(&cookie))
+		.await
+		.map_err(|e| format!("目録の作成に失敗: {e}"))
+}
+
+/// ニコニコ動画の動画を本物のワーカーで解決し、解決から最初のパケット・目録・シーク・位置からの作り直しの時間を測る。
+///
+/// - 環境変数 `NICONICO_PROBE_URLS` (カンマ区切り) の動画を使う。未設定なら飛ばす
+/// - 動画ごとに、最初に `NiconicoResolver::resolve` で 1 回解決して形を表示する
+///   (最初の動画ではワーカーの起動の時間を含む)
+/// - 各回で次を測り、動画ごとに `NICONICO_RUNS` 回の中央値を出す
+///   - ワーカー: `CachedResolver` の解決 (ニコニコ動画は解決のキャッシュを使わない)
+///   - 目録: 一覧 + 鍵 + 目録 (`NiconicoResolver` の解決の中の手順と同じ)
+///   - 解決から最初のパケット: ワーカー + 目録 + 入力の作成から最初のパケットまで
+///   - シーク: 読み始めた入力で長さの `NICONICO_SEEK_RATIO` の位置へシークし、次のパケットまで
+///   - 作り直し: `NiconicoResolver::refresh` (解決と目録) から、同じ位置へシークして最初のパケットまで
+/// - 一覧・鍵・断片の URL、鍵、Cookie は表示しない
+/// - 実行: `NICONICO_PROBE_URLS=https://www.nicovideo.jp/watch/sm9 cargo test --release --test probe_timing niconico -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn niconico_index_and_seek_timing() {
+	let Ok(urls) = std::env::var(ENV_NICONICO) else {
+		println!("{ENV_NICONICO} が未設定のためニコニコ動画の計測を飛ばす");
+		return;
+	};
+	let keys: Vec<TrackKey> = urls
+		.split(',')
+		.map(str::trim)
+		.filter(|url| !url.is_empty())
+		.map(|url| match classify(url) {
+			Query::Track(key) if key.kind() == TrackKind::Niconico => key,
+			other => panic!("{ENV_NICONICO} にニコニコ動画の動画でない URL がある: {other:?}"),
+		})
+		.collect();
+	let config = load_probe_config().unwrap();
+	let store = EnvStore::new(&config.paths.worker_envs);
+	let (python, _) = select_python(&store, &config.paths.worker_python);
+	println!("[niconico] python: {}", python.display());
+	let job = Arc::new(Job::new().unwrap());
+	let pool = Arc::new(WorkerPool::start(
+		worker_spec(&config, &python),
+		&config.worker,
+		job,
+	));
+	let dir = tempfile::tempdir().unwrap();
+	let database = Database::open(&dir.path().join("probe.db"), &config.db).unwrap();
+	// 別の試験が先に入れていれば Err が返るが、入っていることに変わりはない
+	let _ = rustls::crypto::ring::default_provider().install_default();
+	let media_http = reqwest::Client::builder().build().unwrap();
+	let hls_http = reqwest::Client::builder()
+		.redirect(reqwest::redirect::Policy::none())
+		.build()
+		.unwrap();
+	let length = HttpStreamLength::new(
+		media_http,
+		Duration::from_secs(config.playback.chunk_fetch_timeout_secs),
+	);
+	let cached = Arc::new(CachedResolver::new(
+		Arc::clone(&pool) as Arc<dyn WorkerClient>,
+		database.handles.clone(),
+		Arc::new(length),
+		config.cache.clone(),
+		config.playback.clone(),
+		LOADING_TITLE.to_owned(),
+	));
+	let niconico = NiconicoResolver::new(
+		Arc::clone(&cached),
+		hls_http.clone(),
+		config.niconico.clone(),
+	);
+	let hls_config = || {
+		HlsRefreshConfig::from_source(
+			&HlsSourceConfig::from(&config.niconico),
+			Duration::from_secs(config.playback.chunk_fetch_timeout_secs),
+			Encryption::AllowAes128,
+		)
+	};
+
+	for key in &keys {
+		let label = key.log_label();
+		let warm = Instant::now();
+		let first = match niconico.resolve(key, Priority::Interactive).await {
+			Ok(first) => first,
+			Err(e) => {
+				println!("[niconico {label}] 解決に失敗したため飛ばす: {e}");
+				continue;
+			}
+		};
+		println!(
+			"[niconico {label}] 最初の解決 (ワーカー + 目録): {:.0} ms",
+			warm.elapsed().as_secs_f64() * 1000.0
+		);
+		let Some(first_index) = first.hls.clone() else {
+			// 目録なしで流す失敗 (想定の形から外れた一覧など) は解決の失敗にならないため、
+			// 手順をやり直して理由を表示し、この動画を飛ばす
+			let stream = cached.resolve(key, Priority::Interactive).await.unwrap();
+			let reason = match niconico_index(&hls_http, &stream, &config).await {
+				Ok(_) => "やり直しでは作れた".to_owned(),
+				Err(reason) => reason,
+			};
+			println!("[niconico {label}] 目録が作られなかったため飛ばす: {reason}");
+			continue;
+		};
+		let total_secs: f64 = first_index
+			.segments()
+			.iter()
+			.map(|s| s.duration().as_secs_f64())
+			.sum();
+		let target = total_secs * NICONICO_SEEK_RATIO;
+		println!(
+			"[niconico {label}] 形式 {}、断片 {}、長さ {:.1} 秒、全長 {} バイト、見出し {} バイト、暗号化 {}、シークの先 {:.1} 秒",
+			first.format_id,
+			first_index.segments().len(),
+			total_secs,
+			first_index.total_len(),
+			first_index.head().len(),
+			first_index.cipher().is_some(),
+			target
+		);
+
+		let mut workers = Vec::new();
+		let mut indexes = Vec::new();
+		let mut firsts = Vec::new();
+		let mut seeks = Vec::new();
+		let mut restores = Vec::new();
+		let mut restore_resolves = Vec::new();
+		for run in 0..NICONICO_RUNS {
+			let started = Instant::now();
+			let mut stream = cached.resolve(key, Priority::Interactive).await.unwrap();
+			workers.push(started.elapsed());
+			let index_started = Instant::now();
+			let index = Arc::new(niconico_index(&hls_http, &stream, &config).await.unwrap());
+			indexes.push(index_started.elapsed());
+			stream.filesize = index.total_len();
+			stream.hls = Some(Arc::clone(&index));
+			let (parsed, _) = open_hls(&hls_http, &stream, index, &config, hls_config(), None)
+				.await
+				.unwrap();
+			firsts.push(started.elapsed());
+
+			let started = Instant::now();
+			let (_parsed, landed) = seek_and_read(parsed, target).await.unwrap();
+			seeks.push(started.elapsed());
+
+			let started = Instant::now();
+			let fresh = niconico
+				.refresh(key, Some(&stream.format_id))
+				.await
+				.unwrap();
+			restore_resolves.push(started.elapsed());
+			let fresh_index = fresh.hls.clone().expect("作り直しで目録が作られなかった");
+			let (_restored, restored_at) = open_hls(
+				&hls_http,
+				&fresh,
+				fresh_index,
+				&config,
+				hls_config(),
+				Some(target),
+			)
+			.await
+			.unwrap();
+			restores.push(started.elapsed());
+			println!(
+				"[niconico {label}] {} 回目: シークの着地 {:.2} 秒、作り直しの着地 {:.2} 秒",
+				run + 1,
+				landed,
+				restored_at.unwrap_or(f64::NAN)
+			);
+		}
+		println!("[niconico {label}] ワーカーの解決: {}", describe(&workers));
+		println!(
+			"[niconico {label}] 目録 (一覧 + 鍵 + 見出し): {}",
+			describe(&indexes)
+		);
+		println!(
+			"[niconico {label}] 解決から最初のパケット (ワーカー + 目録 + 開く): {}",
+			describe(&firsts)
+		);
+		println!(
+			"[niconico {label}] シークから次のパケット: {}",
+			describe(&seeks)
+		);
+		println!(
+			"[niconico {label}] 作り直し (解決 + 目録 + 開いてシークし最初のパケット): {}",
+			describe(&restores)
+		);
+		println!(
+			"[niconico {label}] 作り直しのうち解決 + 目録: {}",
+			describe(&restore_resolves)
+		);
+	}
 	pool.shutdown().await;
 }
