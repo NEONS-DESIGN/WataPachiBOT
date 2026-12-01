@@ -408,23 +408,30 @@ impl HlsFetcher {
 		Ok(())
 	}
 
-	/// 暗号化した断片を丸ごと取って解き、中身を持ち分に入れる。1 回だけ要求する。
+	/// 暗号化した断片を丸ごと取って解き、中身を持ち分に入れ、断片のファイルの中の範囲を切り出して返す。1 回だけ要求する。
 	///
 	/// - URL・鍵・Cookie は今の取得先 (`sources`) のものを使う。持ち分は取得先の世代に結び付ける
 	///
 	/// # 引数
 	/// - `segment`: 断片の番号
+	/// - `file_start`: 断片のファイルの中の開始バイト。中身の中にあること
+	/// - `file_end`: 断片のファイルの中の終了バイト (含まない)
 	///
 	/// # 戻り値
-	/// 断片の中身 (`payload_len` バイト)
+	/// 切り出したバイト列 (長さは `file_end - file_start`)
 	///
 	/// # エラー
-	/// `fetch_payload` のエラー。番号が範囲の外、取得先が鍵を持たない、Cookie が見出しの値に使えないときは
-	/// `Source` (`HlsError::UnexpectedShape`)
+	/// `fetch_payload` のエラー。番号が範囲の外、取得先が鍵を持たない、Cookie が見出しの値に使えない、
+	/// 範囲が中身の外のときは `Source` (`HlsError::UnexpectedShape`)
 	///
 	/// # 例
-	/// `let payload = self.fetch_decrypted(3).await?;`
-	async fn fetch_decrypted(&self, segment: usize) -> Result<Bytes, ChunkError> {
+	/// `let data = self.fetch_decrypted(3, 1200, 5296).await?;`
+	async fn fetch_decrypted(
+		&self,
+		segment: usize,
+		file_start: u64,
+		file_end: u64,
+	) -> Result<Bytes, ChunkError> {
 		let sources = self.sources.load_full();
 		let (Some(url), Some(indexed)) = (
 			self.url_in(&sources, segment),
@@ -452,7 +459,7 @@ impl HlsFetcher {
 		.await?;
 		self.decrypted
 			.insert(sources.generation, segment, payload.clone());
-		Ok(payload)
+		slice_payload(&payload, indexed, file_start, file_end)
 	}
 
 	/// 持ち分にある断片の中身から、断片のファイルの中の範囲を切り出す。通信しない。
@@ -495,15 +502,11 @@ impl HlsFetcher {
 		file_start: u64,
 		file_end: u64,
 	) -> Result<Bytes, ChunkError> {
-		if !self.is_encrypted() {
-			return self.fetch_once(segment, file_start, file_end).await;
+		if self.is_encrypted() {
+			self.fetch_decrypted(segment, file_start, file_end).await
+		} else {
+			self.fetch_once(segment, file_start, file_end).await
 		}
-		let payload = self.fetch_decrypted(segment).await?;
-		let indexed =
-			self.index.segments().get(segment).ok_or_else(|| {
-				ChunkError::from(HlsError::UnexpectedShape("segment out of range"))
-			})?;
-		slice_payload(&payload, indexed, file_start, file_end)
 	}
 
 	/// 断片のファイルの範囲を 1 回だけ要求する。
@@ -822,10 +825,16 @@ impl HlsStream {
 		self.fetcher.failure.clone()
 	}
 
-	/// 解いて持っている断片の番号を返す (試験と診断用)。暗号化しない目録では常に空。
+	/// 解いて持っている断片の番号を返す。試験と診断のためのもので、再生の処理からは使わない。
+	///
+	/// - 暗号化しない目録では常に空
+	///
+	/// # 戻り値
+	/// 持っている断片の番号 (古く使った順)
 	///
 	/// # 例
 	/// `assert!(stream.decrypted_segments().len() <= 2);`
+	#[doc(hidden)]
 	pub fn decrypted_segments(&self) -> Vec<usize> {
 		self.fetcher.decrypted.segments()
 	}

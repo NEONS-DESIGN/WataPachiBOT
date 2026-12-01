@@ -117,7 +117,11 @@ impl DecryptedCache {
 		inner.entries.push_back((segment, payload));
 	}
 
-	/// 世代を替え、持ち分をすべて捨てる。取り直しで取得先を差し替えた後に呼ぶ。
+	/// 世代を進め、持ち分をすべて捨てる。取り直しで取得先を差し替えた後に呼ぶ。
+	///
+	/// - 世代は進めるだけで戻さない。取り直しが重なり、後から差し替えた側の `reset` が先に来ても、
+	///   今の取得先より古い世代に戻して持ち分を使えなくすることはない
+	/// - 今の世代以下の `generation` では何もしない (持ち分も捨てない)
 	///
 	/// # 引数
 	/// - `generation`: 新しい取得先の世代
@@ -126,6 +130,9 @@ impl DecryptedCache {
 	/// `cache.reset(fresh.generation);`
 	pub(crate) fn reset(&self, generation: u64) {
 		let mut inner = self.lock();
+		if generation <= inner.generation {
+			return;
+		}
 		inner.generation = generation;
 		inner.entries.clear();
 	}
@@ -307,5 +314,21 @@ mod tests {
 		cache.insert(1, 2, Bytes::from_static(b"c"));
 		assert!(cache.get(0, 2).is_none());
 		assert_eq!(cache.get(1, 2), Some(Bytes::from_static(b"c")));
+	}
+
+	#[test]
+	fn cache_reset_only_moves_forward() {
+		let cache = DecryptedCache::new(0);
+		// 重なった取り直しで、後の世代の reset が先に来る
+		cache.reset(2);
+		cache.insert(2, 5, Bytes::from_static(b"e"));
+		cache.reset(1);
+		// 古い世代へは戻らず、持ち分も捨てない
+		assert_eq!(cache.get(2, 5), Some(Bytes::from_static(b"e")));
+		assert!(cache.get(1, 5).is_none());
+		cache.insert(2, 6, Bytes::from_static(b"f"));
+		assert_eq!(cache.segments(), vec![5, 6]);
+		cache.insert(1, 7, Bytes::from_static(b"g"));
+		assert_eq!(cache.segments(), vec![5, 6]);
 	}
 }
