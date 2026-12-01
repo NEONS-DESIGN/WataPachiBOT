@@ -407,7 +407,10 @@ fn parse_iv(text: &str) -> Option<[u8; AES_BLOCK_BYTES]> {
 	let digits = IV_HEX_PREFIXES
 		.iter()
 		.find_map(|prefix| text.strip_prefix(prefix))?;
-	if digits.len() != AES_BLOCK_BYTES * HEX_DIGITS_PER_BYTE || !digits.is_ascii() {
+	// from_str_radix は先頭の `+` を受けるため、16 進の桁だけかを先に確かめる
+	if digits.len() != AES_BLOCK_BYTES * HEX_DIGITS_PER_BYTE
+		|| !digits.bytes().all(|digit| digit.is_ascii_hexdigit())
+	{
 		return None;
 	}
 	let mut iv = [0u8; AES_BLOCK_BYTES];
@@ -444,7 +447,7 @@ fn parse_iv(text: &str) -> Option<[u8; AES_BLOCK_BYTES]> {
 ///   `identity` でない `KEYFORMAT`、`URI` の無い鍵、読めない `IV`、`EXT-X-SESSION-KEY`)
 /// - `ByteRange`・`NotVod`・`MissingMap`・`TooManySegments`・`HostNotAllowed`: 名前のとおり (鍵の URL も確かめる)
 /// - `UnexpectedShape`: 親の一覧、切れ目、`EXTINF` の無い URL、長さの読めない `EXTINF`、`EXT-X-MAP` が 2 つ、
-///   読めない `EXT-X-MEDIA-SEQUENCE`、断片が 0 件
+///   読めない `EXT-X-MEDIA-SEQUENCE` (`AllowAes128` のときだけ。`Reject` では 0 のまま読み進める)、断片が 0 件
 ///
 /// # 呼び出し例
 /// ```ignore
@@ -476,10 +479,14 @@ pub fn parse_playlist(
 		} else if line == TAG_ENDLIST {
 			has_end = true;
 		} else if let Some(value) = line.strip_prefix(TAG_MEDIA_SEQUENCE) {
-			media_sequence = value
-				.trim()
-				.parse()
-				.map_err(|_| HlsError::UnexpectedShape("invalid EXT-X-MEDIA-SEQUENCE"))?;
+			// 番号は IV を決めるときだけ使う。Reject (SoundCloud) は今までどおり読めなくても断らない
+			match (value.trim().parse(), encryption) {
+				(Ok(number), _) => media_sequence = number,
+				(Err(_), Encryption::Reject) => {}
+				(Err(_), Encryption::AllowAes128) => {
+					return Err(HlsError::UnexpectedShape("invalid EXT-X-MEDIA-SEQUENCE"))
+				}
+			}
 		} else if let Some(value) = line.strip_prefix(TAG_MAP) {
 			if init_url.is_some() {
 				return Err(HlsError::UnexpectedShape("multiple EXT-X-MAP"));
@@ -881,6 +888,34 @@ mod tests {
 				"{line}"
 			);
 		}
+	}
+
+	#[test]
+	fn aes_iv_non_hex_rejected() {
+		// u8::from_str_radix は "+A" を 10 と読むため、16 進の桁でない文字は先に断る
+		let line = format!(
+			"#EXT-X-KEY:METHOD=AES-128,URI=\"{KEY_URL}\",IV=0x+A{}",
+			&IV_HEX[2..]
+		);
+		assert_eq!(
+			parse_allowing(&playlist_with(&[line], false, None)).unwrap_err(),
+			HlsError::Encrypted
+		);
+		assert!(parse_iv(&format!("0x{IV_HEX}")).is_some());
+		assert!(parse_iv(&format!("0x+A{}", &IV_HEX[2..])).is_none());
+	}
+
+	#[test]
+	fn media_sequence_unreadable_ignored_for_soundcloud() {
+		// Reject (SoundCloud) は今までどおり、読めない EXT-X-MEDIA-SEQUENCE でも断らない
+		let text = playlist_with(&[], false, None).replace(
+			"#EXT-X-PLAYLIST-TYPE",
+			"#EXT-X-MEDIA-SEQUENCE:x
+#EXT-X-PLAYLIST-TYPE",
+		);
+		let playlist = parse_playlist(&text, &base(), &policy(), 2000, Encryption::Reject).unwrap();
+		assert_eq!(playlist.media_sequence(), 0);
+		assert_eq!(playlist.segments().len(), 3);
 	}
 
 	#[test]

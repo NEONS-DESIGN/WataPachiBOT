@@ -22,7 +22,7 @@ use url::Url;
 use watapachi_bot::audio::hls::{
 	build_index, expires_of, fetch_key, fetch_playlist, parse_fragment, parse_init, parse_playlist,
 	remux_head, Encryption, FragmentError, FragmentInfo, HlsError, HlsIndex, HostPolicy, InitInfo,
-	SegmentCipher,
+	KeyIv, SegmentCipher,
 };
 use watapachi_bot::config::{HlsSourceConfig, SoundCloudConfig};
 use watapachi_bot::domain::{ResolveError, ResolveErrorCode};
@@ -1406,4 +1406,60 @@ fn policy_expiry_read() {
 	assert_eq!(expires_of(&Url::parse(base).unwrap()), None);
 	let broken = Url::parse(&format!("{base}?Policy=not-base64!")).unwrap();
 	assert_eq!(expires_of(&broken), None);
+	// 標準の base64 が `+`・`/`・`=` を含む方針でも、CloudFront の置き換えを戻して読める
+	// (`~~~` は `fn5+`、`???` は `Pz8/` になる。前置きの長さを変えて 3 バイトの区切りと `=` の埋め草を合わせる)
+	let (json, standard) = (0..6)
+		.map(|filler| {
+			let json = format!(
+				r#"{{"Statement":[{{"Resource":"https://asset.domand.nicovideo.jp/{}~~~~~~??????/*","Condition":{{"DateLessThan":{{"AWS:EpochTime":1764800000}}}}}}]}}"#,
+				"x".repeat(filler)
+			);
+			let standard = base64::engine::general_purpose::STANDARD.encode(&json);
+			(json, standard)
+		})
+		.find(|(_, standard)| ['+', '/', '='].iter().all(|c| standard.contains(*c)))
+		.expect("`+`・`/`・`=` を含む base64 を作れません");
+	assert!(json.contains("~~~"));
+	let cloudfront = standard
+		.replace('+', "-")
+		.replace('=', "_")
+		.replace('/', "~");
+	assert!(!cloudfront.contains(['+', '/', '=']));
+	let url = Url::parse(&format!("{base}?Policy={cloudfront}&Signature=sig")).unwrap();
+	assert_eq!(expires_of(&url), Some(1_764_800_000));
+}
+
+#[tokio::test]
+async fn cipher_mismatch_rejected() {
+	// 一覧の鍵の有無と復号の器の有無が合わなければ、要求を送らずに断る
+	let mismatch = HlsError::UnexpectedShape("playlist encryption and cipher disagree");
+	let (server, _dir) = encrypted_server(&[]).await;
+	assert_eq!(
+		build_index(
+			&client(),
+			server.playlist(),
+			&config(4096, 16),
+			None,
+			Some(TEST_COOKIE)
+		)
+		.await
+		.unwrap_err(),
+		mismatch
+	);
+	assert!(server.requests().is_empty());
+	let plain = plain_server(&[]).await;
+	let cipher = SegmentCipher::new(TEST_KEY, KeyIv::Explicit(TEST_IV), 0);
+	assert_eq!(
+		build_index(
+			&client(),
+			plain.playlist(),
+			&config(4096, 16),
+			Some(cipher),
+			None
+		)
+		.await
+		.unwrap_err(),
+		mismatch
+	);
+	assert!(plain.requests().is_empty());
 }

@@ -242,7 +242,7 @@ struct FetchedFragment {
 /// - `UnexpectedShape`: 初期化の断片や断片が想定の形から外れた、Range に応じない (暗号化の無い一覧)、
 ///   `Content-Range` が読めない、200 の応答に `Content-Length` が無い、暗号文が 16 の倍数でない、
 ///   断片の全長が取り直しで変わった、全断片のサンプルの数の合計が `MAX_TOTAL_SAMPLES` を超えた、
-///   `cookie` が見出しの値として使えない
+///   `cookie` が見出しの値として使えない、一覧の鍵の有無と `cipher` の有無が合わない (要求を送る前に断る)
 ///
 /// # 呼び出し例
 /// ```ignore
@@ -255,6 +255,11 @@ pub async fn build_index(
 	cipher: Option<SegmentCipher>,
 	cookie: Option<&str>,
 ) -> Result<HlsIndex, HlsError> {
+	if playlist.key().is_some() != cipher.is_some() {
+		return Err(HlsError::UnexpectedShape(
+			"playlist encryption and cipher disagree",
+		));
+	}
 	let limit = Duration::from_secs(config.index_timeout_secs);
 	let cookie = cookie_header(cookie)?;
 	tokio::time::timeout(
