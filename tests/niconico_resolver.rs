@@ -67,6 +67,8 @@ const SLOW_PLAYLIST: Duration = Duration::from_millis(1_500);
 const TIMEOUT_SLACK: Duration = Duration::from_secs(3);
 /// 閉じたポート (接続に失敗する一覧の URL に使う)。
 const CLOSED_PORT_URL: &str = "http://127.0.0.1:9/playlist.m3u8";
+/// 鍵の道に返させる失敗の状態コード。
+const SERVER_ERROR: u16 = 500;
 /// 形の崩れた断片に使う長さ。
 const BROKEN_SEGMENT_LEN: usize = 64;
 /// 試験で許す断片の数の上限 (配信の断片より少ない値)。
@@ -467,6 +469,19 @@ async fn niconico_hls_error_mapping() {
 				.await
 		),
 		ResolveErrorCode::NotFound
+	);
+	assert_eq!(env.server.request_count(KEY_PATH), 1);
+
+	// 鍵が 500 なら Internal
+	let env = NiconicoEnv::new().await;
+	env.server.fail_path(KEY_PATH, SERVER_ERROR);
+	assert_eq!(
+		code_of(
+			env.niconico
+				.resolve(&nico_key(), Priority::Interactive)
+				.await
+		),
+		ResolveErrorCode::Internal
 	);
 	assert_eq!(env.server.request_count(KEY_PATH), 1);
 

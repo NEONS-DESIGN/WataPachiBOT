@@ -96,6 +96,8 @@ struct Faults {
 	ignore_segment_range: bool,
 	/// パスごとに求める `Cookie` の値。違えば 403
 	required_cookies: HashMap<String, String>,
+	/// パスごとの、常に返す失敗の状態コード
+	error_statuses: HashMap<String, StatusCode>,
 	/// パスごとの、2 回目からの中身
 	later_bodies: HashMap<String, Bytes>,
 	/// 1 回目の中身を返し終えたパス
@@ -269,6 +271,19 @@ async fn handle(State(shared): State<Arc<Shared>>, uri: Uri, headers: HeaderMap)
 	};
 	if !delay.is_zero() {
 		tokio::time::sleep(delay).await;
+	}
+	let error_status = shared
+		.faults
+		.lock()
+		.unwrap()
+		.error_statuses
+		.get(&path)
+		.copied();
+	if let Some(status) = error_status {
+		return Response::builder()
+			.status(status)
+			.body(Body::empty())
+			.unwrap();
 	}
 	if forbidden {
 		return Response::builder()
@@ -507,6 +522,16 @@ impl HlsServer {
 			.unwrap()
 			.required_cookies
 			.insert(path.to_owned(), cookie.to_owned());
+	}
+
+	/// `path` への要求に、常に `status` の失敗を返す (Cookie などの判定より先。要求は記録する)。
+	pub fn fail_path(&self, path: &str, status: u16) {
+		self.shared
+			.faults
+			.lock()
+			.unwrap()
+			.error_statuses
+			.insert(path.to_owned(), StatusCode::from_u16(status).unwrap());
 	}
 
 	/// `path` への 2 回目からの要求 (403 を除く) に `data` を返す (1 回しか使えない鍵の試験に使う)。

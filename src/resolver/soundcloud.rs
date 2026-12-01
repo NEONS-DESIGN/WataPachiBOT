@@ -36,16 +36,13 @@ use crate::domain::{
 };
 use crate::guild::query::{classify, Query};
 use crate::resolver::cached::CachedResolver;
+use crate::resolver::hls_attach::{coded, finish_index, playlist_url, HLS_PROTOCOL};
 use crate::resolver::Resolver;
 
-/// 断片の目録を作る対象のプロトコル (yt-dlp の HLS の取得の名前)。
-const HLS_PROTOCOL: &str = "m3u8_native";
 /// 本番の短縮リンクの要求に https を求めるか。
 const SHORT_LINK_REQUIRE_HTTPS: bool = true;
 /// SoundCloud の再生が無効なときのエラーの文言 (ログに出る。利用者には文面の表で見せる)。
 const DISABLED_MESSAGE: &str = "SoundCloud の再生は無効です";
-/// 一覧の URL を読めないときのエラーの文言。
-const BAD_PLAYLIST_URL_MESSAGE: &str = "一覧の URL を読めません";
 /// 短縮リンクの要求先を判定が許さないときのエラーの文言。
 const SHORT_LINK_NOT_ALLOWED_MESSAGE: &str = "短縮リンクの要求先が許可されていません";
 /// 短縮リンクの要求の送受信に失敗したときのエラーの文言の頭。後ろに失敗の理由 (URL を除く) を付ける。
@@ -71,45 +68,6 @@ fn disabled() -> ResolveError {
 	ResolveError::Worker {
 		code: ResolveErrorCode::SoundCloudDisabled,
 		message: DISABLED_MESSAGE.to_owned(),
-	}
-}
-
-/// コード付きのエラーを作る。
-///
-/// # 引数
-/// - `code`: エラーコード
-/// - `message`: ログに出る説明 (URL を含めない)
-///
-/// # 戻り値
-/// `ResolveError::Worker`
-///
-/// # 例
-/// `return Err(coded(ResolveErrorCode::UnsupportedUrl, SHORT_LINK_BAD_TARGET_MESSAGE));`
-fn coded(code: ResolveErrorCode, message: &str) -> ResolveError {
-	ResolveError::Worker {
-		code,
-		message: message.to_owned(),
-	}
-}
-
-/// 目録の作成の失敗を、SoundCloud の解決の失敗に直す。目録なしで流すものは None を返す。
-///
-/// - `UnexpectedShape` (`HlsError::to_resolve_error` が None) と `MissingMap` は目録なし (PipeInput で流す)。
-///   `MissingMap` は初期化の断片を持たない一覧 (Opus の HLS など) で、PipeInput なら再生できる
-/// - それ以外は `HlsError::to_resolve_error` の対応
-///
-/// # 引数
-/// - `error`: 一覧の取得か目録の組み立ての失敗
-///
-/// # 戻り値
-/// 解決の失敗。目録なしで流すなら None
-///
-/// # 例
-/// `assert!(index_failure_to_resolve_error(&HlsError::MissingMap).is_none());`
-pub(crate) fn index_failure_to_resolve_error(error: &HlsError) -> Option<ResolveError> {
-	match error {
-		HlsError::MissingMap => None,
-		other => other.to_resolve_error(),
 	}
 }
 
@@ -510,42 +468,14 @@ impl SoundCloudResolver {
 	///
 	/// # 例
 	/// `let stream = self.attach_index(stream).await?;`
-	async fn attach_index(
-		&self,
-		mut stream: ResolvedStream,
-	) -> Result<ResolvedStream, ResolveError> {
+	async fn attach_index(&self, stream: ResolvedStream) -> Result<ResolvedStream, ResolveError> {
 		if stream.protocol != HLS_PROTOCOL {
 			return Ok(stream);
 		}
-		let url = Url::parse(&stream.url)
-			.map_err(|_| coded(ResolveErrorCode::Internal, BAD_PLAYLIST_URL_MESSAGE))?;
+		let url = playlist_url(&stream)?;
 		let started = Instant::now();
-		match self.build(&url).await {
-			Ok(index) => {
-				tracing::debug!(
-					format_id = %stream.format_id,
-					elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-					segments = index.segments().len(),
-					total_len = index.total_len(),
-					"断片の目録を作りました"
-				);
-				stream.filesize = index.total_len();
-				stream.hls = Some(Arc::new(index));
-				Ok(stream)
-			}
-			Err(error) => match index_failure_to_resolve_error(&error) {
-				Some(resolve) => Err(resolve),
-				None => {
-					// HlsError の文言は URL を含まない
-					tracing::warn!(
-						format_id = %stream.format_id,
-						%error,
-						"断片の目録を作れないため、目録なしで流します (シークはできません)"
-					);
-					Ok(stream)
-				}
-			},
-		}
+		let built = self.build(&url).await;
+		finish_index(stream, started, built)
 	}
 
 	/// 一覧を取り、断片の目録を作る。全体を `index_timeout_secs` で打ち切る。

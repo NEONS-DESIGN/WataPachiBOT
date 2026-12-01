@@ -17,6 +17,7 @@ use crate::guild::query::Query;
 
 pub mod cached;
 pub mod direct;
+pub mod hls_attach;
 pub mod niconico;
 pub mod pool;
 pub mod process;

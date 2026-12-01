@@ -35,35 +35,13 @@ use crate::audio::hls::{
 use crate::config::{HlsSourceConfig, NiconicoConfig};
 use crate::domain::{Priority, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey};
 use crate::resolver::cached::CachedResolver;
-use crate::resolver::soundcloud::index_failure_to_resolve_error;
+use crate::resolver::hls_attach::{coded, finish_index, playlist_url, HLS_PROTOCOL};
 use crate::resolver::Resolver;
 
-/// 断片の目録を作る対象のプロトコル (yt-dlp の HLS の取得の名前)。
-const HLS_PROTOCOL: &str = "m3u8_native";
 /// ニコニコ動画の再生が無効なときのエラーの文言 (ログに出る。利用者には文面の表で見せる)。
 const DISABLED_MESSAGE: &str = "ニコニコ動画の再生は無効です";
-/// 一覧の URL を読めないときのエラーの文言。
-const BAD_PLAYLIST_URL_MESSAGE: &str = "一覧の URL を読めません";
 /// 解決結果に配信の Cookie が無いときのエラーの文言。
 const MISSING_COOKIE_MESSAGE: &str = "解決結果に配信の Cookie がありません";
-
-/// コード付きのエラーを作る。
-///
-/// # 引数
-/// - `code`: エラーコード
-/// - `message`: ログに出る説明 (URL や Cookie を含めない)
-///
-/// # 戻り値
-/// `ResolveError::Worker`
-///
-/// # 例
-/// `return Err(coded(ResolveErrorCode::Internal, MISSING_COOKIE_MESSAGE));`
-fn coded(code: ResolveErrorCode, message: &str) -> ResolveError {
-	ResolveError::Worker {
-		code,
-		message: message.to_owned(),
-	}
-}
 
 /// ニコニコ動画の曲の解決器。ワーカーの解決に暗号化した断片の目録を付ける。
 ///
@@ -264,47 +242,19 @@ impl NiconicoResolver {
 	///
 	/// # 例
 	/// `let stream = self.attach_index(stream).await?;`
-	async fn attach_index(
-		&self,
-		mut stream: ResolvedStream,
-	) -> Result<ResolvedStream, ResolveError> {
+	async fn attach_index(&self, stream: ResolvedStream) -> Result<ResolvedStream, ResolveError> {
 		if stream.protocol != HLS_PROTOCOL {
 			return Ok(stream);
 		}
-		let url = Url::parse(&stream.url)
-			.map_err(|_| coded(ResolveErrorCode::Internal, BAD_PLAYLIST_URL_MESSAGE))?;
+		let url = playlist_url(&stream)?;
 		let cookie = stream
 			.hls_cookie
 			.as_ref()
 			.map(|cookie| cookie.as_str().to_owned())
 			.ok_or_else(|| coded(ResolveErrorCode::Internal, MISSING_COOKIE_MESSAGE))?;
 		let started = Instant::now();
-		match self.build(&url, &cookie).await {
-			Ok(index) => {
-				tracing::debug!(
-					format_id = %stream.format_id,
-					elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-					segments = index.segments().len(),
-					total_len = index.total_len(),
-					"断片の目録を作りました"
-				);
-				stream.filesize = index.total_len();
-				stream.hls = Some(Arc::new(index));
-				Ok(stream)
-			}
-			Err(error) => match index_failure_to_resolve_error(&error) {
-				Some(resolve) => Err(resolve),
-				None => {
-					// HlsError の文言は URL を含まない
-					tracing::warn!(
-						format_id = %stream.format_id,
-						%error,
-						"断片の目録を作れないため、目録なしで流します (シークはできません)"
-					);
-					Ok(stream)
-				}
-			},
-		}
+		let built = self.build(&url, &cookie).await;
+		finish_index(stream, started, built)
 	}
 
 	/// 一覧を取り、鍵を 1 回だけ取って、暗号化した断片の目録を作る。全体を `index_timeout_secs` で打ち切る。
