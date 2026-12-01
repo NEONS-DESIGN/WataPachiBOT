@@ -536,21 +536,16 @@ async fn connect(
 
 	// SoundCloud とニコニコ動画の断片の取得も、目録を作るときと同じ転送をたどらない Client で行う。
 	// 一覧の取り直しの上限は、チャンクの 1 回の取得の上限と同じ (どちらも配信元への 1 回の HTTP の要求のため)
-	let playlist_timeout = Duration::from_secs(config.playback.chunk_fetch_timeout_secs);
 	let inputs = Arc::new(InputFactory {
 		client: media_http,
 		guarded_client: guarded,
 		hls_client: hls_http,
 		refresher: Arc::clone(&resolver) as Arc<dyn UrlRefresher>,
 		chunk: ChunkConfig::from_config(config),
-		hls_soundcloud: HlsRefreshConfig::from_source(
-			&HlsSourceConfig::from(&config.soundcloud),
-			playlist_timeout,
-			Encryption::Reject,
-		),
+		hls_soundcloud: HlsRefreshConfig::soundcloud_from_config(config),
 		hls_niconico: HlsRefreshConfig::from_source(
 			&HlsSourceConfig::from(&config.niconico),
-			playlist_timeout,
+			Duration::from_secs(config.playback.chunk_fetch_timeout_secs),
 			Encryption::AllowAes128,
 		),
 		pipe: Arc::clone(pipe),

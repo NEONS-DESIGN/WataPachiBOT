@@ -1511,11 +1511,14 @@ fn nico_key(id: &str) -> TrackKey {
 	TrackKey(format!("https://www.nicovideo.jp/watch/{id}"))
 }
 
-/// 無効にした後にキューに残ったニコニコ動画の曲は、やり直さずに `error.niconico_disabled_skipped` を
-/// 曲名付きで知らせて飛ばし、次の曲を再生すること。
+/// キューに残ったニコニコ動画の曲の解決が `NiconicoDisabled` (無効にした後) なら、やり直さずに
+/// `error.niconico_disabled_skipped` を曲名付きで知らせて飛ばし、次の曲を再生すること。
+///
+/// - この試験が見るのは、`NiconicoDisabled` の解決結果のアクターでの扱い (偽の解決器がそのコードを返す)。
+///   `niconico.enabled = false` で解決器が断ること自体は tests/niconico_resolver.rs で確かめる
 #[tokio::test]
 async fn niconico_disabled_skips_queued() {
-	let env = Env::with_config(|config| config.niconico.enabled = false);
+	let env = Env::new();
 	let cases = [nico_key("sm1"), nico_key("so2")];
 	let last = vid('e');
 	let mut entries: Vec<&TrackKey> = cases.iter().collect();

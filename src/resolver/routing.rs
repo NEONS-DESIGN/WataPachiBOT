@@ -25,12 +25,11 @@ use url::Url;
 use crate::audio::chunked::UrlRefresher;
 use crate::domain::{
 	PlaylistMeta, Priority, ResolveError, ResolvedStream, TrackKey, TrackKind, TrackMeta,
-	NICONICO_MYLIST_PREFIX,
 };
 use crate::guild::query::Query;
 use crate::resolver::cached::CachedResolver;
 use crate::resolver::direct::DirectResolver;
-use crate::resolver::niconico::NiconicoResolver;
+use crate::resolver::niconico::{is_niconico_mylist_url, NiconicoResolver};
 use crate::resolver::soundcloud::{is_soundcloud_page_url, SoundCloudResolver};
 use crate::resolver::Resolver;
 
@@ -203,8 +202,7 @@ impl Resolver for RoutingResolver {
 		if is_soundcloud_page_url(url) {
 			self.soundcloud.ensure_enabled()?;
 		}
-		// マイリストの URL は問い合わせの分類で正規形 (`NICONICO_MYLIST_PREFIX` + 番号) にしてある
-		if url.starts_with(NICONICO_MYLIST_PREFIX) {
+		if is_niconico_mylist_url(url) {
 			self.niconico.ensure_enabled()?;
 		}
 		self.cached.flat_playlist(url, limit).await

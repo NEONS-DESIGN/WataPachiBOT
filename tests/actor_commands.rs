@@ -1761,15 +1761,16 @@ async fn attachment_cache_write_failure_queues_nothing() {
 	assert!(!env.has_notice("play.attachment_no_history"));
 }
 
-/// `niconico.enabled = false` では、ニコニコ動画の動画とマイリストの `?p` を `error.niconico_disabled` で断り、
+/// ニコニコ動画の動画とマイリストの `?p` の解決が `NiconicoDisabled` なら、`error.niconico_disabled` で断り、
 /// キューに何も入れないこと。
 ///
-/// - 断るのは解決器 (無効なら `NiconicoDisabled` を返す)。アクターはそのコードを文面にする
+/// - この試験が見るのは、`NiconicoDisabled` の解決結果のアクターでの扱い (偽の解決器がそのコードを返す)。
+///   `niconico.enabled = false` で解決器が断ること自体は tests/niconico_resolver.rs で確かめる
 #[tokio::test]
 async fn niconico_disabled_rejects_query() {
 	const VIDEO: &str = "https://www.nicovideo.jp/watch/sm1405937";
 	const MYLIST: &str = "https://www.nicovideo.jp/mylist/3291521";
-	let env = Env::with_config(|config| config.niconico.enabled = false);
+	let env = Env::new();
 	let disabled = || worker_error(ResolveErrorCode::NiconicoDisabled);
 	env.resolver
 		.set_result(&TrackKey(VIDEO.to_owned()), Err(disabled()));

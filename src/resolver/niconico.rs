@@ -34,6 +34,7 @@ use crate::audio::hls::{
 };
 use crate::config::{HlsSourceConfig, NiconicoConfig};
 use crate::domain::{Priority, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey};
+use crate::guild::query::normalize_niconico_mylist;
 use crate::resolver::cached::CachedResolver;
 use crate::resolver::hls_attach::{coded, finish_index, playlist_url, HLS_PROTOCOL};
 use crate::resolver::Resolver;
@@ -42,6 +43,25 @@ use crate::resolver::Resolver;
 const DISABLED_MESSAGE: &str = "ニコニコ動画の再生は無効です";
 /// 解決結果に配信の Cookie が無いときのエラーの文言。
 const MISSING_COOKIE_MESSAGE: &str = "解決結果に配信の Cookie がありません";
+
+/// 文字列がニコニコ動画のマイリストの URL か。
+///
+/// - `normalize_niconico_mylist` が受ける形 (正規形のほか、`sp.`・`/user/<番号>/mylist/<番号>`・`nico.ms`) を
+///   すべて含む。`query::classify` が返すマイリストの URL は正規形にしてある
+///
+/// # 引数
+/// - `url`: URL の文字列
+///
+/// # 戻り値
+/// 解釈でき、マイリストの URL なら true
+///
+/// # 例
+/// `assert!(is_niconico_mylist_url("https://www.nicovideo.jp/mylist/3291521"));`
+pub fn is_niconico_mylist_url(url: &str) -> bool {
+	Url::parse(url)
+		.ok()
+		.is_some_and(|url| normalize_niconico_mylist(&url).is_some())
+}
 
 /// ニコニコ動画の曲の解決器。ワーカーの解決に暗号化した断片の目録を付ける。
 ///

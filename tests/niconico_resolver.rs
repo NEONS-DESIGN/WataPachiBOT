@@ -28,7 +28,7 @@ use watapachi_bot::gateway::attachments::{AttachmentSource, HistoryAccess};
 use watapachi_bot::net::guard::{guarded_client, AddressFilter};
 use watapachi_bot::resolver::cached::{CachedResolver, StreamLength};
 use watapachi_bot::resolver::direct::DirectResolver;
-use watapachi_bot::resolver::niconico::NiconicoResolver;
+use watapachi_bot::resolver::niconico::{is_niconico_mylist_url, NiconicoResolver};
 use watapachi_bot::resolver::pool::WorkerClient;
 use watapachi_bot::resolver::protocol::WorkerRequest;
 use watapachi_bot::resolver::routing::RoutingResolver;
@@ -474,6 +474,31 @@ async fn niconico_disabled_rejects_mylist() {
 
 	let _ = env.routing.flat_playlist(YOUTUBE_PLAYLIST, 50).await;
 	assert_eq!(env.worker.requests().len(), 1, "YouTube は止めない");
+}
+
+/// マイリストの URL の判定は、正規形と、問い合わせの分類が受ける正規でない形 (`sp.`・`/user/…`・`nico.ms`) を
+/// マイリストとし、動画やそのほかの URL をマイリストとしないこと。
+#[test]
+fn niconico_mylist_url_detection() {
+	for url in [
+		MYLIST_URL,
+		"https://nicovideo.jp/mylist/3291521",
+		"https://sp.nicovideo.jp/mylist/3291521",
+		"https://www.nicovideo.jp/user/317063/mylist/3291521",
+		"https://nico.ms/mylist/3291521",
+	] {
+		assert!(is_niconico_mylist_url(url), "{url}");
+	}
+	for url in [
+		NICO_KEY,
+		"https://www.nicovideo.jp/mylist/abc",
+		"https://www.nicovideo.jp/my/mylist",
+		"https://example.com/mylist/3291521",
+		YOUTUBE_PLAYLIST,
+		"not a url",
+	] {
+		assert!(!is_niconico_mylist_url(url), "{url}");
+	}
 }
 
 #[tokio::test]

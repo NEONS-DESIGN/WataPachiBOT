@@ -300,7 +300,7 @@ async fn open_hls(
 		index,
 		Arc::new(NoRefresh),
 		ChunkConfig::from_config(config),
-		HlsRefreshConfig::from_config(config),
+		HlsRefreshConfig::soundcloud_from_config(config),
 	);
 	let input: Input = request.into();
 	let playable = input

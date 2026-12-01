@@ -38,7 +38,7 @@
 //! ```ignore
 //! let request = HlsRequest::new(
 //!     client, stream, index, resolver,
-//!     ChunkConfig::from_config(&cfg), HlsRefreshConfig::from_config(&cfg),
+//!     ChunkConfig::from_config(&cfg), HlsRefreshConfig::soundcloud_from_config(&cfg),
 //! );
 //! let failure = request.failure(); // バックエンドがトラックの終了時に failure.get() を見る
 //! let cancel = request.cancel_handle(); // 曲を止めるときに cancel.cancel()
@@ -113,8 +113,8 @@ impl HlsRefreshConfig {
 	/// 一覧の取り直しの設定
 	///
 	/// # 例
-	/// `let hls = HlsRefreshConfig::from_config(&cfg);`
-	pub fn from_config(config: &Config) -> Self {
+	/// `let hls = HlsRefreshConfig::soundcloud_from_config(&cfg);`
+	pub fn soundcloud_from_config(config: &Config) -> Self {
 		Self::from_source(
 			&HlsSourceConfig::from(&config.soundcloud),
 			Duration::from_secs(config.playback.chunk_fetch_timeout_secs),
