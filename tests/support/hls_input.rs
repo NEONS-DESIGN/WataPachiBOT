@@ -34,7 +34,7 @@ use watapachi_bot::audio::chunked::{
 use watapachi_bot::audio::hls::{
 	build_index, HlsIndex, HlsRefreshConfig, HlsRequest, HlsStream, IndexedSegment,
 };
-use watapachi_bot::config::SoundCloudConfig;
+use watapachi_bot::config::{HlsSourceConfig, SoundCloudConfig};
 use watapachi_bot::domain::{ResolveError, ResolvedStream, TrackKey};
 
 use crate::hls_server::{soundcloud_stream, HlsServer, TEST_HOST, TEST_MAX_SEGMENTS};
@@ -100,11 +100,11 @@ pub fn hls_config(server: &HlsServer) -> HlsRefreshConfig {
 }
 
 /// 試験の配信を許す目録の設定。
-fn index_config() -> SoundCloudConfig {
-	SoundCloudConfig {
+fn index_config() -> HlsSourceConfig {
+	HlsSourceConfig::from(&SoundCloudConfig {
 		segment_hosts: vec![TEST_HOST.to_owned()],
 		..SoundCloudConfig::default()
-	}
+	})
 }
 
 /// 試験の断片の置き場所。
@@ -124,7 +124,7 @@ pub async fn fixture_index() -> (HlsServer, Arc<HlsIndex>) {
 pub async fn fixture_index_expiring_in(left: Duration) -> (HlsServer, Arc<HlsIndex>) {
 	let expires = now() + left.as_secs() as i64;
 	let server = HlsServer::start_fixture(&fixture_path(), Some(expires)).await;
-	let index = build_index(&client(), server.playlist(), &index_config())
+	let index = build_index(&client(), server.playlist(), &index_config(), None, None)
 		.await
 		.unwrap();
 	(server, Arc::new(index))

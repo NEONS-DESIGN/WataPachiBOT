@@ -28,8 +28,8 @@ use reqwest::header::LOCATION;
 use reqwest::StatusCode;
 use url::Url;
 
-use crate::audio::hls::{build_index, fetch_playlist, HlsError, HlsIndex, HostPolicy};
-use crate::config::SoundCloudConfig;
+use crate::audio::hls::{build_index, fetch_playlist, Encryption, HlsError, HlsIndex, HostPolicy};
+use crate::config::{HlsSourceConfig, SoundCloudConfig};
 use crate::domain::{
 	Priority, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey, TrackKind, SOUNDCLOUD_HOST,
 	SOUNDCLOUD_SHORT_HOST,
@@ -305,7 +305,7 @@ pub struct SoundCloudResolver {
 impl SoundCloudResolver {
 	/// 本番の解決器を作る。
 	///
-	/// - 一覧と断片の判定は `HostPolicy::from_soundcloud` (https だけ。再生の取り直しと同じ)
+	/// - 一覧と断片の判定は `HostPolicy::from_source` (https だけ。再生の取り直しと同じ)
 	/// - 短縮リンクは `on.soundcloud.com` の https だけに、`short_link_timeout_secs` の上限で送る
 	///
 	/// # 引数
@@ -323,7 +323,7 @@ impl SoundCloudResolver {
 		client: reqwest::Client,
 		config: SoundCloudConfig,
 	) -> Self {
-		let policy = HostPolicy::from_soundcloud(&config);
+		let policy = HostPolicy::from_source(&HlsSourceConfig::from(&config));
 		let short_link = ShortLinkExpander::new(
 			client.clone(),
 			Duration::from_secs(config.short_link_timeout_secs),
@@ -570,9 +570,18 @@ impl SoundCloudResolver {
 				&self.policy,
 				self.config.max_segments,
 				limit,
+				None,
+				Encryption::Reject,
 			)
 			.await?;
-			build_index(&self.client, playlist, &self.config).await
+			build_index(
+				&self.client,
+				playlist,
+				&HlsSourceConfig::from(&self.config),
+				None,
+				None,
+			)
+			.await
 		};
 		tokio::time::timeout(limit, work)
 			.await

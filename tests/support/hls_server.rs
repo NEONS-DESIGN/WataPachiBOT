@@ -5,8 +5,10 @@
 //! - 一覧 (`.m3u8`) は、断片の行 (印でない行) に `?expires=<値>` を付けて返せる
 //! - 失敗の注入: 断片ごとの転送 (302)、全応答の遅れ、ファイルの中身の差し替え、
 //!   古い URL の断片への 403 (`forbid_after`)、取り直した URL も含めた 403 (`forbid_all_after`)、
-//!   一覧の応答だけの遅れ (`set_playlist_delay`)、次に返す一覧の `EXTINF` の書き換え
-//! - 受けた要求のパス・問い合わせ・Range、一覧の取得の数、断片の本文として返したバイト数を記録する
+//!   一覧の応答だけの遅れ (`set_playlist_delay`)、次に返す一覧の `EXTINF` の書き換え、
+//!   断片の Range の無視 (`ignore_segment_ranges`。200 で全体を返す)、
+//!   パスごとの Cookie の要求 (`require_cookie`。違えば 403)、2 回目からの中身の差し替え (`change_after_first`)
+//! - 受けた要求のパス・問い合わせ・Range・Cookie、一覧の取得の数、断片の本文として返したバイト数を記録する
 //! - `fresh_refresher` は、この配信の一覧の URL を返す `UrlRefresher` (取り直しの試験に使う)
 //!
 //! 呼び出し方:
@@ -19,7 +21,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,7 +36,7 @@ use axum::Router;
 use tokio::task::JoinHandle;
 use url::Url;
 use watapachi_bot::audio::chunked::UrlRefresher;
-use watapachi_bot::audio::hls::{parse_playlist, HlsPlaylist, HostPolicy};
+use watapachi_bot::audio::hls::{parse_playlist, Encryption, HlsPlaylist, HostPolicy};
 use watapachi_bot::domain::{ResolveError, ResolvedStream, TrackKey};
 
 /// 試験の配信のホスト。試験の許可の一覧に入れる
@@ -59,6 +61,8 @@ pub struct Recorded {
 	pub query: Option<String>,
 	/// Range の開始と終了 (終端を含む)。Range が無ければ None
 	pub range: Option<(u64, u64)>,
+	/// `Cookie` の見出しの値。無ければ None
+	pub cookie: Option<String>,
 	/// 受信した時刻
 	pub at: SystemTime,
 }
@@ -86,6 +90,14 @@ struct Faults {
 	alter_next_extinf: bool,
 	/// 断片の本文として返したバイト数 (206 の本文の合計)
 	body_bytes: u64,
+	/// 断片の Range を無視して 200 で全体を返すか
+	ignore_segment_range: bool,
+	/// パスごとに求める `Cookie` の値。違えば 403
+	required_cookies: HashMap<String, String>,
+	/// パスごとの、2 回目からの中身
+	later_bodies: HashMap<String, Bytes>,
+	/// 1 回目の中身を返し終えたパス
+	served_once: HashSet<String>,
 }
 
 /// サーバーの共有状態。
@@ -188,7 +200,11 @@ async fn handle(State(shared): State<Arc<Shared>>, uri: Uri, headers: HeaderMap)
 		q.split('&')
 			.any(|pair| pair.split('=').next() == Some(GENERATION_QUERY))
 	});
-	let (delay, redirect, forbidden, range, len) = {
+	let cookie = headers
+		.get(header::COOKIE)
+		.and_then(|v| v.to_str().ok())
+		.map(str::to_owned);
+	let (delay, redirect, forbidden, range, len, ignore_range) = {
 		let mut faults = shared.faults.lock().unwrap();
 		if is_playlist {
 			faults.playlist_fetches += 1;
@@ -204,6 +220,18 @@ async fn handle(State(shared): State<Arc<Shared>>, uri: Uri, headers: HeaderMap)
 					&& (!is_fresh || faults.forbid_fresh);
 			}
 		}
+		if let Some(required) = faults.required_cookies.get(&path) {
+			forbidden |= cookie.as_deref() != Some(required.as_str());
+		}
+		if !forbidden && data.is_some() {
+			if faults.served_once.contains(&path) {
+				if let Some(later) = faults.later_bodies.get(&path) {
+					data = Some(later.clone());
+				}
+			} else {
+				faults.served_once.insert(path.clone());
+			}
+		}
 		let len = data.as_ref().map_or(0, |d| d.len() as u64);
 		let range = headers
 			.get(header::RANGE)
@@ -213,6 +241,7 @@ async fn handle(State(shared): State<Arc<Shared>>, uri: Uri, headers: HeaderMap)
 			path: path.clone(),
 			query: uri.query().map(str::to_owned),
 			range,
+			cookie: cookie.clone(),
 			at: SystemTime::now(),
 		});
 		let delay = if is_playlist {
@@ -226,6 +255,7 @@ async fn handle(State(shared): State<Arc<Shared>>, uri: Uri, headers: HeaderMap)
 			forbidden,
 			range,
 			len,
+			is_segment && faults.ignore_segment_range,
 		)
 	};
 	if !delay.is_zero() {
@@ -250,6 +280,14 @@ async fn handle(State(shared): State<Arc<Shared>>, uri: Uri, headers: HeaderMap)
 			.body(Body::empty())
 			.unwrap();
 	};
+	if ignore_range {
+		shared.faults.lock().unwrap().body_bytes += len;
+		return Response::builder()
+			.status(StatusCode::OK)
+			.header(header::CONTENT_LENGTH, len)
+			.body(Body::from(data))
+			.unwrap();
+	}
 	let Some((start, end)) = range else {
 		if headers.contains_key(header::RANGE) {
 			return Response::builder()
@@ -346,7 +384,7 @@ impl HlsServer {
 		HostPolicy::new(vec![TEST_HOST.to_owned()], false)
 	}
 
-	/// 配信する一覧を、この配信の URL に直して読む。
+	/// 配信する一覧を、この配信の URL に直して読む。AES-128 の暗号化を受け付ける (暗号化の無い一覧は今までと同じ結果)。
 	pub fn playlist(&self) -> HlsPlaylist {
 		let text = self.file(&self.playlist_path);
 		let text = std::str::from_utf8(&text).unwrap();
@@ -355,6 +393,7 @@ impl HlsServer {
 			&self.playlist_url(),
 			&self.policy(),
 			TEST_MAX_SEGMENTS,
+			Encryption::AllowAes128,
 		)
 		.unwrap()
 	}
@@ -444,6 +483,31 @@ impl HlsServer {
 	/// 次に HTTP で返す一覧の 1 つ目の `EXTINF` を書き換える (1 回だけ)。
 	pub fn alter_next_playlist_extinf(&self) {
 		self.shared.faults.lock().unwrap().alter_next_extinf = true;
+	}
+
+	/// 断片への要求に、Range を無視して 200 で全体を返す (`Content-Length` 付き)。
+	pub fn ignore_segment_ranges(&self) {
+		self.shared.faults.lock().unwrap().ignore_segment_range = true;
+	}
+
+	/// `path` への要求に `Cookie: <cookie>` を求め、違えば 403 を返す。
+	pub fn require_cookie(&self, path: &str, cookie: &str) {
+		self.shared
+			.faults
+			.lock()
+			.unwrap()
+			.required_cookies
+			.insert(path.to_owned(), cookie.to_owned());
+	}
+
+	/// `path` への 2 回目からの要求 (403 を除く) に `data` を返す (1 回しか使えない鍵の試験に使う)。
+	pub fn change_after_first(&self, path: &str, data: Vec<u8>) {
+		self.shared
+			.faults
+			.lock()
+			.unwrap()
+			.later_bodies
+			.insert(path.to_owned(), Bytes::from(data));
 	}
 
 	/// HTTP で返した一覧の数。

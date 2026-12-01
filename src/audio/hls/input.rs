@@ -63,13 +63,13 @@ use tokio::time::{sleep, timeout};
 use url::Url;
 
 use super::index::{expires_of, parse_content_range};
-use super::{fetch_playlist, HlsError, HlsIndex, HostPolicy};
+use super::{fetch_playlist, Encryption, HlsError, HlsIndex, HostPolicy};
 use crate::audio::ranged::{
 	read_exact_body, ChunkCancel, ChunkConfig, ChunkError, ChunkFailure, ExpiryGate, UrlRefresher,
 	ADAPTER_BUFFER, PREFETCH_DENOMINATOR, PREFETCH_NUMERATOR, RETRY_DELAY,
 };
 use crate::audio::watch::{ReadActivity, WatchedSource};
-use crate::config::Config;
+use crate::config::{Config, HlsSourceConfig};
 use crate::db::now_secs;
 use crate::domain::{ResolveError, ResolvedStream, TrackKey};
 
@@ -102,7 +102,7 @@ impl HlsRefreshConfig {
 	/// `let hls = HlsRefreshConfig::from_config(&cfg);`
 	pub fn from_config(config: &Config) -> Self {
 		Self {
-			policy: HostPolicy::from_soundcloud(&config.soundcloud),
+			policy: HostPolicy::from_source(&HlsSourceConfig::from(&config.soundcloud)),
 			max_segments: config.soundcloud.max_segments,
 			playlist_timeout: Duration::from_secs(config.playback.chunk_fetch_timeout_secs),
 		}
@@ -271,6 +271,8 @@ impl HlsFetcher {
 			&self.hls.policy,
 			self.hls.max_segments,
 			self.hls.playlist_timeout,
+			None,
+			Encryption::Reject,
 		)
 		.await
 		.map_err(ChunkError::from)?;

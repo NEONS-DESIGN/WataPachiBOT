@@ -23,7 +23,7 @@ use fake_notifier::Logged::{Edited, Sent};
 use hls_server::{HlsServer, TEST_HOST};
 use watapachi_bot::audio::backend::{AudioError, AudioEvent, DisconnectKind, PlayRequest};
 use watapachi_bot::audio::hls::{build_index, HlsIndex};
-use watapachi_bot::config::SoundCloudConfig;
+use watapachi_bot::config::{HlsSourceConfig, SoundCloudConfig};
 use watapachi_bot::db::queue::NewQueueItem;
 use watapachi_bot::db::settings;
 use watapachi_bot::domain::{
@@ -1330,9 +1330,15 @@ async fn hls_index() -> (HlsServer, Arc<HlsIndex>) {
 		segment_hosts: vec![TEST_HOST.to_owned()],
 		..SoundCloudConfig::default()
 	};
-	let index = build_index(&client, server.playlist(), &config)
-		.await
-		.unwrap();
+	let index = build_index(
+		&client,
+		server.playlist(),
+		&HlsSourceConfig::from(&config),
+		None,
+		None,
+	)
+	.await
+	.unwrap();
 	(server, Arc::new(index))
 }
 

@@ -31,9 +31,9 @@ use watapachi_bot::audio::chunked::{
 	ChunkConfig, ChunkedRequest, UrlRefresher, EXPIRY_RECHECK_INTERVAL,
 };
 use watapachi_bot::audio::hls::{
-	build_index, fetch_playlist, HlsIndex, HlsRefreshConfig, HlsRequest, HostPolicy,
+	build_index, fetch_playlist, Encryption, HlsIndex, HlsRefreshConfig, HlsRequest, HostPolicy,
 };
-use watapachi_bot::config::Config;
+use watapachi_bot::config::{Config, HlsSourceConfig};
 use watapachi_bot::db::Database;
 use watapachi_bot::domain::{Priority, ResolveError, ResolvedStream, TrackKey, TrackKind};
 use watapachi_bot::guild::query::{classify, Query};
@@ -445,7 +445,7 @@ async fn soundcloud_index_and_seek_timing() {
 		LOADING_TITLE.to_owned(),
 	));
 	let soundcloud = SoundCloudResolver::new(cached, hls_http.clone(), config.soundcloud.clone());
-	let policy = HostPolicy::from_soundcloud(&config.soundcloud);
+	let policy = HostPolicy::from_source(&HlsSourceConfig::from(&config.soundcloud));
 
 	let warm = Instant::now();
 	let first = soundcloud
@@ -500,12 +500,20 @@ async fn soundcloud_index_and_seek_timing() {
 			&policy,
 			config.soundcloud.max_segments,
 			Duration::from_secs(config.soundcloud.index_timeout_secs),
+			None,
+			Encryption::Reject,
 		)
 		.await
 		.unwrap();
-		let rebuilt = build_index(&hls_http, playlist, &config.soundcloud)
-			.await
-			.unwrap();
+		let rebuilt = build_index(
+			&hls_http,
+			playlist,
+			&HlsSourceConfig::from(&config.soundcloud),
+			None,
+			None,
+		)
+		.await
+		.unwrap();
 		indexes.push(started.elapsed());
 		assert_eq!(rebuilt.total_len(), index.total_len());
 

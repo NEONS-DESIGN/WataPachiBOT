@@ -27,7 +27,7 @@ use url::Url;
 use watapachi_bot::audio::chunked::UrlRefresher;
 use watapachi_bot::audio::hls::{build_index, HostPolicy};
 use watapachi_bot::config::{
-	CacheConfig, DbConfig, DirectConfig, PlaybackConfig, SoundCloudConfig,
+	CacheConfig, DbConfig, DirectConfig, HlsSourceConfig, PlaybackConfig, SoundCloudConfig,
 };
 use watapachi_bot::db::Database;
 use watapachi_bot::domain::{
@@ -409,10 +409,16 @@ impl SoundCloudEnv {
 
 	/// 配信の一覧から、試験の側で目録を作ったときの全長。
 	async fn expected_total_len(&self) -> u64 {
-		build_index(&client(), self.server.playlist(), &soundcloud_config())
-			.await
-			.unwrap()
-			.total_len()
+		build_index(
+			&client(),
+			self.server.playlist(),
+			&HlsSourceConfig::from(&soundcloud_config()),
+			None,
+			None,
+		)
+		.await
+		.unwrap()
+		.total_len()
 	}
 }
 

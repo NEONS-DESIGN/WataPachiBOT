@@ -1,24 +1,31 @@
-//! SoundCloud の HLS (fMP4) の一覧と断片の目録。
+//! SoundCloud とニコニコ動画の HLS (fMP4) の一覧と断片の目録。
 //! - `playlist` が一覧 (m3u8) の読み取りと、要求を送ってよい URL の判定 (`HostPolicy`)
+//! - `crypto` が AES-128-CBC で暗号化した断片の復号と鍵の取得 (ニコニコ動画)
 //! - `remux` が MP4 の箱の読み書き。初期化の断片と各断片の `moof` を読み、断片化していない `moov` を組む
 //! - `index` が目録 (`HlsIndex`) の組み立て。初期化の断片と各断片の先頭を並列で取る
 //! - `input` が目録から 1 つの MP4 を見せる Songbird の入力 (`HlsRequest`)。断片の中身を Range で読み、シークできる
 //!
-//! 一覧と断片の URL は署名を含むため、エラーの文言にもログにも URL を入れない。
+//! 一覧・鍵・断片の URL は署名を含むため、エラーの文言にもログにも URL を入れない。鍵と Cookie も出さない。
 
+pub mod crypto;
 pub mod index;
 pub mod input;
 pub mod playlist;
 pub mod remux;
 
-pub use index::{build_index, HlsIndex, IndexedSegment};
+pub use crypto::{fetch_key, SegmentCipher, AES_BLOCK_BYTES, AES_KEY_BYTES};
+pub use index::{build_index, expires_of, HlsIndex, IndexedSegment};
 pub use input::{HlsRefreshConfig, HlsRequest, HlsStream};
-pub use playlist::{fetch_playlist, parse_playlist, HlsPlaylist, HostPolicy, PlaylistSegment};
+pub use playlist::{
+	fetch_playlist, parse_playlist, Encryption, HlsKeyRef, HlsPlaylist, HostPolicy, KeyIv,
+	PlaylistSegment,
+};
 pub use remux::{parse_fragment, parse_init, remux_head, FragmentError, FragmentInfo, InitInfo};
 
 use std::fmt;
 
-use reqwest::StatusCode;
+use reqwest::header::{HeaderValue, COOKIE};
+use reqwest::{RequestBuilder, StatusCode};
 use url::Url;
 
 use crate::audio::ranged::{ChunkError, SourceError};
@@ -58,13 +65,59 @@ impl fmt::Debug for RedactedUrl<'_> {
 	}
 }
 
+/// `Cookie` の見出しの値を作る。値はログに出さない印 (`set_sensitive`) を付ける。
+///
+/// # 引数
+/// - `cookie`: `Cookie` の見出しの値 (`domand_bid=<値>`)。None なら付けない
+///
+/// # 戻り値
+/// 見出しの値。`cookie` が None なら None
+///
+/// # エラー
+/// 見出しの値に使えない文字を含むとき `UnexpectedShape` (文言に値を入れない)。
+///
+/// # 呼び出し例
+/// ```ignore
+/// let cookie = cookie_header(Some("domand_bid=abc"))?;
+/// ```
+pub(crate) fn cookie_header(cookie: Option<&str>) -> Result<Option<HeaderValue>, HlsError> {
+	cookie
+		.map(|cookie| {
+			let mut value = HeaderValue::from_str(cookie)
+				.map_err(|_| HlsError::UnexpectedShape("invalid cookie"))?;
+			value.set_sensitive(true);
+			Ok(value)
+		})
+		.transpose()
+}
+
+/// 要求に `Cookie` の見出しを付ける。`cookie` が None なら何も付けない。
+///
+/// # 引数
+/// - `request`: 組み立て中の要求
+/// - `cookie`: `cookie_header` で作った値
+///
+/// # 戻り値
+/// 見出しを付けた要求
+///
+/// # 呼び出し例
+/// ```ignore
+/// let response = with_cookie(client.get(url.clone()), cookie.as_ref()).send().await?;
+/// ```
+pub(crate) fn with_cookie(request: RequestBuilder, cookie: Option<&HeaderValue>) -> RequestBuilder {
+	match cookie {
+		Some(cookie) => request.header(COOKIE, cookie.clone()),
+		None => request,
+	}
+}
+
 /// 一覧の読み取りと目録の組み立ての失敗。
 ///
 /// - 文言に URL を含めない (署名を含むため)
 /// - `Transport` は reqwest のエラーから URL を外した文字列を持つ
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HlsError {
-	/// `EXT-X-KEY` (`METHOD=NONE` を除く) がある
+	/// 受け付けない暗号化がある (SoundCloud の `METHOD=NONE` 以外、ニコニコ動画の想定の形から外れた `EXT-X-KEY`)
 	#[error("一覧が暗号化された断片を指しています")]
 	Encrypted,
 	/// `EXT-X-PLAYLIST-TYPE:VOD` も `EXT-X-ENDLIST` も無い

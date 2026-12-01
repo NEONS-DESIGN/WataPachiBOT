@@ -49,6 +49,11 @@ win32job = "2"
 url = "2.5"
 # HLS の断片の先頭を並列で取る (buffer_unordered)
 futures = "0.3"
+# ニコニコ動画の HLS の断片 (AES-128-CBC) を解く。復号した結果を Vec で受けるため alloc を入れる
+aes = "0.9.4"
+cbc = { version = "0.2.1", features = ["alloc"] }
+# 断片の URL の CloudFront の Policy (base64 の JSON) から期限を読む
+base64 = "0.23.1"
 
 [dependencies.songbird]
 version = "0.6"

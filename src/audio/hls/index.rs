@@ -5,24 +5,30 @@
 //! - 先頭の取得で `mdat` の見出しに届かなければ、その断片だけ足りない分を取り直す
 //! - 組み直した見出し (`ftyp` + `moov` + `mdat` の見出し) と、各断片の中身の位置を持つ
 //! - 全体を `index_timeout_secs` で包む
+//! - 暗号化した一覧 (ニコニコ動画) では、各断片の先頭を 16 の倍数の区切りで取って先頭から解き直して読む。
+//!   Range を無視して 200 で全体を返す配信元では、本文の先頭の要る分だけを読んで接続を捨てる
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine;
 use bytes::Bytes;
 use futures::stream::{self, StreamExt};
-use reqwest::header::{CONTENT_RANGE, RANGE};
+use reqwest::header::{HeaderValue, CONTENT_RANGE, RANGE};
 use reqwest::StatusCode;
+use serde::Deserialize;
 use url::Url;
 
+use super::crypto::{SegmentCipher, AES_BLOCK_BYTES};
 use super::playlist::{read_body_limited, HlsPlaylist, PlaylistSegment};
 use super::remux::{
 	parse_fragment, parse_init, remux_head, FragmentError, FragmentInfo, InitInfo,
 	MAX_TOTAL_SAMPLES, TOO_MANY_TOTAL_SAMPLES,
 };
-use super::{HlsError, RedactedUrl};
+use super::{cookie_header, with_cookie, HlsError, RedactedUrl};
 use crate::audio::ranged;
-use crate::config::SoundCloudConfig;
+use crate::config::HlsSourceConfig;
 
 /// 初期化の断片の大きさの上限 (バイト)。
 /// - 実物は 1KiB 前後。外から来るため、大きな応答を読み切らないよう抑える
@@ -32,6 +38,12 @@ const MAX_INIT_BYTES: usize = 1024 * 1024;
 const MAX_FRAGMENT_HEADER_BYTES: u64 = 1024 * 1024;
 /// 断片の URL の問い合わせのうち、署名の期限 (UNIX 時刻の秒) を持つ名前。
 const EXPIRES_QUERY: &str = "expires";
+/// 断片の URL の問い合わせのうち、CloudFront の方針 (base64 の JSON) を持つ名前。
+const POLICY_QUERY: &str = "Policy";
+/// CloudFront の URL 向けの base64 で、標準の base64 の文字に置き換える組 (`-`→`+`、`_`→`=`、`~`→`/`)。
+const POLICY_BASE64_REPLACEMENTS: [(char, char); 3] = [('-', '+'), ('_', '='), ('~', '/')];
+/// AES の区切りの大きさ (`u64` で計算するための写し)。
+const BLOCK_LEN: u64 = AES_BLOCK_BYTES as u64;
 
 /// 目録の断片 1 件。
 ///
@@ -117,8 +129,11 @@ pub struct HlsIndex {
 	segments: Vec<IndexedSegment>,
 	/// 仮想のファイルの全長 (`head.len()` と全断片の中身の大きさの合計)
 	total_len: u64,
-	/// 断片の URL の `expires` の一番早い値 (UNIX 時刻の秒)。どの URL にも無ければ None
+	/// 断片の URL の期限 (`expires` か `Policy` の `DateLessThan`) の一番早い値 (UNIX 時刻の秒)。
+	/// どの URL にも無ければ None
 	expires_at: Option<i64>,
+	/// 暗号化した断片の復号の器。暗号化の無い一覧では None
+	cipher: Option<Arc<SegmentCipher>>,
 }
 
 impl HlsIndex {
@@ -146,12 +161,21 @@ impl HlsIndex {
 		self.total_len
 	}
 
-	/// 断片の URL の `expires` の一番早い値 (UNIX 時刻の秒)。どの URL にも無ければ None。
+	/// 断片の URL の期限 (`expires` か `Policy` の `DateLessThan`) の一番早い値 (UNIX 時刻の秒)。
+	/// どの URL にも無ければ None。
 	///
 	/// # 呼び出し例
 	/// `let expires = index.expires_at();`
 	pub fn expires_at(&self) -> Option<i64> {
 		self.expires_at
+	}
+
+	/// 暗号化した断片の復号の器。暗号化の無い一覧では None。
+	///
+	/// # 呼び出し例
+	/// `if let Some(cipher) = index.cipher() { let plain = cipher.decrypt_whole(i, &body)?; }`
+	pub fn cipher(&self) -> Option<&Arc<SegmentCipher>> {
+		self.cipher.as_ref()
 	}
 }
 
@@ -177,6 +201,7 @@ impl fmt::Debug for HlsIndex {
 			.field("segments", &self.segments)
 			.field("total_len", &self.total_len)
 			.field("expires_at", &self.expires_at)
+			.field("encrypted", &self.cipher.is_some())
 			.finish()
 	}
 }
@@ -194,37 +219,50 @@ struct FetchedFragment {
 /// - 渡す `client` は転送をたどらない設定 (`redirect::Policy::none()`) にする。3xx は `HlsError::Http` になる。
 ///   転送をたどる client で応答の URL が変わったときも `HostNotAllowed` で断る
 /// - 初期化の断片を取った後、各断片の先頭を `index_concurrency` 並列で取る。1 つでも失敗したら全体を失敗にする
+/// - `cipher` があれば (暗号化した一覧)、各断片の先頭を 16 の倍数の区切りで取って解いてから読む。
+///   鍵は呼び出し側が 1 回だけ取って渡す (1 回しか使えない鍵の URL があるため、ここでは取らない)
+/// - `cookie` があれば、初期化の断片と断片の要求に `Cookie` の見出しを付ける
 /// - 全体を `index_timeout_secs` で包む
 ///
 /// # 引数
 /// - `client`: HTTP のクライアント
 /// - `playlist`: 読み取った一覧
 /// - `config`: `header_bytes`・`index_concurrency`・`index_timeout_secs` を使う
+/// - `cipher`: 暗号化した断片の復号の器。暗号化の無い一覧 (SoundCloud) は None
+/// - `cookie`: `Cookie` の見出しの値 (ログに出さない)。SoundCloud は None
 ///
 /// # 戻り値
-/// 断片の目録
+/// 断片の目録 (`cipher` を持つ)
 ///
 /// # エラー
 /// - `Timeout`: `index_timeout_secs` を過ぎた
-/// - `Http`: 初期化の断片が 200 以外、断片が 206 以外の失敗の状態コード (3xx を含む)
+/// - `Http`: 初期化の断片が 200 以外、断片が 206 (暗号化した一覧では 206 か 200) 以外の失敗の状態コード (3xx を含む)
 /// - `Transport`: 送受信の失敗
 /// - `HostNotAllowed`: 転送された
-/// - `UnexpectedShape`: 初期化の断片や断片が想定の形から外れた、Range に応じない、`Content-Range` が読めない、
-///   断片の全長が取り直しで変わった、全断片のサンプルの数の合計が `MAX_TOTAL_SAMPLES` を超えた
+/// - `UnexpectedShape`: 初期化の断片や断片が想定の形から外れた、Range に応じない (暗号化の無い一覧)、
+///   `Content-Range` が読めない、200 の応答に `Content-Length` が無い、暗号文が 16 の倍数でない、
+///   断片の全長が取り直しで変わった、全断片のサンプルの数の合計が `MAX_TOTAL_SAMPLES` を超えた、
+///   `cookie` が見出しの値として使えない
 ///
 /// # 呼び出し例
 /// ```ignore
-/// let index = build_index(&client, playlist, &config.soundcloud).await?;
+/// let index = build_index(&client, playlist, &HlsSourceConfig::from(&config.soundcloud), None, None).await?;
 /// ```
 pub async fn build_index(
 	client: &reqwest::Client,
 	playlist: HlsPlaylist,
-	config: &SoundCloudConfig,
+	config: &HlsSourceConfig,
+	cipher: Option<SegmentCipher>,
+	cookie: Option<&str>,
 ) -> Result<HlsIndex, HlsError> {
 	let limit = Duration::from_secs(config.index_timeout_secs);
-	tokio::time::timeout(limit, build_index_inner(client, playlist, config))
-		.await
-		.map_err(|_| HlsError::Timeout)?
+	let cookie = cookie_header(cookie)?;
+	tokio::time::timeout(
+		limit,
+		build_index_inner(client, playlist, config, cipher, cookie),
+	)
+	.await
+	.map_err(|_| HlsError::Timeout)?
 }
 
 /// `build_index` の本体 (上限時間の外側を除く)。
@@ -233,13 +271,16 @@ pub async fn build_index(
 /// `build_index` と同じ (`Timeout` を除く)。
 ///
 /// # 呼び出し例
-/// `let index = build_index_inner(client, playlist, config).await?;`
+/// `let index = build_index_inner(client, playlist, config, cipher, cookie).await?;`
 async fn build_index_inner(
 	client: &reqwest::Client,
 	playlist: HlsPlaylist,
-	config: &SoundCloudConfig,
+	config: &HlsSourceConfig,
+	cipher: Option<SegmentCipher>,
+	cookie: Option<HeaderValue>,
 ) -> Result<HlsIndex, HlsError> {
-	let init_bytes = fetch_init(client, playlist.init_url()).await?;
+	let cookie = cookie.as_ref();
+	let init_bytes = fetch_init(client, playlist.init_url(), cookie).await?;
 	let init = parse_init(&init_bytes)?;
 	let header_bytes = config.header_bytes as usize;
 	let concurrency = config.index_concurrency.max(1) as usize;
@@ -247,6 +288,7 @@ async fn build_index_inner(
 	fetched.resize_with(playlist.segments().len(), || None);
 	let segments = playlist.segments();
 	let init = &init;
+	let cipher_ref = cipher.as_ref();
 	// 閉包の引数を番号 (借用でない型) にする。借用を引数に取る閉包は、呼び出し側の async_trait の
 	// Send の判定で寿命の一般化が通らないため
 	let mut total_samples = 0usize;
@@ -255,9 +297,18 @@ async fn build_index_inner(
 			let segment = segments
 				.get(index)
 				.ok_or(HlsError::UnexpectedShape("fragment missing"))?;
-			fetch_fragment(client, segment.url(), init, header_bytes)
-				.await
-				.map(|fragment| (index, fragment))
+			let request = FragmentRequest {
+				client,
+				url: segment.url(),
+				cookie,
+			};
+			let fetched = match cipher_ref {
+				Some(cipher) => {
+					fetch_encrypted_fragment(&request, init, header_bytes, cipher, index).await
+				}
+				None => fetch_fragment(&request, init, header_bytes).await,
+			};
+			fetched.map(|fragment| (index, fragment))
 		})
 		.buffer_unordered(concurrency);
 	while let Some(result) = results.next().await {
@@ -279,7 +330,9 @@ async fn build_index_inner(
 		.ok_or(HlsError::UnexpectedShape("fragment missing"))?
 		.into_iter()
 		.unzip();
-	assemble(init, playlist.into_segments(), &infos, &file_lens)
+	let mut index = assemble(init, playlist.into_segments(), &infos, &file_lens)?;
+	index.cipher = cipher.map(Arc::new);
+	Ok(index)
 }
 
 /// 取った断片から見出しを組み、目録にまとめる。
@@ -291,7 +344,7 @@ async fn build_index_inner(
 /// - `file_lens`: 各断片のファイルの全長 (順は `segments` と同じ)
 ///
 /// # 戻り値
-/// 断片の目録
+/// 断片の目録 (復号の器は持たない。呼び出し側が入れる)
 ///
 /// # エラー
 /// 見出しを組めないとき `UnexpectedShape`。
@@ -330,23 +383,93 @@ fn assemble(
 		segments: indexed,
 		total_len: offset,
 		expires_at,
+		cipher: None,
 	})
 }
 
-/// URL の問い合わせの `expires` を読む。
+/// CloudFront の方針の JSON のうち、期限を読むのに要る部分。
+#[derive(Deserialize)]
+struct CloudFrontPolicy {
+	#[serde(rename = "Statement")]
+	statement: Vec<PolicyStatement>,
+}
+
+/// 方針の 1 項目。
+#[derive(Deserialize)]
+struct PolicyStatement {
+	#[serde(rename = "Condition")]
+	condition: PolicyCondition,
+}
+
+/// 方針の条件。
+#[derive(Deserialize)]
+struct PolicyCondition {
+	#[serde(rename = "DateLessThan")]
+	date_less_than: PolicyDate,
+}
+
+/// 方針の時刻。
+#[derive(Deserialize)]
+struct PolicyDate {
+	#[serde(rename = "AWS:EpochTime")]
+	epoch_time: i64,
+}
+
+/// URL の問い合わせから署名の期限を読む。
+///
+/// - `expires` があればその値を使う (SoundCloud)。数でなければ None (`Policy` は見ない)
+/// - `expires` が無ければ `Policy` (CloudFront の URL 向けの base64 の JSON) の
+///   `Statement[0].Condition.DateLessThan.AWS:EpochTime` を読む (ニコニコ動画)
 ///
 /// # 引数
 /// - `url`: 断片の URL
 ///
 /// # 戻り値
-/// UNIX 時刻の秒。無い、または数でなければ None
+/// UNIX 時刻の秒。どちらも無い、または読めなければ None
 ///
 /// # 呼び出し例
 /// `let expires = expires_of(&url);`
-pub(crate) fn expires_of(url: &Url) -> Option<i64> {
-	url.query_pairs()
-		.find(|(name, _)| name == EXPIRES_QUERY)
-		.and_then(|(_, value)| value.parse().ok())
+pub fn expires_of(url: &Url) -> Option<i64> {
+	let mut policy = None;
+	for (name, value) in url.query_pairs() {
+		if name == EXPIRES_QUERY {
+			return value.parse().ok();
+		}
+		if name == POLICY_QUERY && policy.is_none() {
+			policy = Some(value);
+		}
+	}
+	policy.and_then(|policy| policy_expiry(&policy))
+}
+
+/// CloudFront の `Policy` の値から `DateLessThan` を読む。
+///
+/// # 引数
+/// - `policy`: `Policy` の問い合わせの値 (URL の符号は外したもの)
+///
+/// # 戻り値
+/// UNIX 時刻の秒。base64 や JSON が読めない、項目が無ければ None
+///
+/// # 呼び出し例
+/// `let expires = policy_expiry("eyJTdGF0ZW1lbnQiOltdfQ__");`
+fn policy_expiry(policy: &str) -> Option<i64> {
+	let standard: String = policy
+		.chars()
+		.map(|c| {
+			POLICY_BASE64_REPLACEMENTS
+				.iter()
+				.find(|(from, _)| *from == c)
+				.map_or(c, |(_, to)| *to)
+		})
+		.collect();
+	let json = base64::engine::general_purpose::STANDARD_PAD_INDIFFERENT
+		.decode(standard)
+		.ok()?;
+	let parsed: CloudFrontPolicy = serde_json::from_slice(&json).ok()?;
+	parsed
+		.statement
+		.first()
+		.map(|statement| statement.condition.date_less_than.epoch_time)
 }
 
 /// 初期化の断片の全体を取る。
@@ -354,6 +477,7 @@ pub(crate) fn expires_of(url: &Url) -> Option<i64> {
 /// # 引数
 /// - `client`: HTTP のクライアント
 /// - `url`: 初期化の断片の URL
+/// - `cookie`: `Cookie` の見出しの値。None なら付けない
 ///
 /// # 戻り値
 /// 初期化の断片の全体
@@ -362,10 +486,13 @@ pub(crate) fn expires_of(url: &Url) -> Option<i64> {
 /// `Http` (200 以外)、`Transport`、`HostNotAllowed` (転送された)、`UnexpectedShape` (大きすぎる)。
 ///
 /// # 呼び出し例
-/// `let init = fetch_init(client, playlist.init_url()).await?;`
-async fn fetch_init(client: &reqwest::Client, url: &Url) -> Result<Vec<u8>, HlsError> {
-	let response = client
-		.get(url.clone())
+/// `let init = fetch_init(client, playlist.init_url(), cookie).await?;`
+async fn fetch_init(
+	client: &reqwest::Client,
+	url: &Url,
+	cookie: Option<&HeaderValue>,
+) -> Result<Vec<u8>, HlsError> {
+	let response = with_cookie(client.get(url.clone()), cookie)
 		.send()
 		.await
 		.map_err(HlsError::transport)?;
@@ -376,7 +503,16 @@ async fn fetch_init(client: &reqwest::Client, url: &Url) -> Result<Vec<u8>, HlsE
 	read_body_limited(response, MAX_INIT_BYTES).await
 }
 
-/// 断片の先頭を取り、`mdat` の見出しまで読めるまで足りない分を取り直す。
+/// 断片 1 つへの要求に共通のもの。
+struct FragmentRequest<'a> {
+	client: &'a reqwest::Client,
+	/// 断片の URL (署名を含む。ログに出さない)
+	url: &'a Url,
+	/// `Cookie` の見出しの値。None なら付けない
+	cookie: Option<&'a HeaderValue>,
+}
+
+/// 断片の先頭を取り、`mdat` の見出しまで読めるまで足りない分を取り直す (暗号化の無い一覧)。
 ///
 /// - 取り直しは、要るバイト数と今の大きさの 2 倍の大きい方まで (取り直しの回数を抑えるため)。
 ///   上限は断片の全長と `MAX_FRAGMENT_HEADER_BYTES` の小さい方
@@ -384,8 +520,7 @@ async fn fetch_init(client: &reqwest::Client, url: &Url) -> Result<Vec<u8>, HlsE
 ///   後ろに別の `moof`・`mdat` などがあると、その分の音が目録から落ちるため断る
 ///
 /// # 引数
-/// - `client`: HTTP のクライアント
-/// - `url`: 断片の URL
+/// - `request`: 断片の URL・client・Cookie
 /// - `init`: 初期化の断片から読んだ情報
 /// - `header_bytes`: 最初に取る大きさ
 ///
@@ -397,15 +532,14 @@ async fn fetch_init(client: &reqwest::Client, url: &Url) -> Result<Vec<u8>, HlsE
 /// 中身が断片の外に出る、中身の後ろにデータがあるときは `UnexpectedShape`。
 ///
 /// # 呼び出し例
-/// `let fragment = fetch_fragment(client, &url, &init, 4096).await?;`
+/// `let fragment = fetch_fragment(&request, &init, 4096).await?;`
 async fn fetch_fragment(
-	client: &reqwest::Client,
-	url: &Url,
+	request: &FragmentRequest<'_>,
 	init: &InitInfo,
 	header_bytes: usize,
 ) -> Result<FetchedFragment, HlsError> {
 	let first_len = header_bytes.max(1) as u64;
-	let (mut head, file_len) = fetch_range(client, url, 0, first_len, None).await?;
+	let (mut head, file_len) = fetch_range(request, 0, first_len, None).await?;
 	loop {
 		match parse_fragment(&head, init) {
 			Ok(info) => {
@@ -437,12 +571,193 @@ async fn fetch_fragment(
 					.max(have.saturating_mul(2))
 					.min(file_len)
 					.min(MAX_FRAGMENT_HEADER_BYTES);
-				let (more, _) =
-					fetch_range(client, url, have, target - have, Some(file_len)).await?;
+				let (more, _) = fetch_range(request, have, target - have, Some(file_len)).await?;
 				head.extend_from_slice(&more);
 			}
 		}
 	}
+}
+
+/// 暗号化した断片の先頭の取り方。最初の応答で決まる。
+enum EncryptedSource {
+	/// 配信元が Range に応じた (206)。足りない分は続きの Range で取る
+	Ranged,
+	/// 配信元が Range を無視して 200 で全体を返した。足りない分は同じ本文の続きから読む
+	Streaming(reqwest::Response),
+}
+
+/// 暗号化した断片の先頭を取って解き、`mdat` の見出しまで読めるまで足りない分を取り直す。
+///
+/// - 最初の取得は `header_bytes` を 16 の倍数に切り上げた大きさ。取り直しも 16 の倍数の区切りまで取る
+/// - 取るたびに、つないだ全体 (16 の倍数の分) を先頭から解き直して読む (埋め草は外さない)
+/// - 配信元が 200 で全体を返したら、本文の続きから要る分だけを読み、読み終えたら応答を捨てる (残りは受け取らない)。
+///   全長は `Content-Length` から得る
+/// - 全長は暗号文の大きさ。中身は、その末尾の PKCS#7 の埋め草 (1〜16 バイト) の手前でちょうど終わるものだけを受ける
+///
+/// # 引数
+/// - `request`: 断片の URL・client・Cookie
+/// - `init`: 初期化の断片から読んだ情報
+/// - `header_bytes`: 最初に取る大きさ (16 の倍数に切り上げて使う)
+/// - `cipher`: 復号の器
+/// - `segment`: 一覧の中の断片の順 (IV を決めるため)
+///
+/// # 戻り値
+/// 断片の情報と全長 (暗号文の大きさ)
+///
+/// # エラー
+/// `fetch_range` の失敗、`Http` (206・200 以外)、`Transport`、`HostNotAllowed` (転送された)。
+/// 200 の応答に `Content-Length` が無い、暗号文の全長が 16 の倍数でない、本文が途中で終わった、
+/// 断片が想定の形から外れた、見出しが断片の全長か上限を超える、中身が断片の外に出る、
+/// 中身の後ろに埋め草以外のデータがあるときは `UnexpectedShape`。
+///
+/// # 呼び出し例
+/// `let fragment = fetch_encrypted_fragment(&request, &init, 4096, &cipher, 0).await?;`
+async fn fetch_encrypted_fragment(
+	request: &FragmentRequest<'_>,
+	init: &InitInfo,
+	header_bytes: usize,
+	cipher: &SegmentCipher,
+	segment: usize,
+) -> Result<FetchedFragment, HlsError> {
+	let first_len = round_up_to_block(header_bytes.max(1) as u64)?;
+	let (mut head, file_len, mut source) = open_encrypted(request, first_len).await?;
+	if file_len == 0 || !file_len.is_multiple_of(BLOCK_LEN) {
+		return Err(HlsError::UnexpectedShape("ciphertext not block aligned"));
+	}
+	loop {
+		let have = head.len() as u64;
+		let aligned = usize::try_from(have.min(file_len) / BLOCK_LEN * BLOCK_LEN)
+			.map_err(|_| HlsError::UnexpectedShape("fragment header too large"))?;
+		let plain = cipher.decrypt_prefix(segment, head.get(..aligned).unwrap_or_default())?;
+		match parse_fragment(&plain, init) {
+			Ok(info) => {
+				let payload_end = info
+					.payload_start
+					.checked_add(info.payload_len)
+					.ok_or(HlsError::UnexpectedShape("payload too large"))?;
+				if payload_end >= file_len {
+					return Err(HlsError::UnexpectedShape("payload beyond fragment"));
+				}
+				// PKCS#7 の埋め草は 1〜16 バイト。中身の終わりの次の区切りの終わりが暗号文の終わりと一致する
+				if (payload_end / BLOCK_LEN + 1) * BLOCK_LEN != file_len {
+					return Err(HlsError::UnexpectedShape("trailing data after mdat"));
+				}
+				return Ok(FetchedFragment { info, file_len });
+			}
+			Err(FragmentError::Unexpected(reason)) => {
+				return Err(HlsError::UnexpectedShape(reason))
+			}
+			Err(FragmentError::NeedMore(need)) => {
+				let need = need as u64;
+				if need > file_len || have >= file_len {
+					return Err(HlsError::UnexpectedShape("fragment header beyond file"));
+				}
+				if need > MAX_FRAGMENT_HEADER_BYTES {
+					return Err(HlsError::UnexpectedShape("fragment header too large"));
+				}
+				let target = round_up_to_block(need.max(have.saturating_mul(2)))?
+					.min(file_len)
+					.min(MAX_FRAGMENT_HEADER_BYTES);
+				match &mut source {
+					EncryptedSource::Ranged => {
+						let (more, _) =
+							fetch_range(request, have, target - have, Some(file_len)).await?;
+						head.extend_from_slice(&more);
+					}
+					EncryptedSource::Streaming(response) => {
+						read_until(response, &mut head, target).await?;
+					}
+				}
+			}
+		}
+	}
+}
+
+/// 暗号化した断片の最初の取得を送る。206 なら範囲を、200 なら本文の先頭の `len` バイトを読む。
+///
+/// # 引数
+/// - `request`: 断片の URL・client・Cookie
+/// - `len`: 最初に取る大きさ (16 の倍数)
+///
+/// # 戻り値
+/// (読んだ先頭, 全長, 続きの取り方)。200 のときは応答を持ったまま返す (続きを同じ本文から読むため)
+///
+/// # エラー
+/// - `Http`: 206・200 以外の状態コード (3xx を含む)
+/// - `Transport`・`HostNotAllowed`: `fetch_range` と同じ
+/// - `UnexpectedShape`: 206 の `Content-Range` や本文が範囲と合わない、200 に `Content-Length` が無い、本文が途中で終わった
+///
+/// # 呼び出し例
+/// `let (head, file_len, source) = open_encrypted(&request, 4096).await?;`
+async fn open_encrypted(
+	request: &FragmentRequest<'_>,
+	len: u64,
+) -> Result<(Vec<u8>, u64, EncryptedSource), HlsError> {
+	let end = len.max(1) - 1;
+	let response = send_range(request, 0, end).await?;
+	if response.status() == StatusCode::OK {
+		let file_len = response
+			.content_length()
+			.ok_or(HlsError::UnexpectedShape("missing Content-Length"))?;
+		let mut response = response;
+		let mut head = Vec::new();
+		read_until(&mut response, &mut head, len.min(file_len)).await?;
+		return Ok((head, file_len, EncryptedSource::Streaming(response)));
+	}
+	let (head, total) = read_partial(response, 0, end, None).await?;
+	Ok((head, total, EncryptedSource::Ranged))
+}
+
+/// 応答の本文を、`buffer` の大きさが `target` 以上になるまで読み足す。
+///
+/// - 1 回に届く分は `target` を超えることがあり、超えた分もそのまま持つ (続きの読み取りで使うため)
+///
+/// # 引数
+/// - `response`: 200 の応答 (読みかけでもよい)
+/// - `buffer`: 今までに読んだ本文
+/// - `target`: 読み終える大きさ
+///
+/// # エラー
+/// - `Transport`: 受信の失敗
+/// - `UnexpectedShape`: `target` に届く前に本文が終わった
+///
+/// # 呼び出し例
+/// `read_until(&mut response, &mut head, 8192).await?;`
+async fn read_until(
+	response: &mut reqwest::Response,
+	buffer: &mut Vec<u8>,
+	target: u64,
+) -> Result<(), HlsError> {
+	while (buffer.len() as u64) < target {
+		match response.chunk().await.map_err(HlsError::transport)? {
+			Some(chunk) => buffer.extend_from_slice(&chunk),
+			None => {
+				return Err(HlsError::UnexpectedShape(
+					"body shorter than Content-Length",
+				))
+			}
+		}
+	}
+	Ok(())
+}
+
+/// 大きさを 16 の倍数に切り上げる。
+///
+/// # 引数
+/// - `len`: 大きさ (バイト)
+///
+/// # 戻り値
+/// 16 の倍数に切り上げた大きさ
+///
+/// # エラー
+/// 切り上げで `u64` を超えるとき `UnexpectedShape`。
+///
+/// # 呼び出し例
+/// `assert_eq!(round_up_to_block(4000)?, 4000_u64.div_ceil(16) * 16);`
+fn round_up_to_block(len: u64) -> Result<u64, HlsError> {
+	len.div_ceil(BLOCK_LEN)
+		.checked_mul(BLOCK_LEN)
+		.ok_or(HlsError::UnexpectedShape("range too large"))
 }
 
 /// 断片の `start` から `len` バイトを Range で取る。
@@ -451,8 +766,7 @@ async fn fetch_fragment(
 /// - 範囲が全長を超えるときは、配信元が切り詰めた範囲を受ける
 ///
 /// # 引数
-/// - `client`: HTTP のクライアント
-/// - `url`: 断片の URL
+/// - `request`: 断片の URL・client・Cookie
 /// - `start`: 開始の位置
 /// - `len`: 取る大きさ (1 以上)
 /// - `expected_total`: 前に得た全長。違えば失敗にする
@@ -467,22 +781,68 @@ async fn fetch_fragment(
 /// - `UnexpectedShape`: 200 (Range を無視)、`Content-Range` が読めない・範囲が違う、全長が変わった、本文の大きさが違う
 ///
 /// # 呼び出し例
-/// `let (bytes, total) = fetch_range(client, &url, 0, 4096, None).await?;`
+/// `let (bytes, total) = fetch_range(&request, 0, 4096, None).await?;`
 async fn fetch_range(
-	client: &reqwest::Client,
-	url: &Url,
+	request: &FragmentRequest<'_>,
 	start: u64,
 	len: u64,
 	expected_total: Option<u64>,
 ) -> Result<(Vec<u8>, u64), HlsError> {
 	let end = start + len.max(1) - 1;
-	let response = client
-		.get(url.clone())
+	let response = send_range(request, start, end).await?;
+	read_partial(response, start, end, expected_total).await
+}
+
+/// 断片へ `Range: bytes=<start>-<end>` の要求を送る。
+///
+/// # 引数
+/// - `request`: 断片の URL・client・Cookie
+/// - `start`: 開始の位置
+/// - `end`: 終わりの位置 (含む)
+///
+/// # 戻り値
+/// 応答 (状態コードは確かめない)
+///
+/// # エラー
+/// `Transport` (送信の失敗)、`HostNotAllowed` (転送された)。
+///
+/// # 呼び出し例
+/// `let response = send_range(&request, 0, 4095).await?;`
+async fn send_range(
+	request: &FragmentRequest<'_>,
+	start: u64,
+	end: u64,
+) -> Result<reqwest::Response, HlsError> {
+	let response = with_cookie(request.client.get(request.url.clone()), request.cookie)
 		.header(RANGE, format!("bytes={start}-{end}"))
 		.send()
 		.await
 		.map_err(HlsError::transport)?;
-	check_not_redirected(&response, url)?;
+	check_not_redirected(&response, request.url)?;
+	Ok(response)
+}
+
+/// 206 の応答を確かめ、本文を読む。
+///
+/// # 引数
+/// - `response`: `send_range` の応答
+/// - `start`・`end`: 要求した範囲 (終わりを含む)
+/// - `expected_total`: 前に得た全長。違えば失敗にする
+///
+/// # 戻り値
+/// (本文, 全長)
+///
+/// # エラー
+/// `fetch_range` と同じ (`Transport` は受信の失敗)。
+///
+/// # 呼び出し例
+/// `let (bytes, total) = read_partial(response, 0, 4095, None).await?;`
+async fn read_partial(
+	response: reqwest::Response,
+	start: u64,
+	end: u64,
+	expected_total: Option<u64>,
+) -> Result<(Vec<u8>, u64), HlsError> {
 	let status = response.status();
 	if status != StatusCode::PARTIAL_CONTENT {
 		return Err(if status.is_success() {

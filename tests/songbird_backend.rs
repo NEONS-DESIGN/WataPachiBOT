@@ -46,7 +46,7 @@ use watapachi_bot::audio::songbird_backend::{
 	moved_channel, must_deliver, session_from_call, track_start_ready, CallChannel, CallOwners,
 	EventSink, InputCancel, InputFactory, TrackGate,
 };
-use watapachi_bot::config::{SoundCloudConfig, VoiceConfig};
+use watapachi_bot::config::{HlsSourceConfig, SoundCloudConfig, VoiceConfig};
 use watapachi_bot::domain::{GuildId, ResolveError, ResolvedStream, TrackKey, TrackKind};
 use watapachi_bot::guild::message::GuildMessage;
 use watapachi_bot::net::guard::{guarded_client, is_blocked_ip, AddressFilter, GuardedClient};
@@ -130,7 +130,7 @@ fn factory_with(
 ) -> Arc<InputFactory> {
 	let soundcloud = SoundCloudConfig::default();
 	let hls = HlsRefreshConfig {
-		policy: HostPolicy::from_soundcloud(&soundcloud),
+		policy: HostPolicy::from_source(&HlsSourceConfig::from(&soundcloud)),
 		max_segments: soundcloud.max_segments,
 		playlist_timeout: Duration::from_secs(5),
 	};

@@ -20,10 +20,11 @@ use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use url::Url;
 use watapachi_bot::audio::hls::{
-	build_index, fetch_playlist, parse_fragment, parse_init, parse_playlist, remux_head,
-	FragmentError, FragmentInfo, HlsError, HostPolicy, InitInfo,
+	build_index, expires_of, fetch_key, fetch_playlist, parse_fragment, parse_init, parse_playlist,
+	remux_head, Encryption, FragmentError, FragmentInfo, HlsError, HlsIndex, HostPolicy, InitInfo,
+	SegmentCipher,
 };
-use watapachi_bot::config::SoundCloudConfig;
+use watapachi_bot::config::{HlsSourceConfig, SoundCloudConfig};
 use watapachi_bot::domain::{ResolveError, ResolveErrorCode};
 
 /// 試験の断片の置き場所。
@@ -52,13 +53,13 @@ fn client() -> reqwest::Client {
 }
 
 /// 試験の配信を許す設定。
-fn config(header_bytes: u32, index_concurrency: u32) -> SoundCloudConfig {
-	SoundCloudConfig {
+fn config(header_bytes: u32, index_concurrency: u32) -> HlsSourceConfig {
+	HlsSourceConfig::from(&SoundCloudConfig {
 		segment_hosts: vec![TEST_HOST.to_owned()],
 		header_bytes,
 		index_concurrency,
 		..SoundCloudConfig::default()
-	}
+	})
 }
 
 /// 試験の初期化の断片を読む。
@@ -82,7 +83,7 @@ fn rejects_unsafe_or_unsupported_playlists() {
 	let (base, policy) = production_base();
 	let ok = include_str!("fixtures/hls/playlist.m3u8");
 	let n = ok.matches("#EXTINF").count() as u32;
-	let parsed = parse_playlist(ok, &base, &policy, 2000).unwrap();
+	let parsed = parse_playlist(ok, &base, &policy, 2000, Encryption::Reject).unwrap();
 	assert_eq!(parsed.segments().len() as u32, n);
 	assert_eq!(
 		parsed.init_url().as_str(),
@@ -134,19 +135,20 @@ fn rejects_unsafe_or_unsupported_playlists() {
 	];
 	for (text, expected) in cases {
 		assert_eq!(
-			parse_playlist(&text, &base, &policy, 2000).unwrap_err(),
+			parse_playlist(&text, &base, &policy, 2000, Encryption::Reject).unwrap_err(),
 			expected
 		);
 	}
 	assert_eq!(
-		parse_playlist(ok, &base, &policy, n - 1).unwrap_err(),
+		parse_playlist(ok, &base, &policy, n - 1, Encryption::Reject).unwrap_err(),
 		HlsError::TooManySegments
 	);
 	assert!(parse_playlist(
 		&ok.replacen("#EXTINF", "#EXT-X-KEY:METHOD=NONE\n#EXTINF", 1),
 		&base,
 		&policy,
-		2000
+		2000,
+		Encryption::Reject
 	)
 	.is_ok());
 	// EXT-X-ENDLIST だけでも VOD として受ける
@@ -154,7 +156,8 @@ fn rejects_unsafe_or_unsupported_playlists() {
 		&ok.replace("#EXT-X-PLAYLIST-TYPE:VOD", ""),
 		&base,
 		&policy,
-		2000
+		2000,
+		Encryption::Reject
 	)
 	.is_ok());
 }
@@ -223,6 +226,8 @@ async fn fetches_playlist_and_refuses_disallowed_hosts_without_request() {
 		&server.policy(),
 		2000,
 		Duration::from_secs(5),
+		None,
+		Encryption::Reject,
 	)
 	.await
 	.unwrap();
@@ -238,7 +243,9 @@ async fn fetches_playlist_and_refuses_disallowed_hosts_without_request() {
 			&server.playlist_url(),
 			&strict,
 			2000,
-			Duration::from_secs(5)
+			Duration::from_secs(5),
+			None,
+			Encryption::Reject
 		)
 		.await
 		.unwrap_err(),
@@ -250,7 +257,7 @@ async fn fetches_playlist_and_refuses_disallowed_hosts_without_request() {
 #[tokio::test]
 async fn builds_index_with_remuxed_head_and_expiry() {
 	let server = HlsServer::start_fixture(&fixture_path(), Some(1_900_000_000)).await;
-	let index = build_index(&client(), server.playlist(), &config(4096, 16))
+	let index = build_index(&client(), server.playlist(), &config(4096, 16), None, None)
 		.await
 		.unwrap();
 	assert_eq!(index.segments().len(), server.segment_count());
@@ -293,11 +300,11 @@ async fn builds_index_with_remuxed_head_and_expiry() {
 #[tokio::test]
 async fn refetches_header_when_mdat_is_beyond_first_read() {
 	let server = HlsServer::start_fixture(&fixture_path(), None).await;
-	let small = build_index(&client(), server.playlist(), &config(64, 4))
+	let small = build_index(&client(), server.playlist(), &config(64, 4), None, None)
 		.await
 		.unwrap();
 	let small_requests = server.requests().len();
-	let normal = build_index(&client(), server.playlist(), &config(4096, 4))
+	let normal = build_index(&client(), server.playlist(), &config(4096, 4), None, None)
 		.await
 		.unwrap();
 	assert_eq!(small.head(), normal.head());
@@ -327,7 +334,7 @@ async fn refetches_header_when_mdat_is_beyond_first_read() {
 fn fixture_both_layouts() -> (Vec<u8>, Vec<u8>, f64) {
 	let (base, policy) = production_base();
 	let text = String::from_utf8(fixture_file("playlist.m3u8")).unwrap();
-	let playlist = parse_playlist(&text, &base, &policy, 2000).unwrap();
+	let playlist = parse_playlist(&text, &base, &policy, 2000, Encryption::Reject).unwrap();
 	let extinf_total: f64 = playlist
 		.segments()
 		.iter()
@@ -657,7 +664,7 @@ async fn index_build_respects_timeout_and_never_follows_redirects() {
 	let server = HlsServer::start_fixture(&fixture_path(), None).await;
 	server.redirect_segment(3, "https://evil.example/x");
 	assert!(matches!(
-		build_index(&client(), server.playlist(), &config(4096, 16)).await,
+		build_index(&client(), server.playlist(), &config(4096, 16), None, None).await,
 		Err(HlsError::Http(s)) if s.is_redirection()
 	));
 	assert!(server
@@ -668,7 +675,7 @@ async fn index_build_respects_timeout_and_never_follows_redirects() {
 	let mut slow = config(4096, 16);
 	slow.index_timeout_secs = 1;
 	assert_eq!(
-		build_index(&client(), server.playlist(), &slow)
+		build_index(&client(), server.playlist(), &slow, None, None)
 			.await
 			.unwrap_err(),
 		HlsError::Timeout
@@ -842,7 +849,7 @@ async fn rejects_trailing_data_after_mdat() {
 	doubled.extend_from_slice(&second_pair);
 	server.replace_file(&path, doubled);
 	assert_eq!(
-		build_index(&client(), server.playlist(), &config(4096, 16))
+		build_index(&client(), server.playlist(), &config(4096, 16), None, None)
 			.await
 			.unwrap_err(),
 		HlsError::UnexpectedShape("trailing data after mdat")
@@ -864,7 +871,7 @@ async fn refuses_fragment_header_beyond_cap() {
 	assert!(parse_fragment(&padded, &fixture_init()).is_ok());
 	server.replace_file(&path, padded);
 	assert_eq!(
-		build_index(&client(), server.playlist(), &config(4096, 16))
+		build_index(&client(), server.playlist(), &config(4096, 16), None, None)
 			.await
 			.unwrap_err(),
 		HlsError::UnexpectedShape("fragment header too large")
@@ -881,7 +888,7 @@ async fn refuses_fragment_header_beyond_cap() {
 async fn debug_output_hides_signed_queries() {
 	let server = HlsServer::start_fixture(&fixture_path(), Some(1_900_000_000)).await;
 	let playlist = server.playlist();
-	let index = build_index(&client(), playlist.clone(), &config(4096, 16))
+	let index = build_index(&client(), playlist.clone(), &config(4096, 16), None, None)
 		.await
 		.unwrap();
 	for text in [format!("{playlist:?}"), format!("{index:?}")] {
@@ -965,14 +972,14 @@ async fn total_sample_count_over_cap_is_rejected() {
 
 	let dir = big_fixture_dir(under);
 	let server = HlsServer::start_fixture(&dir.path().to_string_lossy(), None).await;
-	let index = build_index(&client(), server.playlist(), &config(4096, 16))
+	let index = build_index(&client(), server.playlist(), &config(4096, 16), None, None)
 		.await
 		.expect("上限の内側の合計なら目録を作る");
 	assert_eq!(index.segments().len(), under);
 
 	let dir = big_fixture_dir(under + 1);
 	let server = HlsServer::start_fixture(&dir.path().to_string_lossy(), None).await;
-	let result = build_index(&client(), server.playlist(), &config(4096, 16)).await;
+	let result = build_index(&client(), server.playlist(), &config(4096, 16), None, None).await;
 	assert_eq!(
 		result,
 		Err(HlsError::UnexpectedShape(TOO_MANY_TOTAL_SAMPLES))
@@ -996,4 +1003,407 @@ fn remux_head_rejects_total_sample_count_over_cap() {
 		remux_head(&fixture_init(), &fragments),
 		Err(HlsError::UnexpectedShape(TOO_MANY_TOTAL_SAMPLES))
 	);
+}
+
+/// 暗号化の試験の鍵。
+const TEST_KEY: [u8; 16] = *b"0123456789abcdef";
+/// 暗号化の試験の IV (一覧の `IV=0x…` に書く値)。
+const TEST_IV: [u8; 16] = [
+	0x2C, 0x88, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x10, 0x32, 0x54, 0x76, 0x98, 0xBA,
+];
+/// 暗号化の試験の鍵のファイルの名前。
+const KEY_FILE: &str = "key.bin";
+/// 暗号化の試験の鍵の道。
+const KEY_PATH: &str = "/key.bin";
+/// 鍵と断片に付ける Cookie。
+const TEST_COOKIE: &str = "domand_bid=b";
+/// `mdat` の見出しを置く位置 (最初の取得の 4096 バイトより後)。
+const LATE_MDAT_AT: usize = 5000;
+/// AES の区切りの大きさ。
+const BLOCK: u64 = 16;
+
+/// `data` を AES-128-CBC (PKCS#7) で暗号化する。
+fn encrypt(data: &[u8], key: [u8; 16], iv: [u8; 16]) -> Vec<u8> {
+	use cbc::cipher::block_padding::Pkcs7;
+	use cbc::cipher::{BlockModeEncrypt, KeyIvInit};
+	cbc::Encryptor::<aes::Aes128>::new(&key.into(), &iv.into()).encrypt_padded_vec::<Pkcs7>(data)
+}
+
+/// 16 進の文字列にする。
+fn hex(bytes: &[u8]) -> String {
+	bytes.iter().map(|b| format!("{b:02X}")).collect()
+}
+
+/// 試験の断片 `name` の平文 (`overrides` にあればその中身)。
+fn plain_file(name: &str, overrides: &[(&str, Vec<u8>)]) -> Vec<u8> {
+	overrides
+		.iter()
+		.find(|(n, _)| *n == name)
+		.map(|(_, data)| data.clone())
+		.unwrap_or_else(|| fixture_file(name))
+}
+
+/// 試験の断片を暗号化して置いた場所を作る。
+///
+/// - 初期化の断片は暗号化しない。一覧は `EXT-X-MAP` の後に `EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x…` を置く
+/// - `overrides` の断片は、その中身を暗号化して置く
+fn encrypted_dir(overrides: &[(&str, Vec<u8>)]) -> tempfile::TempDir {
+	let dir = tempfile::tempdir().unwrap();
+	std::fs::copy(fixture_dir().join("init.mp4"), dir.path().join("init.mp4")).unwrap();
+	std::fs::write(dir.path().join(KEY_FILE), TEST_KEY).unwrap();
+	let original = String::from_utf8(fixture_file("playlist.m3u8")).unwrap();
+	let mut playlist = String::new();
+	for line in original.lines() {
+		playlist.push_str(line);
+		playlist.push('\n');
+		if line.starts_with("#EXT-X-MAP:") {
+			playlist.push_str(&format!(
+				"#EXT-X-KEY:METHOD=AES-128,URI=\"{KEY_FILE}\",IV=0x{}\n",
+				hex(&TEST_IV)
+			));
+		} else if !line.is_empty() && !line.starts_with('#') {
+			let plain = plain_file(line, overrides);
+			std::fs::write(dir.path().join(line), encrypt(&plain, TEST_KEY, TEST_IV)).unwrap();
+		}
+	}
+	std::fs::write(dir.path().join("playlist.m3u8"), playlist).unwrap();
+	dir
+}
+
+/// 平文の試験の配信を立て、`overrides` の断片を差し替える。
+async fn plain_server(overrides: &[(&str, Vec<u8>)]) -> HlsServer {
+	let server = HlsServer::start_fixture(&fixture_path(), None).await;
+	for (name, data) in overrides {
+		server.replace_file(&format!("/{name}"), data.clone());
+	}
+	server
+}
+
+/// 暗号化した試験の配信を立てる。鍵の道は Cookie が無ければ 403。
+async fn encrypted_server(overrides: &[(&str, Vec<u8>)]) -> (HlsServer, tempfile::TempDir) {
+	let dir = encrypted_dir(overrides);
+	let server = HlsServer::start_fixture(&dir.path().to_string_lossy(), None).await;
+	server.require_cookie(KEY_PATH, TEST_COOKIE);
+	(server, dir)
+}
+
+/// 暗号化した配信の鍵を 1 回取り、目録を作る。
+async fn encrypted_index(server: &HlsServer, header_bytes: u32) -> Result<HlsIndex, HlsError> {
+	let playlist = server.playlist();
+	let key_ref = playlist.key().expect("鍵の印がありません").clone();
+	let key = fetch_key(
+		&client(),
+		key_ref.uri(),
+		&server.policy(),
+		Some(TEST_COOKIE),
+		Duration::from_secs(5),
+	)
+	.await?;
+	let cipher = SegmentCipher::new(key, key_ref.iv(), playlist.media_sequence());
+	build_index(
+		&client(),
+		playlist,
+		&config(header_bytes, 16),
+		Some(cipher),
+		Some(TEST_COOKIE),
+	)
+	.await
+}
+
+/// 目録の位置の情報 (URL と断片の全長を除く)。配信元が違う目録を比べるために使う。
+fn layout(index: &HlsIndex) -> Vec<(u64, u64, u64, Duration)> {
+	index
+		.segments()
+		.iter()
+		.map(|s| {
+			(
+				s.payload_start(),
+				s.payload_len(),
+				s.virtual_offset(),
+				s.duration(),
+			)
+		})
+		.collect()
+}
+
+/// `mdat` の見出しが `LATE_MDAT_AT` バイト目から始まるよう、`moof` の前に `free` を置いた断片 0。
+fn late_mdat_fragment() -> Vec<u8> {
+	let original = fixture_file("seg000.m4s");
+	let info = parse_fragment(&original, &fixture_init()).unwrap();
+	let mdat_at = info.payload_start as usize - 8;
+	let filler = LATE_MDAT_AT - mdat_at;
+	let mut nodes = parse_nodes(&original);
+	let mut free = (filler as u32).to_be_bytes().to_vec();
+	free.extend_from_slice(b"free");
+	free.resize(filler, 0);
+	nodes.insert(top_position(&nodes, b"moof"), Node::Leaf(free));
+	let edited = serialize(&nodes);
+	let edited_info = parse_fragment(&edited, &fixture_init()).unwrap();
+	assert_eq!(edited_info.payload_start as usize, LATE_MDAT_AT + 8);
+	edited
+}
+
+#[tokio::test]
+async fn encrypted_index_matches_plain() {
+	let plain = plain_server(&[]).await;
+	let plain_index = build_index(&client(), plain.playlist(), &config(4096, 16), None, None)
+		.await
+		.unwrap();
+	let (server, _dir) = encrypted_server(&[]).await;
+	let index = encrypted_index(&server, 4096).await.unwrap();
+	assert_eq!(index.head(), plain_index.head());
+	assert_eq!(layout(&index), layout(&plain_index));
+	assert_eq!(index.total_len(), plain_index.total_len());
+	assert!(index.cipher().is_some());
+	assert!(plain_index.cipher().is_none());
+	for (i, segment) in index.segments().iter().enumerate() {
+		let cipher_len = server.file(server.segment_path(i)).len() as u64;
+		assert_eq!(segment.file_len(), cipher_len);
+		assert_eq!(cipher_len % BLOCK, 0);
+		assert!(cipher_len > plain_index.segments()[i].file_len());
+	}
+}
+
+#[tokio::test]
+async fn encrypted_fragment_head_refetch() {
+	let late = late_mdat_fragment();
+	let overrides = [("seg000.m4s", late)];
+	let plain = plain_server(&overrides).await;
+	let plain_index = build_index(&client(), plain.playlist(), &config(4096, 16), None, None)
+		.await
+		.unwrap();
+	let (server, _dir) = encrypted_server(&overrides).await;
+	let index = encrypted_index(&server, 4096).await.unwrap();
+	assert_eq!(index.head(), plain_index.head());
+	assert_eq!(layout(&index), layout(&plain_index));
+	let ranges: Vec<(u64, u64)> = server
+		.requests()
+		.into_iter()
+		.filter(|r| r.path == "/seg000.m4s")
+		.filter_map(|r| r.range)
+		.collect();
+	assert!(ranges.len() >= 2, "{ranges:?}");
+	assert_eq!(ranges[0], (0, 4095));
+	for (start, end) in &ranges {
+		assert_eq!(start % BLOCK, 0, "{ranges:?}");
+		assert_eq!((end + 1) % BLOCK, 0, "{ranges:?}");
+	}
+	assert!(
+		ranges.windows(2).all(|w| w[0].1 + 1 == w[1].0),
+		"{ranges:?}"
+	);
+}
+
+#[tokio::test]
+async fn header_bytes_rounded_up_to_block() {
+	// 16 の倍数でない header_bytes も、最初の Range は 16 の倍数の区切りに切り上げる
+	let (server, _dir) = encrypted_server(&[]).await;
+	encrypted_index(&server, 4000).await.unwrap();
+	let first = server
+		.requests()
+		.into_iter()
+		.find(|r| r.path == "/seg000.m4s")
+		.and_then(|r| r.range)
+		.unwrap();
+	assert_eq!(first, (0, 4000_u64.div_ceil(BLOCK) * BLOCK - 1));
+}
+
+#[tokio::test]
+async fn key_requires_cookie() {
+	let (server, _dir) = encrypted_server(&[]).await;
+	let key_url = server.url(KEY_PATH);
+	let timeout = Duration::from_secs(5);
+	assert_eq!(
+		fetch_key(&client(), &key_url, &server.policy(), None, timeout)
+			.await
+			.unwrap_err(),
+		HlsError::Http(StatusCode::FORBIDDEN)
+	);
+	assert_eq!(
+		fetch_key(
+			&client(),
+			&key_url,
+			&server.policy(),
+			Some(TEST_COOKIE),
+			timeout
+		)
+		.await
+		.unwrap(),
+		TEST_KEY
+	);
+	// 許可の外の鍵の URL には要求を送らない
+	let before = server.requests().len();
+	let strict = HostPolicy::new(vec![TEST_HOST.to_owned()], true);
+	assert_eq!(
+		fetch_key(&client(), &key_url, &strict, Some(TEST_COOKIE), timeout)
+			.await
+			.unwrap_err(),
+		HlsError::HostNotAllowed
+	);
+	assert_eq!(server.requests().len(), before);
+}
+
+#[tokio::test]
+async fn key_wrong_size_rejected() {
+	let (server, _dir) = encrypted_server(&[]).await;
+	let key_url = server.url(KEY_PATH);
+	for len in [15, 17, 0] {
+		server.replace_file(KEY_PATH, vec![7; len]);
+		assert!(
+			matches!(
+				fetch_key(
+					&client(),
+					&key_url,
+					&server.policy(),
+					Some(TEST_COOKIE),
+					Duration::from_secs(5)
+				)
+				.await,
+				Err(HlsError::UnexpectedShape(_))
+			),
+			"{len} バイト"
+		);
+	}
+}
+
+#[tokio::test]
+async fn encrypted_index_range_ignored() {
+	let overrides = [("seg000.m4s", late_mdat_fragment())];
+	let (ranged, _dir_a) = encrypted_server(&overrides).await;
+	let expected = encrypted_index(&ranged, 4096).await.unwrap();
+	let (server, _dir_b) = encrypted_server(&overrides).await;
+	server.ignore_segment_ranges();
+	let index = encrypted_index(&server, 4096).await.unwrap();
+	assert_eq!(index.head(), expected.head());
+	assert_eq!(layout(&index), layout(&expected));
+	for (i, segment) in index.segments().iter().enumerate() {
+		assert_eq!(
+			segment.file_len(),
+			server.file(server.segment_path(i)).len() as u64
+		);
+		// 200 の本文の続きから読むため、見出しが遠い断片でも要求は 1 回
+		assert_eq!(server.request_count(server.segment_path(i)), 1);
+	}
+}
+
+#[tokio::test]
+async fn range_ignored_still_rejected_for_plain() {
+	// 暗号化の無い (SoundCloud の) 目録は、今までどおり 206 だけを受ける
+	let server = plain_server(&[]).await;
+	server.ignore_segment_ranges();
+	assert_eq!(
+		build_index(&client(), server.playlist(), &config(4096, 16), None, None)
+			.await
+			.unwrap_err(),
+		HlsError::UnexpectedShape("range not honored")
+	);
+}
+
+#[tokio::test]
+async fn key_fetched_once() {
+	let (server, _dir) = encrypted_server(&[]).await;
+	// 2 回目からは解けない別の値を返す鍵の道
+	server.change_after_first(KEY_PATH, vec![0xEE; 16]);
+	let plain = plain_server(&[]).await;
+	let plain_index = build_index(&client(), plain.playlist(), &config(4096, 16), None, None)
+		.await
+		.unwrap();
+	let index = encrypted_index(&server, 4096).await.unwrap();
+	assert_eq!(server.request_count(KEY_PATH), 1);
+	assert_eq!(layout(&index), layout(&plain_index));
+	// 目録の持つ鍵で、断片の全体を解くと平文に戻る
+	let cipher = index.cipher().expect("目録が鍵を持っていません");
+	for (i, segment) in index.segments().iter().enumerate() {
+		let body = client()
+			.get(segment.url().clone())
+			.header(reqwest::header::COOKIE, TEST_COOKIE)
+			.send()
+			.await
+			.unwrap()
+			.bytes()
+			.await
+			.unwrap();
+		let name = server.segment_path(i).trim_start_matches('/').to_owned();
+		assert_eq!(cipher.decrypt_whole(i, &body).unwrap(), fixture_file(&name));
+	}
+	assert_eq!(server.request_count(KEY_PATH), 1);
+}
+
+#[tokio::test]
+async fn segments_send_cookie() {
+	let (server, _dir) = encrypted_server(&[]).await;
+	fetch_playlist(
+		&client(),
+		&server.playlist_url(),
+		&server.policy(),
+		2000,
+		Duration::from_secs(5),
+		Some(TEST_COOKIE),
+		Encryption::AllowAes128,
+	)
+	.await
+	.unwrap();
+	encrypted_index(&server, 4096).await.unwrap();
+	let requests = server.requests();
+	assert!(requests.len() > server.segment_count() + 2);
+	for request in &requests {
+		assert_eq!(
+			request.cookie.as_deref(),
+			Some(TEST_COOKIE),
+			"{}",
+			request.path
+		);
+	}
+	// 暗号化の無い SoundCloud の目録では付けない
+	let plain = plain_server(&[]).await;
+	build_index(&client(), plain.playlist(), &config(4096, 16), None, None)
+		.await
+		.unwrap();
+	assert!(plain.requests().iter().all(|r| r.cookie.is_none()));
+}
+
+#[tokio::test]
+async fn encrypted_playlist_rejected_without_allowance() {
+	// SoundCloud の取り方 (Reject) では、同じ暗号化の一覧を今までどおり断る
+	let (server, _dir) = encrypted_server(&[]).await;
+	assert_eq!(
+		fetch_playlist(
+			&client(),
+			&server.playlist_url(),
+			&server.policy(),
+			2000,
+			Duration::from_secs(5),
+			None,
+			Encryption::Reject,
+		)
+		.await
+		.unwrap_err(),
+		HlsError::Encrypted
+	);
+}
+
+#[test]
+fn policy_expiry_read() {
+	use base64::Engine;
+	let policy_json = r#"{"Statement":[{"Resource":"https://asset.domand.nicovideo.jp/x/*","Condition":{"DateLessThan":{"AWS:EpochTime":1764700000}}}]}"#;
+	let encoded = base64::engine::general_purpose::STANDARD
+		.encode(policy_json)
+		.replace('+', "-")
+		.replace('=', "_")
+		.replace('/', "~");
+	let base = "https://asset.domand.nicovideo.jp/x/1.cmfa";
+	let with_policy = Url::parse(&format!(
+		"{base}?session=s&Policy={encoded}&Signature=sig&Key-Pair-Id=k"
+	))
+	.unwrap();
+	assert_eq!(expires_of(&with_policy), Some(1_764_700_000));
+	// expires= があればそれを使う (SoundCloud の今の値は変わらない)
+	let with_both = Url::parse(&format!("{base}?expires=1900000000&Policy={encoded}")).unwrap();
+	assert_eq!(expires_of(&with_both), Some(1_900_000_000));
+	let soundcloud = Url::parse(&format!("{base}?expires=1900000000")).unwrap();
+	assert_eq!(expires_of(&soundcloud), Some(1_900_000_000));
+	// どちらも無い、または Policy が読めなければ None
+	assert_eq!(expires_of(&Url::parse(base).unwrap()), None);
+	let broken = Url::parse(&format!("{base}?Policy=not-base64!")).unwrap();
+	assert_eq!(expires_of(&broken), None);
 }
