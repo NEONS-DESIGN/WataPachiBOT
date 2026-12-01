@@ -82,6 +82,8 @@ def is_drm_protected(message: str) -> bool:
 PAID_PATTERN = r"premium members only|ppv video, payment information required|channel members only"
 # ニコニコ動画のセンシティブな動画の文言。ログインが要る、または表示の設定が要るときに出る (age_restricted にする)
 SENSITIVE_PATTERN = r"sensitive content"
+# ニコニコ動画の有料動画 (PPV など) で、ゲストには形式が出ないときの yt-dlp の失敗の文言。ニコニコ動画の経路だけで paid にする
+NO_FORMATS_PATTERN = r"no video formats found"
 
 
 def is_paid_restriction(message: str) -> bool:
@@ -103,7 +105,8 @@ def is_paid_restriction(message: str) -> bool:
 def classify_niconico_error(message: str) -> str:
 	"""
 	ニコニコ動画の取得の失敗をエラーコードへ分類する。
-	- 有料・会員限定は paid、センシティブな動画は age_restricted、それ以外は classify_error
+	- 有料・会員限定と、形式が見つからない失敗 (NO_FORMATS_PATTERN) は paid、センシティブな動画は age_restricted、それ以外は classify_error
+	- 形式が見つからない失敗を paid にするのはニコニコ動画だけ (YouTube と SoundCloud は classify_error のまま)
 
 	Args:
 		message: yt-dlp の例外メッセージ
@@ -114,7 +117,7 @@ def classify_niconico_error(message: str) -> str:
 	Example:
 		classify_niconico_error("ERROR: [niconico] sm1: Sensitive content, login required") -> "age_restricted"
 	"""
-	if is_paid_restriction(message):
+	if is_paid_restriction(message) or re.search(NO_FORMATS_PATTERN, message.lower()):
 		return "paid"
 	if re.search(SENSITIVE_PATTERN, message.lower()):
 		return "age_restricted"
@@ -237,7 +240,7 @@ def validate_url(url: object) -> str:
 		検査を通った URL (そのまま)
 	Raises:
 		UnsupportedUrlError: 文字列でない、スキームが http / https でない、
-			ユーザー情報やポートを含む、ホストが ALLOWED_HOSTS に完全一致せず、Bandcamp の曲・アルバムでも SoundCloud の曲・プレイリストでもない場合
+			ユーザー情報やポートを含む、ホストが ALLOWED_HOSTS に完全一致せず、Bandcamp の曲・アルバム、SoundCloud の曲・プレイリスト、ニコニコ動画の正規化した動画・マイリストのいずれでもない場合
 	Example:
 		validate_url("https://youtu.be/abc") -> "https://youtu.be/abc"
 	"""

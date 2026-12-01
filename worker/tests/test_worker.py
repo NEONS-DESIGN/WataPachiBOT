@@ -1537,10 +1537,41 @@ def test_youtube_response_has_no_hls_cookie(monkeypatch, deno_on_path) -> None:
 
 
 def test_niconico_logs_no_cookie(monkeypatch, deno_on_path, capsys) -> None:
-	"""解決の間にワーカーが標準エラーへ出すログに、domand_bid の値が出ない"""
-	worker, _ = niconico_worker(monkeypatch, {NICONICO_VIDEO_URL: NICONICO_INFO})
-	result = worker.resolve(NICONICO_VIDEO_URL, None)
-	assert result["hls_cookie"] == "domand_bid=b"
-	worker.handle({"id": 1, "op": "resolve", "url": NICONICO_VIDEO_URL})
+	"""ワーカーのロガーに URL とエラーを出す解決 解決でも、標準エラーに domand_bid の値が出ない"""
+	secret = "SeCrEtDomandBid"
+	info = {**NICONICO_INFO, "cookies": f"nicosid=a; Path=/; domand_bid={secret}; Expires=1"}
+	worker, _ = niconico_worker(monkeypatch, {})
+
+	def extract(self: Any, url: str, download: bool = False, ie_key: str | None = None, process: bool = True) -> Any:
+		"""ロガーへ URL を出して info を返す。Returns: info"""
+		self.params["logger"].info(f"[niconico] extracting {url}")
+		self.params["logger"].warning(f"[niconico] {url}: warning")
+		return info
+
+	monkeypatch.setattr(type(worker._niconico_stream(None)), "extract_info", extract)
+	assert worker.resolve(NICONICO_VIDEO_URL, None)["hls_cookie"] == f"domand_bid={secret}"
+	response = worker.handle({"id": 1, "op": "resolve", "url": NICONICO_VIDEO_URL})
+	assert response["hls_cookie"] == f"domand_bid={secret}"
 	err = capsys.readouterr().err
-	assert "domand_bid" not in err
+	assert "[info] [niconico] extracting" in err
+	assert secret not in err and "domand_bid" not in err
+
+
+def test_niconico_no_formats_is_paid(monkeypatch, deno_on_path) -> None:
+	"""形式が無い失敗は、ニコニコ動画では paid、YouTube では今までの分類のまま"""
+	import worker as worker_module
+	from conftest import FakeDownloadError
+
+	message = "ERROR: [niconico] sm9: No video formats found!; please report this issue on https://github.com/yt-dlp/yt-dlp"
+	worker, calls = niconico_worker(monkeypatch, {NICONICO_VIDEO_URL: FakeDownloadError(message)})
+	with pytest.raises(worker_module.NiconicoFailedError) as raised:
+		worker.resolve(NICONICO_VIDEO_URL, None)
+	assert worker_module.error_response(1, raised.value)["error"]["code"] == "paid"
+	assert len(calls) == 1
+
+	youtube_message = message.replace("[niconico] sm9", "[youtube] jNQXAC9IVRw")
+	before = classify_error(youtube_message)
+	assert before != "paid"
+	assert worker_module.error_response(1, FakeDownloadError(youtube_message))["error"]["code"] == before
+	soundcloud = FakeDownloadError(message.replace("[niconico] sm9", "[soundcloud] 1"))
+	assert worker_module.classify_error(str(soundcloud)) == before
