@@ -3,6 +3,7 @@
 //! - 実装は `cached::CachedResolver`。SQLite のキャッシュを見てから `WorkerPool` へ渡す
 //! - 添付と直リンクは `direct::DirectResolver` が Rust の中で解決する。`routing::RoutingResolver` が
 //!   音源の種類で振り分ける
+//! - ニコニコ動画は `niconico::NiconicoResolver` がワーカーで解決し、暗号化した断片の目録を付ける
 //! - SoundCloud は `soundcloud::SoundCloudResolver` がワーカーで解決し、断片の目録を付ける。
 //!   短縮リンクは `soundcloud::ShortLinkExpander` が行き先を問い合わせる
 
@@ -16,6 +17,7 @@ use crate::guild::query::Query;
 
 pub mod cached;
 pub mod direct;
+pub mod niconico;
 pub mod pool;
 pub mod process;
 pub mod protocol;

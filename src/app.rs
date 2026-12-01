@@ -74,6 +74,7 @@ use crate::platform::single_instance::{SingleInstance, SingleInstanceError, MUTE
 use crate::platform::stop_request::{StopListener, STOP_EVENT_NAME};
 use crate::resolver::cached::{CachedResolver, HttpStreamLength};
 use crate::resolver::direct::DirectResolver;
+use crate::resolver::niconico::NiconicoResolver;
 use crate::resolver::pool::{WorkerClient, WorkerPool};
 use crate::resolver::routing::RoutingResolver;
 use crate::resolver::soundcloud::SoundCloudResolver;
@@ -525,7 +526,12 @@ async fn connect(
 		hls_http.clone(),
 		config.soundcloud.clone(),
 	));
-	let resolver = Arc::new(RoutingResolver::new(cached, direct, soundcloud));
+	let niconico = Arc::new(NiconicoResolver::new(
+		Arc::clone(&cached),
+		hls_http.clone(),
+		config.niconico.clone(),
+	));
+	let resolver = Arc::new(RoutingResolver::new(cached, direct, soundcloud, niconico));
 
 	// SoundCloud の断片の取得も、目録を作るときと同じ転送をたどらない Client で行う
 	let inputs = Arc::new(InputFactory {

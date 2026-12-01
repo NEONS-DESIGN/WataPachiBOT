@@ -106,7 +106,7 @@ fn coded(code: ResolveErrorCode, message: &str) -> ResolveError {
 ///
 /// # 例
 /// `assert!(index_failure_to_resolve_error(&HlsError::MissingMap).is_none());`
-fn index_failure_to_resolve_error(error: &HlsError) -> Option<ResolveError> {
+pub(crate) fn index_failure_to_resolve_error(error: &HlsError) -> Option<ResolveError> {
 	match error {
 		HlsError::MissingMap => None,
 		other => other.to_resolve_error(),

@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use twilight_model::id::Id;
 use watapachi_bot::config::{
-	CacheConfig, DbConfig, DirectConfig, PlaybackConfig, SoundCloudConfig,
+	CacheConfig, DbConfig, DirectConfig, NiconicoConfig, PlaybackConfig, SoundCloudConfig,
 };
 use watapachi_bot::db::Database;
 use watapachi_bot::domain::{
@@ -31,6 +31,7 @@ use watapachi_bot::resolver::cached::{
 	CachedResolver, HttpStreamLength, StreamLength,
 };
 use watapachi_bot::resolver::direct::DirectResolver;
+use watapachi_bot::resolver::niconico::NiconicoResolver;
 use watapachi_bot::resolver::protocol::WorkerRequest;
 use watapachi_bot::resolver::routing::RoutingResolver;
 use watapachi_bot::resolver::soundcloud::SoundCloudResolver;
@@ -935,7 +936,21 @@ async fn routing_sends_each_kind_to_its_resolver() {
 			..SoundCloudConfig::default()
 		},
 	);
-	let routing = RoutingResolver::new(cached, Arc::new(direct), Arc::new(soundcloud));
+	// ニコニコ動画も無効にして、同じくワーカーに渡さずに断ることを確かめる
+	let niconico = NiconicoResolver::new(
+		Arc::clone(&cached),
+		http_client::new_client(),
+		NiconicoConfig {
+			enabled: false,
+			..NiconicoConfig::default()
+		},
+	);
+	let routing = RoutingResolver::new(
+		cached,
+		Arc::new(direct),
+		Arc::new(soundcloud),
+		Arc::new(niconico),
+	);
 
 	// YouTube と Bandcamp はワーカーへ 1 件ずつ
 	routing
@@ -1005,6 +1020,29 @@ async fn routing_sends_each_kind_to_its_resolver() {
 			result,
 			Err(ResolveError::Worker {
 				code: ResolveErrorCode::SoundCloudDisabled,
+				..
+			})
+		));
+	}
+	assert_eq!(worker.requests().len(), 2);
+
+	// ニコニコ動画は NiconicoResolver へ。無効の設定なので、ワーカーに渡さずに断る
+	let niconico = TrackKey("https://www.nicovideo.jp/watch/sm1405937".to_owned());
+	for result in [
+		routing.resolve(&niconico, Priority::Interactive).await,
+		routing.refresh(&niconico, None).await,
+		routing.refresh_without_index(&niconico, None).await,
+		watapachi_bot::audio::chunked::UrlRefresher::refresh(
+			&routing,
+			&niconico,
+			"audio-aac-64kbps",
+		)
+		.await,
+	] {
+		assert!(matches!(
+			result,
+			Err(ResolveError::Worker {
+				code: ResolveErrorCode::NiconicoDisabled,
 				..
 			})
 		));

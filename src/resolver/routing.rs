@@ -6,13 +6,14 @@
 //! - 直リンクは `resolve` も `refresh` も毎回確かめ直す (形式の指定は使わない)
 //! - SoundCloud は `SoundCloudResolver` へ渡す。`resolve` と `Resolver::refresh` は断片の目録を付け、
 //!   再生中の取り直し (`UrlRefresher::refresh`) は目録を作らずに一覧の URL だけを取り直す
+//! - ニコニコ動画は `NiconicoResolver` へ渡す (SoundCloud と同じ。暗号化した断片の目録を付け、再生中の取り直しは目録を作らない)
 //! - `search` と `flat_playlist` は `CachedResolver` へ渡す。SoundCloud のプレイリストは、SoundCloud の再生が
 //!   無効ならワーカーに渡さずに断る
 //! - 短縮リンクの展開 (`expand_short_link`) は `SoundCloudResolver` へ渡す
 //!
 //! 呼び出し方:
 //! ```ignore
-//! let routing = Arc::new(RoutingResolver::new(cached, direct, soundcloud));
+//! let routing = Arc::new(RoutingResolver::new(cached, direct, soundcloud, niconico));
 //! let stream = routing.resolve(&key, Priority::Interactive).await?;
 //! ```
 
@@ -23,43 +24,27 @@ use url::Url;
 
 use crate::audio::chunked::UrlRefresher;
 use crate::domain::{
-	PlaylistMeta, Priority, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey, TrackKind,
-	TrackMeta,
+	PlaylistMeta, Priority, ResolveError, ResolvedStream, TrackKey, TrackKind, TrackMeta,
 };
 use crate::guild::query::Query;
 use crate::resolver::cached::CachedResolver;
 use crate::resolver::direct::DirectResolver;
+use crate::resolver::niconico::NiconicoResolver;
 use crate::resolver::soundcloud::{is_soundcloud_page_url, SoundCloudResolver};
 use crate::resolver::Resolver;
-
-/// ニコニコ動画の解決器が無い間に返す失敗の文言。
-const NICONICO_NOT_READY_MESSAGE: &str = "ニコニコ動画の再生には対応していません";
-
-/// ニコニコ動画の解決器が組み込まれるまでの、対応外の失敗を作る。
-///
-/// # 戻り値
-/// `UnsupportedUrl` の `ResolveError::Worker`
-///
-/// # 例
-/// `return Err(niconico_not_ready());`
-fn niconico_not_ready() -> ResolveError {
-	ResolveError::Worker {
-		code: ResolveErrorCode::UnsupportedUrl,
-		message: NICONICO_NOT_READY_MESSAGE.to_owned(),
-	}
-}
 
 /// 音源の種類ごとに解決を振り分ける解決器。
 ///
 /// 呼び出し方:
 /// ```ignore
-/// let routing = RoutingResolver::new(cached, direct, soundcloud);
+/// let routing = RoutingResolver::new(cached, direct, soundcloud, niconico);
 /// let fresh = Resolver::refresh(&routing, &key, Some("251")).await?;
 /// ```
 pub struct RoutingResolver {
 	cached: Arc<CachedResolver>,
 	direct: Arc<DirectResolver>,
 	soundcloud: Arc<SoundCloudResolver>,
+	niconico: Arc<NiconicoResolver>,
 }
 
 impl RoutingResolver {
@@ -69,21 +54,24 @@ impl RoutingResolver {
 	/// - `cached`: YouTube と Bandcamp の解決器 (ワーカーとキャッシュ)。検索とプレイリストもこちら
 	/// - `direct`: 添付と直リンクの解決器
 	/// - `soundcloud`: SoundCloud の曲の解決器 (`cached` と同じ `CachedResolver` を持つもの)
+	/// - `niconico`: ニコニコ動画の曲の解決器 (`cached` と同じ `CachedResolver` を持つもの)
 	///
 	/// # 戻り値
 	/// 振り分け役
 	///
 	/// # 例
-	/// `let routing = RoutingResolver::new(cached, Arc::new(direct), Arc::new(soundcloud));`
+	/// `let routing = RoutingResolver::new(cached, Arc::new(direct), Arc::new(soundcloud), Arc::new(niconico));`
 	pub fn new(
 		cached: Arc<CachedResolver>,
 		direct: Arc<DirectResolver>,
 		soundcloud: Arc<SoundCloudResolver>,
+		niconico: Arc<NiconicoResolver>,
 	) -> Self {
 		Self {
 			cached,
 			direct,
 			soundcloud,
+			niconico,
 		}
 	}
 }
@@ -112,7 +100,7 @@ impl Resolver for RoutingResolver {
 		match key.kind() {
 			TrackKind::YouTube | TrackKind::Bandcamp => self.cached.resolve(key, priority).await,
 			TrackKind::SoundCloud => self.soundcloud.resolve(key, priority).await,
-			TrackKind::Niconico => Err(niconico_not_ready()),
+			TrackKind::Niconico => self.niconico.resolve(key, priority).await,
 			TrackKind::Attachment => self.direct.resolve_attachment(key, false).await,
 			TrackKind::Direct => self.direct.resolve_direct(key).await,
 		}
@@ -142,7 +130,7 @@ impl Resolver for RoutingResolver {
 				Resolver::refresh(self.cached.as_ref(), key, format_id).await
 			}
 			TrackKind::SoundCloud => self.soundcloud.refresh(key, format_id).await,
-			TrackKind::Niconico => Err(niconico_not_ready()),
+			TrackKind::Niconico => self.niconico.refresh(key, format_id).await,
 			TrackKind::Attachment => self.direct.resolve_attachment(key, true).await,
 			TrackKind::Direct => self.direct.resolve_direct(key).await,
 		}
@@ -171,6 +159,7 @@ impl Resolver for RoutingResolver {
 	) -> Result<ResolvedStream, ResolveError> {
 		match key.kind() {
 			TrackKind::SoundCloud => self.soundcloud.refresh_without_index(key, format_id).await,
+			TrackKind::Niconico => self.niconico.refresh_without_index(key, format_id).await,
 			_ => Resolver::refresh(self, key, format_id).await,
 		}
 	}
@@ -259,6 +248,7 @@ impl UrlRefresher for RoutingResolver {
 	) -> Result<ResolvedStream, ResolveError> {
 		match key.kind() {
 			TrackKind::SoundCloud => self.soundcloud.refresh_url_only(key, format_id).await,
+			TrackKind::Niconico => self.niconico.refresh_url_only(key, format_id).await,
 			_ => Resolver::refresh(self, key, Some(format_id)).await,
 		}
 	}

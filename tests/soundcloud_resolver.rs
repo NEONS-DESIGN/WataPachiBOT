@@ -27,7 +27,8 @@ use url::Url;
 use watapachi_bot::audio::chunked::UrlRefresher;
 use watapachi_bot::audio::hls::{build_index, HostPolicy};
 use watapachi_bot::config::{
-	CacheConfig, DbConfig, DirectConfig, HlsSourceConfig, PlaybackConfig, SoundCloudConfig,
+	CacheConfig, DbConfig, DirectConfig, HlsSourceConfig, NiconicoConfig, PlaybackConfig,
+	SoundCloudConfig,
 };
 use watapachi_bot::db::Database;
 use watapachi_bot::domain::{
@@ -38,6 +39,7 @@ use watapachi_bot::guild::query::Query;
 use watapachi_bot::net::guard::{guarded_client, AddressFilter};
 use watapachi_bot::resolver::cached::{CachedResolver, StreamLength};
 use watapachi_bot::resolver::direct::DirectResolver;
+use watapachi_bot::resolver::niconico::NiconicoResolver;
 use watapachi_bot::resolver::pool::WorkerClient;
 use watapachi_bot::resolver::protocol::WorkerRequest;
 use watapachi_bot::resolver::routing::RoutingResolver;
@@ -359,7 +361,12 @@ impl SoundCloudEnv {
 			server.policy(),
 			short.expander(SHORT_LINK_TIMEOUT),
 		));
-		let routing = Arc::new(RoutingResolver::new(cached, direct, soundcloud));
+		let niconico = Arc::new(NiconicoResolver::new(
+			Arc::clone(&cached),
+			client(),
+			NiconicoConfig::default(),
+		));
+		let routing = Arc::new(RoutingResolver::new(cached, direct, soundcloud, niconico));
 		Self {
 			routing,
 			server,
