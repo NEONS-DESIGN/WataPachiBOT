@@ -6,7 +6,7 @@
 //! - 組み直した見出し (`ftyp` + `moov` + `mdat` の見出し) と、各断片の中身の位置を持つ
 //! - 全体を `index_timeout_secs` で包む
 //! - 暗号化した一覧 (ニコニコ動画) では、各断片の先頭を 16 の倍数の区切りで取って先頭から解き直して読む。
-//!   Range を無視して 200 で全体を返す配信元では、本文の先頭の要る分だけを読んで接続を捨てる
+//!   Range を無視して 200 で全体を返す配信元では、本文を上限まで読み切る (接続を使い回すため)
 
 use std::fmt;
 use std::sync::Arc;
@@ -36,6 +36,9 @@ const MAX_INIT_BYTES: usize = 1024 * 1024;
 /// 断片の `mdat` の見出しまでとして読む大きさの上限 (バイト)。
 /// - 実物は最大 1,900 バイト。配信元の言う全長によらず、これを超える見出しは読まずに断る
 const MAX_FRAGMENT_HEADER_BYTES: u64 = 1024 * 1024;
+/// Range を無視して 200 で全体を返す配信元から読み切る、暗号化した断片の大きさの上限 (バイト)。
+/// - 実物は 70〜130KB。外から来るため、大きな応答を読み切らないよう抑える
+const MAX_ENCRYPTED_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
 /// 断片の URL の問い合わせのうち、署名の期限 (UNIX 時刻の秒) を持つ名前。
 const EXPIRES_QUERY: &str = "expires";
 /// 断片の URL の問い合わせのうち、CloudFront の方針 (base64 の JSON) を持つ名前。
@@ -240,7 +243,7 @@ struct FetchedFragment {
 /// - `Transport`: 送受信の失敗
 /// - `HostNotAllowed`: 転送された
 /// - `UnexpectedShape`: 初期化の断片や断片が想定の形から外れた、Range に応じない (暗号化の無い一覧)、
-///   `Content-Range` が読めない、200 の応答に `Content-Length` が無い、暗号文が 16 の倍数でない、
+///   `Content-Range` が読めない、200 の本文が上限を超えた・`Content-Length` と違う、暗号文が 16 の倍数でない、
 ///   断片の全長が取り直しで変わった、全断片のサンプルの数の合計が `MAX_TOTAL_SAMPLES` を超えた、
 ///   `cookie` が見出しの値として使えない、一覧の鍵の有無と `cipher` の有無が合わない (要求を送る前に断る)
 ///
@@ -583,20 +586,13 @@ async fn fetch_fragment(
 	}
 }
 
-/// 暗号化した断片の先頭の取り方。最初の応答で決まる。
-enum EncryptedSource {
-	/// 配信元が Range に応じた (206)。足りない分は続きの Range で取る
-	Ranged,
-	/// 配信元が Range を無視して 200 で全体を返した。足りない分は同じ本文の続きから読む
-	Streaming(reqwest::Response),
-}
-
 /// 暗号化した断片の先頭を取って解き、`mdat` の見出しまで読めるまで足りない分を取り直す。
 ///
 /// - 最初の取得は `header_bytes` を 16 の倍数に切り上げた大きさ。取り直しも 16 の倍数の区切りまで取る
 /// - 取るたびに、つないだ全体 (16 の倍数の分) を先頭から解き直して読む (埋め草は外さない)
-/// - 配信元が 200 で全体を返したら、本文の続きから要る分だけを読み、読み終えたら応答を捨てる (残りは受け取らない)。
-///   全長は `Content-Length` から得る
+/// - 配信元が Range を無視して 200 で全体を返したら、本文を `MAX_ENCRYPTED_SEGMENT_BYTES` まで読み切る
+///   (接続を使い回せるようにするため。断片は 100KB 前後)。全長は読んだ本文の大きさにし、
+///   `Content-Length` には頼らない (chunked で返す配信元があるため)。取り直しは起きない
 /// - 全長は暗号文の大きさ。中身は、その末尾の PKCS#7 の埋め草 (1〜16 バイト) の手前でちょうど終わるものだけを受ける
 ///
 /// # 引数
@@ -611,7 +607,7 @@ enum EncryptedSource {
 ///
 /// # エラー
 /// `fetch_range` の失敗、`Http` (206・200 以外)、`Transport`、`HostNotAllowed` (転送された)。
-/// 200 の応答に `Content-Length` が無い、暗号文の全長が 16 の倍数でない、本文が途中で終わった、
+/// 200 の本文が上限を超えた・`Content-Length` と違う、暗号文の全長が 16 の倍数でない、
 /// 断片が想定の形から外れた、見出しが断片の全長か上限を超える、中身が断片の外に出る、
 /// 中身の後ろに埋め草以外のデータがあるときは `UnexpectedShape`。
 ///
@@ -625,7 +621,7 @@ async fn fetch_encrypted_fragment(
 	segment: usize,
 ) -> Result<FetchedFragment, HlsError> {
 	let first_len = round_up_to_block(header_bytes.max(1) as u64)?;
-	let (mut head, file_len, mut source) = open_encrypted(request, first_len).await?;
+	let (mut head, file_len) = open_encrypted(request, first_len).await?;
 	if file_len == 0 || !file_len.is_multiple_of(BLOCK_LEN) {
 		return Err(HlsError::UnexpectedShape("ciphertext not block aligned"));
 	}
@@ -663,87 +659,51 @@ async fn fetch_encrypted_fragment(
 				let target = round_up_to_block(need.max(have.saturating_mul(2)))?
 					.min(file_len)
 					.min(MAX_FRAGMENT_HEADER_BYTES);
-				match &mut source {
-					EncryptedSource::Ranged => {
-						let (more, _) =
-							fetch_range(request, have, target - have, Some(file_len)).await?;
-						head.extend_from_slice(&more);
-					}
-					EncryptedSource::Streaming(response) => {
-						read_until(response, &mut head, target).await?;
-					}
-				}
+				// ここに来るのは 206 のときだけ (200 は本文を読み切っていて `have >= file_len` で上で断る)
+				let (more, _) = fetch_range(request, have, target - have, Some(file_len)).await?;
+				head.extend_from_slice(&more);
 			}
 		}
 	}
 }
 
-/// 暗号化した断片の最初の取得を送る。206 なら範囲を、200 なら本文の先頭の `len` バイトを読む。
+/// 暗号化した断片の最初の取得を送る。206 なら範囲を、200 (Range の無視) なら本文の全体を読む。
+///
+/// - 200 の本文は `MAX_ENCRYPTED_SEGMENT_BYTES` まで読み切り、全長は読んだ大きさにする。
+///   `Content-Length` が無くても受け、あって本文の大きさと違えば断る
 ///
 /// # 引数
 /// - `request`: 断片の URL・client・Cookie
-/// - `len`: 最初に取る大きさ (16 の倍数)
+/// - `len`: 最初に取る大きさ (16 の倍数。206 のときの範囲)
 ///
 /// # 戻り値
-/// (読んだ先頭, 全長, 続きの取り方)。200 のときは応答を持ったまま返す (続きを同じ本文から読むため)
+/// (読んだ先頭 (200 なら全体), 全長)
 ///
 /// # エラー
 /// - `Http`: 206・200 以外の状態コード (3xx を含む)
 /// - `Transport`・`HostNotAllowed`: `fetch_range` と同じ
-/// - `UnexpectedShape`: 206 の `Content-Range` や本文が範囲と合わない、200 に `Content-Length` が無い、本文が途中で終わった
+/// - `UnexpectedShape`: 206 の `Content-Range` や本文が範囲と合わない、200 の本文が上限を超えた・`Content-Length` と違う
 ///
 /// # 呼び出し例
-/// `let (head, file_len, source) = open_encrypted(&request, 4096).await?;`
+/// `let (head, file_len) = open_encrypted(&request, 4096).await?;`
 async fn open_encrypted(
 	request: &FragmentRequest<'_>,
 	len: u64,
-) -> Result<(Vec<u8>, u64, EncryptedSource), HlsError> {
+) -> Result<(Vec<u8>, u64), HlsError> {
 	let end = len.max(1) - 1;
 	let response = send_range(request, 0, end).await?;
 	if response.status() == StatusCode::OK {
-		let file_len = response
-			.content_length()
-			.ok_or(HlsError::UnexpectedShape("missing Content-Length"))?;
-		let mut response = response;
-		let mut head = Vec::new();
-		read_until(&mut response, &mut head, len.min(file_len)).await?;
-		return Ok((head, file_len, EncryptedSource::Streaming(response)));
-	}
-	let (head, total) = read_partial(response, 0, end, None).await?;
-	Ok((head, total, EncryptedSource::Ranged))
-}
-
-/// 応答の本文を、`buffer` の大きさが `target` 以上になるまで読み足す。
-///
-/// - 1 回に届く分は `target` を超えることがあり、超えた分もそのまま持つ (続きの読み取りで使うため)
-///
-/// # 引数
-/// - `response`: 200 の応答 (読みかけでもよい)
-/// - `buffer`: 今までに読んだ本文
-/// - `target`: 読み終える大きさ
-///
-/// # エラー
-/// - `Transport`: 受信の失敗
-/// - `UnexpectedShape`: `target` に届く前に本文が終わった
-///
-/// # 呼び出し例
-/// `read_until(&mut response, &mut head, 8192).await?;`
-async fn read_until(
-	response: &mut reqwest::Response,
-	buffer: &mut Vec<u8>,
-	target: u64,
-) -> Result<(), HlsError> {
-	while (buffer.len() as u64) < target {
-		match response.chunk().await.map_err(HlsError::transport)? {
-			Some(chunk) => buffer.extend_from_slice(&chunk),
-			None => {
-				return Err(HlsError::UnexpectedShape(
-					"body shorter than Content-Length",
-				))
-			}
+		let declared = response.content_length();
+		let body = read_body_limited(response, MAX_ENCRYPTED_SEGMENT_BYTES).await?;
+		let file_len = body.len() as u64;
+		if declared.is_some_and(|declared| declared != file_len) {
+			return Err(HlsError::UnexpectedShape(
+				"body length differs from Content-Length",
+			));
 		}
+		return Ok((body, file_len));
 	}
-	Ok(())
+	read_partial(response, 0, end, None).await
 }
 
 /// 大きさを 16 の倍数に切り上げる。

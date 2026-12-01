@@ -6,7 +6,8 @@
 //! - 失敗の注入: 断片ごとの転送 (302)、全応答の遅れ、ファイルの中身の差し替え、
 //!   古い URL の断片への 403 (`forbid_after`)、取り直した URL も含めた 403 (`forbid_all_after`)、
 //!   一覧の応答だけの遅れ (`set_playlist_delay`)、次に返す一覧の `EXTINF` の書き換え、
-//!   断片の Range の無視 (`ignore_segment_ranges`。200 で全体を返す)、
+//!   断片の Range の無視 (`ignore_segment_ranges`。200 で全体を返す。`ignore_segment_ranges_chunked` は
+//!   `Content-Length` を付けずに chunked で返す)、
 //!   パスごとの Cookie の要求 (`require_cookie`。違えば 403)、2 回目からの中身の差し替え (`change_after_first`)、
 //!   取り直した URL (`gen=<n>` 付き) だけに返す中身 (`replace_fresh_file`)
 //! - 受けた要求のパス・問い合わせ・Range・Cookie、一覧の取得の数、断片の本文として返したバイト数を記録する
@@ -51,6 +52,8 @@ pub const TEST_TRACK: &str = "https://soundcloud.com/artist/track";
 pub const TEST_FORMAT_ID: &str = "hls_aac_160k";
 /// 取り直しの一覧の断片の URL に付ける、取り直しの回数の問い合わせの名前
 const GENERATION_QUERY: &str = "gen";
+/// chunked で返すときの 1 回の送信の大きさ (本文を複数に分けて送るため、断片より小さくする)
+const CHUNKED_PART_BYTES: usize = 4096;
 /// `alter_next_playlist_extinf` で 1 つ目の断片の長さに書き換える値
 const ALTERED_EXTINF: &str = "#EXTINF:2.500000,";
 
@@ -94,6 +97,8 @@ struct Faults {
 	body_bytes: u64,
 	/// 断片の Range を無視して 200 で全体を返すか
 	ignore_segment_range: bool,
+	/// Range を無視した断片の 200 を、`Content-Length` を付けずに chunked で返すか
+	chunked_segments: bool,
 	/// パスごとに求める `Cookie` の値。違えば 403
 	required_cookies: HashMap<String, String>,
 	/// パスごとの、常に返す失敗の状態コード
@@ -210,7 +215,7 @@ async fn handle(State(shared): State<Arc<Shared>>, uri: Uri, headers: HeaderMap)
 		.get(header::COOKIE)
 		.and_then(|v| v.to_str().ok())
 		.map(str::to_owned);
-	let (delay, redirect, forbidden, range, len, ignore_range) = {
+	let (delay, redirect, forbidden, range, len, ignore_range, chunked) = {
 		let mut faults = shared.faults.lock().unwrap();
 		if is_playlist {
 			faults.playlist_fetches += 1;
@@ -267,6 +272,7 @@ async fn handle(State(shared): State<Arc<Shared>>, uri: Uri, headers: HeaderMap)
 			range,
 			len,
 			is_segment && faults.ignore_segment_range,
+			faults.chunked_segments,
 		)
 	};
 	if !delay.is_zero() {
@@ -304,6 +310,17 @@ async fn handle(State(shared): State<Arc<Shared>>, uri: Uri, headers: HeaderMap)
 			.body(Body::empty())
 			.unwrap();
 	};
+	if ignore_range && chunked {
+		shared.faults.lock().unwrap().body_bytes += len;
+		let parts: Vec<Result<Bytes, std::io::Error>> = data
+			.chunks(CHUNKED_PART_BYTES)
+			.map(|part| Ok(Bytes::copy_from_slice(part)))
+			.collect();
+		return Response::builder()
+			.status(StatusCode::OK)
+			.body(Body::from_stream(futures::stream::iter(parts)))
+			.unwrap();
+	}
 	if ignore_range {
 		shared.faults.lock().unwrap().body_bytes += len;
 		return Response::builder()
@@ -512,6 +529,14 @@ impl HlsServer {
 	/// 断片への要求に、Range を無視して 200 で全体を返す (`Content-Length` 付き)。
 	pub fn ignore_segment_ranges(&self) {
 		self.shared.faults.lock().unwrap().ignore_segment_range = true;
+	}
+
+	/// 断片への要求に、Range を無視して 200 で全体を、`Content-Length` を付けずに chunked で返す
+	/// (`so` の動画の配信元の形)。
+	pub fn ignore_segment_ranges_chunked(&self) {
+		let mut faults = self.shared.faults.lock().unwrap();
+		faults.ignore_segment_range = true;
+		faults.chunked_segments = true;
 	}
 
 	/// `path` への要求に `Cookie: <cookie>` を求め、違えば 403 を返す。

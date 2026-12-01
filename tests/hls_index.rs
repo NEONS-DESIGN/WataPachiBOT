@@ -1286,6 +1286,48 @@ async fn encrypted_index_range_ignored() {
 	}
 }
 
+/// Range を無視した配信元から読み切る暗号化の断片の大きさの上限 (本体の `MAX_ENCRYPTED_SEGMENT_BYTES` と同じ値)。
+const MAX_ENCRYPTED_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
+
+#[tokio::test]
+async fn encrypted_index_range_ignored_chunked() {
+	// so の動画の配信元: Range を無視し、Content-Length を付けずに chunked で全体を返す
+	let overrides = [("seg000.m4s", late_mdat_fragment())];
+	let (ranged, _dir_a) = encrypted_server(&overrides).await;
+	let expected = encrypted_index(&ranged, 4096).await.unwrap();
+	let (server, _dir_b) = encrypted_server(&overrides).await;
+	server.ignore_segment_ranges_chunked();
+	let index = encrypted_index(&server, 4096).await.unwrap();
+	assert_eq!(index.head(), expected.head());
+	assert_eq!(layout(&index), layout(&expected));
+	for (i, segment) in index.segments().iter().enumerate() {
+		let cipher_len = server.file(server.segment_path(i)).len() as u64;
+		assert_eq!(segment.file_len(), cipher_len);
+		assert_eq!(segment.file_len(), expected.segments()[i].file_len());
+		assert_eq!(server.request_count(server.segment_path(i)), 1);
+	}
+}
+
+#[tokio::test]
+async fn encrypted_range_ignored_body_over_cap() {
+	// Range を無視して返す本文は上限まで読み切り、超えたら形の外れにする (Content-Length の有無によらない)
+	for chunked in [false, true] {
+		let (server, _dir) = encrypted_server(&[]).await;
+		let path = server.segment_path(3).to_owned();
+		server.replace_file(&path, vec![0x5A; MAX_ENCRYPTED_SEGMENT_BYTES + 16]);
+		if chunked {
+			server.ignore_segment_ranges_chunked();
+		} else {
+			server.ignore_segment_ranges();
+		}
+		assert_eq!(
+			encrypted_index(&server, 4096).await.unwrap_err(),
+			HlsError::UnexpectedShape("response body too large"),
+			"chunked = {chunked}"
+		);
+	}
+}
+
 #[tokio::test]
 async fn range_ignored_still_rejected_for_plain() {
 	// 暗号化の無い (SoundCloud の) 目録は、今までどおり 206 だけを受ける

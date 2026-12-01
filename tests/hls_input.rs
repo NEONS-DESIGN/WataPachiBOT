@@ -817,6 +817,19 @@ async fn encrypted_segment_full_200() {
 }
 
 #[tokio::test]
+async fn encrypted_segment_chunked_no_length() {
+	// so の動画の配信元: 断片を Content-Length の無い chunked の 200 で返す。読んだ本文の大きさを目録と比べて受ける
+	let fixture = encrypted_fixture(&[]).await;
+	fixture.server.ignore_segment_ranges_chunked();
+	let bytes =
+		read_all(encrypted_request(&fixture, Arc::new(FailingRefresher)).into_stream()).await;
+	assert!(
+		bytes == fixture.plain_bytes().await,
+		"暗号化しない読み取りと違う"
+	);
+}
+
+#[tokio::test]
 async fn encrypted_refresh_replaces_key() {
 	let fixture = encrypted_fixture(&[]).await;
 	switch_to_fresh_key(&fixture, 3);
