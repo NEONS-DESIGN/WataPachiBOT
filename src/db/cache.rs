@@ -111,6 +111,7 @@ pub fn get_stream(
 					thumbnail: r.get(8)?,
 					webpage_url: None,
 					hls: None,
+					hls_cookie: None,
 				})
 			},
 		)

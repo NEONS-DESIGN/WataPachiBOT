@@ -65,6 +65,10 @@ soundcloud_too_long = { title = "⚠️ 読み込みエラー", text = "曲が�
 soundcloud_disabled_skipped = { title = "⚠️ スキップ", text = "`{title}` をスキップします。\nSoundCloud の再生が無効のため、曲を飛ばしました。", color = "yellow" }
 soundcloud_preview_skipped = { title = "⚠️ スキップ", text = "`{title}` をスキップします。\n試聴しか取れない曲のため、飛ばしました。", color = "yellow" }
 soundcloud_too_long_skipped = { title = "⚠️ スキップ", text = "`{title}` をスキップします。\n曲が長すぎるため再生できません。", color = "yellow" }
+niconico_disabled = { title = "⚠️ 読み込みエラー", text = "ニコニコ動画の再生は無効になっています。", color = "yellow" }
+niconico_disabled_skipped = { title = "⚠️ スキップ", text = "`{title}` をスキップします。\nニコニコ動画の再生が無効のため、曲を飛ばしました。", color = "yellow" }
+lookup_paid = { title = "⚠️ 読み込みエラー", text = "有料・会員限定の動画のため再生できません。", color = "yellow" }
+video_paid = { title = "⚠️ スキップ", text = "`{title}` の読み込みに失敗したためスキップします。\n有料・会員限定の動画のため再生できません。", color = "yellow" }
 drm_skipped = { title = "⚠️ スキップ", text = "`{title}` をスキップします。\n暗号化（DRM）された曲のため、飛ばしました。", color = "yellow" }
 live_skipped = { title = "⚠️ スキップ", text = "`{title}` の読み込みに失敗したためスキップします。\nライブ配信には対応していません。", color = "yellow" }
 connect_failed = { title = "❌ 接続エラー", text = "ボイスチャンネルに接続できませんでした。", color = "red" }

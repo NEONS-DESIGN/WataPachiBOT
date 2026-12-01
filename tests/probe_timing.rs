@@ -123,6 +123,7 @@ fn resolved(url: String, filesize: u64) -> ResolvedStream {
 		thumbnail: None,
 		webpage_url: None,
 		hls: None,
+		hls_cookie: None,
 	}
 }
 

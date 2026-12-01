@@ -50,6 +50,10 @@ pub(crate) enum SkipReason {
 	SoundCloudDisabled,
 	/// 断片の数が上限を超える長い曲。
 	TooLong,
+	/// 有料・会員限定の動画。
+	Paid,
+	/// 設定でニコニコ動画の再生を無効にしている。
+	NiconicoDisabled,
 	/// やり直しの上限に達した (理由を特定しない)。取得の不調 (ワーカーの停止、通信の障害) を含む。
 	Other,
 }
@@ -183,7 +187,8 @@ impl TrackAttempts {
 	///   `rate_limited` と同じ倍々の待ち時間の後にやり直し、その後は飛ばす。待機中の通知は求めない
 	///   (プールは起動できるワーカーが無いとすぐ `Unavailable` を返すため、すぐにやり直すとキューを使い切る)
 	/// - `unsupported_url`: やり直さずに飛ばす
-	/// - SoundCloud の失敗 (`preview` `drm` `soundcloud_disabled` `too_long`): やり直さずに飛ばす。何度取っても同じ結果になる
+	/// - SoundCloud とニコニコ動画の失敗 (`preview` `drm` `soundcloud_disabled` `too_long` `paid` `niconico_disabled`):
+	///   やり直さずに飛ばす。何度取っても同じ結果になる
 	/// - 添付と直リンクの失敗 (`attachment_gone` `no_history_permission` `direct_disabled` `not_audio`
 	///   `no_range` `blocked` `direct_unreachable`): やり直さずに飛ばす。何度取っても同じ結果になり、
 	///   取り直しは Discord や相手のサーバーへの要求を増やすだけのため
@@ -254,6 +259,8 @@ impl TrackAttempts {
 				ResolveAction::Skip(SkipReason::SoundCloudDisabled)
 			}
 			ResolveErrorCode::TooLong => ResolveAction::Skip(SkipReason::TooLong),
+			ResolveErrorCode::Paid => ResolveAction::Skip(SkipReason::Paid),
+			ResolveErrorCode::NiconicoDisabled => ResolveAction::Skip(SkipReason::NiconicoDisabled),
 			ResolveErrorCode::NotAudio
 			| ResolveErrorCode::NoRange
 			| ResolveErrorCode::Blocked
@@ -524,6 +531,11 @@ mod tests {
 				SkipReason::SoundCloudDisabled,
 			),
 			(ResolveErrorCode::TooLong, SkipReason::TooLong),
+			(ResolveErrorCode::Paid, SkipReason::Paid),
+			(
+				ResolveErrorCode::NiconicoDisabled,
+				SkipReason::NiconicoDisabled,
+			),
 			(ResolveErrorCode::NotAudio, SkipReason::DirectUnavailable),
 			(ResolveErrorCode::NoRange, SkipReason::DirectUnavailable),
 			(ResolveErrorCode::Blocked, SkipReason::DirectUnavailable),

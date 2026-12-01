@@ -61,6 +61,10 @@ soundcloud_too_long = { title = "⚠️ Load Error", text = "This track is too l
 soundcloud_disabled_skipped = { title = "⚠️ Skipped", text = "Skipped `{title}`.\nSkipped a track because SoundCloud playback is disabled.", color = "yellow" }
 soundcloud_preview_skipped = { title = "⚠️ Skipped", text = "Skipped `{title}`.\nSkipped a track that only offers a preview.", color = "yellow" }
 soundcloud_too_long_skipped = { title = "⚠️ Skipped", text = "Skipped `{title}`.\nThis track is too long to play.", color = "yellow" }
+niconico_disabled = { title = "⚠️ Load Error", text = "Niconico playback is disabled.", color = "yellow" }
+niconico_disabled_skipped = { title = "⚠️ Skipped", text = "Skipped `{title}`.\nSkipped a track because Niconico playback is disabled.", color = "yellow" }
+lookup_paid = { title = "⚠️ Load Error", text = "This video is paid or members-only and cannot be played.", color = "yellow" }
+video_paid = { title = "⚠️ Skipped", text = "Failed to load `{title}`, so it was skipped.\nThis video is paid or members-only and cannot be played.", color = "yellow" }
 drm_skipped = { title = "⚠️ Skipped", text = "Skipped `{title}`.\nSkipped a DRM-protected track.", color = "yellow" }
 live_skipped = { title = "⚠️ Skipped", text = "Failed to load `{title}`, so it was skipped.\nLive streams are not supported.", color = "yellow" }
 connect_failed = { title = "❌ Connection Error", text = "Could not connect to the voice channel.", color = "red" }

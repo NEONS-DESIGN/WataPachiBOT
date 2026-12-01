@@ -1193,3 +1193,91 @@ async fn soundcloud_streams_skip_resolve_cache_but_keep_track_meta() {
 		Some(WorkerRequest::Resolve { url, format_id: None }) if url == &key.0
 	));
 }
+
+/// ニコニコ動画の resolve の成功応答 (`filesize` と `expires_at` は None)。
+fn niconico_hls_reply() -> Result<Value, ResolveError> {
+	Ok(json!({
+		"id": "sm1405937", "title": "Nico Title", "duration": 32,
+		"url": "https://delivery.domand.nicovideo.jp/a/playlist.m3u8?x=1",
+		"http_headers": {}, "format_id": "audio-aac-64kbps", "expires_at": null, "filesize": null,
+		"protocol": "m3u8_native", "is_live": false, "thumbnail": null,
+		"hls_cookie": "domand_bid=abc"
+	}))
+}
+
+#[tokio::test]
+async fn niconico_entry_parsing() {
+	let f = fixture(vec![Ok(json!({
+		"title": "mylist",
+		"entries": [
+			{"id": "sm1405937", "url": "https://www.nicovideo.jp/watch/sm1405937", "title": "Nico A", "duration": 211},
+			{"id": "so2", "url": "https://www.nicovideo.jp/watch/so2", "title": null, "duration": null},
+			{"id": "9", "url": "https://www.nicovideo.jp/user/9", "title": "Not video", "duration": 1},
+			{"id": "10", "title": null}
+		]
+	}))]);
+	let list = f
+		.resolver
+		.flat_playlist("https://www.nicovideo.jp/mylist/1", 10)
+		.await
+		.unwrap();
+	let keys: Vec<&str> = list.entries.iter().map(|e| e.key.0.as_str()).collect();
+	assert_eq!(
+		keys,
+		[
+			"https://www.nicovideo.jp/watch/sm1405937",
+			"https://www.nicovideo.jp/watch/so2"
+		]
+	);
+	assert_eq!(list.entries[0].title, "Nico A");
+	assert_eq!(list.entries[0].duration_s, Some(211));
+	// 動画の形でない 2 件は捨てた数に入り、全件とは言えない一覧になる
+	settle().await;
+	f.resolver
+		.flat_playlist("https://www.nicovideo.jp/mylist/1", 100)
+		.await
+		.unwrap_err();
+	assert_eq!(f.client.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn niconico_not_cached() {
+	let f = fixture(vec![niconico_hls_reply(), niconico_hls_reply()]);
+	let key = TrackKey("https://www.nicovideo.jp/watch/sm1405937".to_owned());
+	let first = f
+		.resolver
+		.resolve(&key, Priority::Interactive)
+		.await
+		.unwrap();
+	assert_eq!(first.filesize, 0, "HLS は全長を補完しない");
+	assert_eq!(f.length.calls(), 0);
+	assert_eq!(
+		first.hls_cookie.as_ref().map(|c| c.as_str()),
+		Some("domand_bid=abc")
+	);
+	assert!(
+		!format!("{first:?}").contains("abc"),
+		"Debug に Cookie の値が出る"
+	);
+	settle().await;
+	assert_eq!(table_rows(&f._db, "resolve_cache").await, 0);
+	assert_eq!(table_rows(&f._db, "track_meta").await, 1);
+	// 2 回目もワーカーへ送る (resolve_cache を読まない)
+	f.resolver
+		.resolve(&key, Priority::Interactive)
+		.await
+		.unwrap();
+	assert_eq!(f.client.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn hls_cookie_is_none_when_worker_omits_it() {
+	let f = fixture(vec![soundcloud_hls_reply()]);
+	let key = TrackKey("https://soundcloud.com/forss/flickermood".to_owned());
+	let stream = f
+		.resolver
+		.resolve(&key, Priority::Interactive)
+		.await
+		.unwrap();
+	assert!(stream.hls_cookie.is_none());
+}

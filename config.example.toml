@@ -124,6 +124,15 @@ index_timeout_secs = 15  # 断片の長さの索引を作る処理全体の上�
 max_segments = 2000  # 1 曲で扱う断片の数の上限 (1〜10000)。超える曲は断る
 short_link_timeout_secs = 5  # 短縮 URL の転送先を調べる通信の上限
 
+# ニコニコ動画の動画とマイリストの再生。節ごと省略できる (省略時は下の値)
+[niconico]
+enabled = true  # false にするとニコニコ動画の再生を断る。キューに残った曲も飛ばす (YouTube と Bandcamp と SoundCloud は影響しない)
+segment_hosts = ["delivery.domand.nicovideo.jp", "asset.domand.nicovideo.jp"]  # 一覧・鍵・断片の取得を許すホスト。https で完全一致するものだけに要求を送る
+header_bytes = 4096  # 各断片の最初の取得の大きさ (1024〜65536)。使うときに 16 の倍数へ切り上げる
+index_concurrency = 16  # 断片の長さを調べる通信の同時の数 (1〜64)
+index_timeout_secs = 15  # 断片の長さの索引を作る処理全体の上限
+max_segments = 2000  # 1 曲で扱う断片の数の上限 (1〜10000)。超える曲は断る
+
 [gateway]
 ready_wait_secs = 30  # Ready の後、全ギルドの情報を待つ上限。過ぎたら復元とコマンドの受付を始める
 event_send_timeout_secs = 5  # ボイスの状態の変化をアクターへ届けるまで、混雑時にやり直す上限

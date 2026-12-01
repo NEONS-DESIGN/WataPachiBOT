@@ -41,6 +41,10 @@ pub(super) mod keys {
 	pub const SOUNDCLOUD_DISABLED_SKIPPED: &str = "error.soundcloud_disabled_skipped";
 	pub const SOUNDCLOUD_PREVIEW_SKIPPED: &str = "error.soundcloud_preview_skipped";
 	pub const SOUNDCLOUD_TOO_LONG_SKIPPED: &str = "error.soundcloud_too_long_skipped";
+	pub const NICONICO_DISABLED: &str = "error.niconico_disabled";
+	pub const NICONICO_DISABLED_SKIPPED: &str = "error.niconico_disabled_skipped";
+	pub const LOOKUP_PAID: &str = "error.lookup_paid";
+	pub const VIDEO_PAID: &str = "error.video_paid";
 	pub const DRM_SKIPPED: &str = "error.drm_skipped";
 	pub const LOOKUP_PLAYLIST_UNAVAILABLE: &str = "error.lookup_playlist_unavailable";
 	pub const PLAYLIST_EMPTY: &str = "error.playlist_empty";
@@ -297,6 +301,8 @@ pub(super) fn lookup_failure_key(error: &ResolveError, kind: LookupKind) -> &'st
 		(ResolveErrorCode::Drm, _) => keys::LOOKUP_DRM,
 		(ResolveErrorCode::SoundCloudDisabled, _) => keys::SOUNDCLOUD_DISABLED,
 		(ResolveErrorCode::TooLong, _) => keys::SOUNDCLOUD_TOO_LONG,
+		(ResolveErrorCode::Paid, _) => keys::LOOKUP_PAID,
+		(ResolveErrorCode::NiconicoDisabled, _) => keys::NICONICO_DISABLED,
 		(ResolveErrorCode::DirectUnreachable, _) => keys::DIRECT_UNREACHABLE,
 		(
 			ResolveErrorCode::Internal

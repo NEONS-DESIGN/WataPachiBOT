@@ -222,6 +222,61 @@ fn default_soundcloud_short_link_timeout() -> u64 {
 	DEFAULT_SOUNDCLOUD_SHORT_LINK_TIMEOUT_SECS
 }
 
+/// `niconico.enabled` の省略時の値。
+pub const DEFAULT_NICONICO_ENABLED: bool = true;
+/// `niconico.segment_hosts` の省略時の値。一覧・鍵・断片の取得を許すホスト
+pub const DEFAULT_NICONICO_SEGMENT_HOSTS: [&str; 2] =
+	["delivery.domand.nicovideo.jp", "asset.domand.nicovideo.jp"];
+/// `niconico.header_bytes` の省略時の値 (バイト)。
+pub const DEFAULT_NICONICO_HEADER_BYTES: u32 = 4096;
+/// `niconico.header_bytes` の下限 (バイト)。
+pub const MIN_NICONICO_HEADER_BYTES: u32 = 1024;
+/// `niconico.header_bytes` の上限 (バイト)。
+pub const MAX_NICONICO_HEADER_BYTES: u32 = 65536;
+/// `niconico.index_concurrency` の省略時の値。
+pub const DEFAULT_NICONICO_INDEX_CONCURRENCY: u32 = 16;
+/// `niconico.index_concurrency` の上限。
+pub const MAX_NICONICO_INDEX_CONCURRENCY: u32 = 64;
+/// `niconico.index_timeout_secs` の省略時の値 (秒)。
+pub const DEFAULT_NICONICO_INDEX_TIMEOUT_SECS: u64 = 15;
+/// `niconico.max_segments` の省略時の値。
+pub const DEFAULT_NICONICO_MAX_SEGMENTS: u32 = 2000;
+/// `niconico.max_segments` の上限。
+pub const MAX_NICONICO_MAX_SEGMENTS: u32 = 10000;
+
+/// serde の既定値。`DEFAULT_NICONICO_ENABLED` を返す。
+fn default_niconico_enabled() -> bool {
+	DEFAULT_NICONICO_ENABLED
+}
+
+/// serde の既定値。`DEFAULT_NICONICO_SEGMENT_HOSTS` の一覧を返す。
+fn default_niconico_segment_hosts() -> Vec<String> {
+	DEFAULT_NICONICO_SEGMENT_HOSTS
+		.iter()
+		.map(|host| (*host).to_owned())
+		.collect()
+}
+
+/// serde の既定値。`DEFAULT_NICONICO_HEADER_BYTES` を返す。
+fn default_niconico_header_bytes() -> u32 {
+	DEFAULT_NICONICO_HEADER_BYTES
+}
+
+/// serde の既定値。`DEFAULT_NICONICO_INDEX_CONCURRENCY` を返す。
+fn default_niconico_index_concurrency() -> u32 {
+	DEFAULT_NICONICO_INDEX_CONCURRENCY
+}
+
+/// serde の既定値。`DEFAULT_NICONICO_INDEX_TIMEOUT_SECS` を返す。
+fn default_niconico_index_timeout() -> u64 {
+	DEFAULT_NICONICO_INDEX_TIMEOUT_SECS
+}
+
+/// serde の既定値。`DEFAULT_NICONICO_MAX_SEGMENTS` を返す。
+fn default_niconico_max_segments() -> u32 {
+	DEFAULT_NICONICO_MAX_SEGMENTS
+}
+
 /// 設定全体。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -247,6 +302,9 @@ pub struct Config {
 	/// SoundCloud の再生。節ごと省略できる
 	#[serde(default)]
 	pub soundcloud: SoundCloudConfig,
+	/// ニコニコ動画の再生。節ごと省略できる
+	#[serde(default)]
+	pub niconico: NiconicoConfig,
 }
 
 /// `[direct]` 添付ファイルと音声ファイルの直リンクの再生。すべての項目を省略できる。
@@ -321,6 +379,100 @@ impl Default for SoundCloudConfig {
 			index_timeout_secs: DEFAULT_SOUNDCLOUD_INDEX_TIMEOUT_SECS,
 			max_segments: DEFAULT_SOUNDCLOUD_MAX_SEGMENTS,
 			short_link_timeout_secs: DEFAULT_SOUNDCLOUD_SHORT_LINK_TIMEOUT_SECS,
+		}
+	}
+}
+
+/// `[niconico]` ニコニコ動画の動画とマイリストの再生。すべての項目を省略できる。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NiconicoConfig {
+	/// ニコニコ動画の再生を受け付けるか。
+	/// - false なら `?p` を `error.niconico_disabled` で断り、キューや復元に残ったニコニコ動画の曲も飛ばす
+	/// - YouTube、Bandcamp、SoundCloud、添付と直リンクの曲には効かない
+	#[serde(default = "default_niconico_enabled")]
+	pub enabled: bool,
+	/// 一覧・鍵・断片の取得を許すホスト。https で、ホストが完全一致するものだけに要求を送る
+	#[serde(default = "default_niconico_segment_hosts")]
+	pub segment_hosts: Vec<String>,
+	/// 各断片の最初の取得の大きさ (バイト。1024 以上 65536 以下)。使うときに 16 の倍数へ切り上げる
+	#[serde(default = "default_niconico_header_bytes")]
+	pub header_bytes: u32,
+	/// 断片の長さを調べる通信の同時の数 (1 以上 64 以下)
+	#[serde(default = "default_niconico_index_concurrency")]
+	pub index_concurrency: u32,
+	/// 断片の長さの索引を作る処理全体の上限 (秒)
+	#[serde(default = "default_niconico_index_timeout")]
+	pub index_timeout_secs: u64,
+	/// 1 曲で扱う断片の数の上限 (1 以上 10000 以下)。超える曲は `error.soundcloud_too_long` で断る
+	#[serde(default = "default_niconico_max_segments")]
+	pub max_segments: u32,
+}
+
+impl Default for NiconicoConfig {
+	/// 各項目を省略したときの値で作る。
+	fn default() -> Self {
+		Self {
+			enabled: DEFAULT_NICONICO_ENABLED,
+			segment_hosts: default_niconico_segment_hosts(),
+			header_bytes: DEFAULT_NICONICO_HEADER_BYTES,
+			index_concurrency: DEFAULT_NICONICO_INDEX_CONCURRENCY,
+			index_timeout_secs: DEFAULT_NICONICO_INDEX_TIMEOUT_SECS,
+			max_segments: DEFAULT_NICONICO_MAX_SEGMENTS,
+		}
+	}
+}
+
+/// HLS の配信元 (SoundCloud・ニコニコ動画) に共通の、目録の作成と取得の設定。
+///
+/// - `[soundcloud]` と `[niconico]` の同じ名前の項目を 1 つにまとめた値。配信元ごとに `From` で作る
+///
+/// # 呼び出し例
+/// ```ignore
+/// let source = HlsSourceConfig::from(&config.niconico);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HlsSourceConfig {
+	/// 一覧・鍵・断片の取得を許すホスト (https で完全一致するものだけ)
+	pub segment_hosts: Vec<String>,
+	/// 各断片の最初の取得の大きさ (バイト)
+	pub header_bytes: u32,
+	/// 断片の長さを調べる通信の同時の数
+	pub index_concurrency: u32,
+	/// 断片の長さの索引を作る処理全体の上限 (秒)
+	pub index_timeout_secs: u64,
+	/// 1 曲で扱う断片の数の上限
+	pub max_segments: u32,
+}
+
+impl From<&SoundCloudConfig> for HlsSourceConfig {
+	/// `[soundcloud]` から作る。
+	///
+	/// # 例
+	/// `let source = HlsSourceConfig::from(&config.soundcloud);`
+	fn from(config: &SoundCloudConfig) -> Self {
+		Self {
+			segment_hosts: config.segment_hosts.clone(),
+			header_bytes: config.header_bytes,
+			index_concurrency: config.index_concurrency,
+			index_timeout_secs: config.index_timeout_secs,
+			max_segments: config.max_segments,
+		}
+	}
+}
+
+impl From<&NiconicoConfig> for HlsSourceConfig {
+	/// `[niconico]` から作る。
+	///
+	/// # 例
+	/// `let source = HlsSourceConfig::from(&config.niconico);`
+	fn from(config: &NiconicoConfig) -> Self {
+		Self {
+			segment_hosts: config.segment_hosts.clone(),
+			header_bytes: config.header_bytes,
+			index_concurrency: config.index_concurrency,
+			index_timeout_secs: config.index_timeout_secs,
+			max_segments: config.max_segments,
 		}
 	}
 }
@@ -876,6 +1028,29 @@ impl Config {
 		check(
 			!s.segment_hosts.is_empty() && s.segment_hosts.iter().all(|host| is_lowercase_hostname(host)),
 			"soundcloud.segment_hosts",
+			"1 件以上の小文字のホスト名 (英小文字・数字・`-` でできた区切りを `.` でつないだもの。空の区切り、先頭と末尾の `.`、`-` で始まるか終わる区切りを含まない)",
+		)?;
+
+		let n = &self.niconico;
+		check_secs(n.index_timeout_secs, 1, "niconico.index_timeout_secs")?;
+		check(
+			(MIN_NICONICO_HEADER_BYTES..=MAX_NICONICO_HEADER_BYTES).contains(&n.header_bytes),
+			"niconico.header_bytes",
+			&format!("{MIN_NICONICO_HEADER_BYTES} 以上 {MAX_NICONICO_HEADER_BYTES} 以下"),
+		)?;
+		check(
+			(1..=MAX_NICONICO_INDEX_CONCURRENCY).contains(&n.index_concurrency),
+			"niconico.index_concurrency",
+			&format!("1 以上 {MAX_NICONICO_INDEX_CONCURRENCY} 以下"),
+		)?;
+		check(
+			(1..=MAX_NICONICO_MAX_SEGMENTS).contains(&n.max_segments),
+			"niconico.max_segments",
+			&format!("1 以上 {MAX_NICONICO_MAX_SEGMENTS} 以下"),
+		)?;
+		check(
+			!n.segment_hosts.is_empty() && n.segment_hosts.iter().all(|host| is_lowercase_hostname(host)),
+			"niconico.segment_hosts",
 			"1 件以上の小文字のホスト名 (英小文字・数字・`-` でできた区切りを `.` でつないだもの。空の区切り、先頭と末尾の `.`、`-` で始まるか終わる区切りを含まない)",
 		)?;
 

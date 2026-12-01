@@ -13,7 +13,7 @@
 //! - `filesize` が無い応答は `StreamLength` で全長を取る。`available_at` が先なら、その時刻
 //!   (今から `playback.available_wait_max_secs` までに抑える) まで待ってから取る。それまで URL は 403 で拒まれるため
 //! - ミスのときのキャッシュの保存は切り離して行い、結果を待たずに返す。保存の失敗は警告ログだけにする
-//! - SoundCloud の曲は `resolve_cache` を読まず、書かない (一覧の URL が短い時間で切れ、目録も毎回作るため)。
+//! - SoundCloud とニコニコ動画の曲は `resolve_cache` を読まず、書かない (一覧の URL が短い時間で切れ、目録も毎回作るため)。
 //!   題名・長さ・画像の `track_meta` だけを書く。進んだ取得の MP3 (`https`) の結果も同じに扱う
 //!
 //! 呼び出し方:
@@ -37,10 +37,12 @@ use crate::config::{CacheConfig, PlaybackConfig};
 use crate::db::cache::SECS_PER_DAY;
 use crate::db::{cache, now_secs, Connection, DbError, DbHandles, DbWriter};
 use crate::domain::{
-	is_video_id, PlaylistMeta, Priority, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey,
-	TrackKind, TrackMeta,
+	is_video_id, HlsCookie, PlaylistMeta, Priority, ResolveError, ResolveErrorCode, ResolvedStream,
+	TrackKey, TrackKind, TrackMeta,
 };
-use crate::guild::query::{normalize_bandcamp_track, normalize_soundcloud_track};
+use crate::guild::query::{
+	normalize_bandcamp_track, normalize_niconico_video, normalize_soundcloud_track,
+};
 use crate::resolver::pool::WorkerClient;
 use crate::resolver::protocol::WorkerRequest;
 use crate::resolver::Resolver;
@@ -248,6 +250,7 @@ struct ParsedStream {
 	protocol: String,
 	thumbnail: Option<String>,
 	webpage_url: Option<String>,
+	hls_cookie: Option<HlsCookie>,
 }
 
 /// 応答の形が不正なときのエラー。ワーカーの `internal` と同じ扱い。
@@ -485,6 +488,7 @@ fn parse_stream(value: Value) -> Result<ParsedStream, ResolveError> {
 		protocol,
 		thumbnail: take_lenient_string(&mut map, "thumbnail"),
 		webpage_url: take_lenient_string(&mut map, "webpage_url"),
+		hls_cookie: take_lenient_string(&mut map, "hls_cookie").map(HlsCookie::from),
 	})
 }
 
@@ -565,7 +569,10 @@ fn parse_entry(value: Value, loading: &str) -> Result<TrackMeta, ResolveError> {
 		return Err(malformed("要素が連想配列ではありません"));
 	};
 	let id = take_required_string(&mut map, "id")?;
-	let (key, provisional) = if is_video_id(&id) {
+	// ニコニコ動画の ID は 11 文字になりうる (YouTube の動画 ID と同じ形) ため、URL の判定を先にする
+	let (key, provisional) = if let Some(key) = niconico_entry_key(&map)? {
+		(key, None)
+	} else if is_video_id(&id) {
 		(TrackKey(id.clone()), None)
 	} else if let Some(key) = bandcamp_entry_key(&map)? {
 		(key, None)
@@ -583,6 +590,30 @@ fn parse_entry(value: Value, loading: &str) -> Result<TrackMeta, ResolveError> {
 		duration_s: opt_secs(&map, "duration")?,
 		thumbnail: None,
 	})
+}
+
+/// 一覧の要素の `url` からニコニコ動画の動画の鍵を得る。
+///
+/// # 引数
+/// - `map`: 一覧の要素
+///
+/// # 戻り値
+/// `url` がニコニコ動画の動画なら正規化した鍵 (`https://www.nicovideo.jp/watch/<ID>`)。
+/// `url` が無い、解釈できない、動画の形でないなら `None`
+///
+/// # エラー
+/// `url` が文字列でない (`malformed`)
+///
+/// # 例
+/// `let key = niconico_entry_key(&map)?;`
+fn niconico_entry_key(map: &Map<String, Value>) -> Result<Option<TrackKey>, ResolveError> {
+	let Some(text) = opt_str(map, "url")? else {
+		return Ok(None);
+	};
+	let Ok(url) = Url::parse(text) else {
+		return Ok(None);
+	};
+	Ok(normalize_niconico_video(&url))
 }
 
 /// 一覧の要素の `url` から SoundCloud の曲の鍵を得る。
@@ -606,6 +637,22 @@ fn soundcloud_entry_key(map: &Map<String, Value>) -> Result<Option<TrackKey>, Re
 		return Ok(None);
 	};
 	Ok(normalize_soundcloud_track(&url))
+}
+
+/// 解決結果を `resolve_cache` に書き、読む種類の曲か。
+///
+/// - SoundCloud とニコニコ動画の配信の URL は短い時間で切れ、目録も毎回作るため使わない (`track_meta` は書く)
+///
+/// # 引数
+/// - `kind`: 曲の種類
+///
+/// # 戻り値
+/// `resolve_cache` を使うなら true
+///
+/// # 例
+/// `assert!(!uses_resolve_cache(TrackKind::Niconico));`
+fn uses_resolve_cache(kind: TrackKind) -> bool {
+	!matches!(kind, TrackKind::SoundCloud | TrackKind::Niconico)
 }
 
 /// 一覧応答を解釈した結果。
@@ -846,9 +893,10 @@ impl CachedResolver {
 			thumbnail: parsed.thumbnail,
 			webpage_url: parsed.webpage_url,
 			hls: None,
+			hls_cookie: parsed.hls_cookie,
 		};
 		let to_store = stream.clone();
-		if key.kind() == TrackKind::SoundCloud {
+		if !uses_resolve_cache(key.kind()) {
 			store_detached(&self.db.writer, "曲の情報", move |c| {
 				cache::put_track_meta(c, &to_store)
 			});
@@ -886,8 +934,8 @@ impl Resolver for CachedResolver {
 		key: &TrackKey,
 		priority: Priority,
 	) -> Result<ResolvedStream, ResolveError> {
-		// SoundCloud の曲は resolve_cache を使わない (書かないので読んでも当たらず、読み取りの分だけ遅れる)
-		if key.kind() == TrackKind::SoundCloud {
+		// SoundCloud とニコニコ動画の曲は resolve_cache を使わない (書かないので読んでも当たらず、読み取りの分だけ遅れる)
+		if !uses_resolve_cache(key.kind()) {
 			return self.fetch_stream(key, None, priority).await;
 		}
 		let id = key.clone();

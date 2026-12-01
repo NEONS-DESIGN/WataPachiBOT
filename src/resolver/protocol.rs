@@ -38,11 +38,13 @@ pub enum ErrorCode {
 	Preview,
 	/// 暗号化 (DRM) された曲。
 	Drm,
+	/// 有料・会員限定の動画。
+	Paid,
 }
 
 impl ErrorCode {
 	/// protocol.json の `error_codes` と同じ順序の全種類。
-	pub const ALL: [ErrorCode; 9] = [
+	pub const ALL: [ErrorCode; 10] = [
 		ErrorCode::NotFound,
 		ErrorCode::Private,
 		ErrorCode::GeoBlocked,
@@ -52,6 +54,7 @@ impl ErrorCode {
 		ErrorCode::Internal,
 		ErrorCode::Preview,
 		ErrorCode::Drm,
+		ErrorCode::Paid,
 	];
 
 	/// プロトコル上の文字列表現を返す。
@@ -72,6 +75,7 @@ impl ErrorCode {
 			ErrorCode::Internal => "internal",
 			ErrorCode::Preview => "preview",
 			ErrorCode::Drm => "drm",
+			ErrorCode::Paid => "paid",
 		}
 	}
 
@@ -108,6 +112,7 @@ impl From<ErrorCode> for ResolveErrorCode {
 			ErrorCode::Internal => ResolveErrorCode::Internal,
 			ErrorCode::Preview => ResolveErrorCode::Preview,
 			ErrorCode::Drm => ResolveErrorCode::Drm,
+			ErrorCode::Paid => ResolveErrorCode::Paid,
 		}
 	}
 }

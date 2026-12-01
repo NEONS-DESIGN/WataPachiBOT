@@ -428,6 +428,7 @@ mod tests {
 			thumbnail: None,
 			webpage_url: None,
 			hls: None,
+			hls_cookie: None,
 		}
 	}
 

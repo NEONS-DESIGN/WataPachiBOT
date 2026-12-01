@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use watapachi_bot::audio::limits::VoiceLimits;
 use watapachi_bot::config::{
-	ActivityKind, Config, ConfigError, DEFAULT_ACCESS_CHECK_TIMEOUT_SECS, DEFAULT_ACTIVITY_KIND,
-	DEFAULT_PING_TIMEOUT_SECS, MAX_DURATION_SECS, MAX_RESTORE_STAGGER_MS,
+	ActivityKind, Config, ConfigError, HlsSourceConfig, DEFAULT_ACCESS_CHECK_TIMEOUT_SECS,
+	DEFAULT_ACTIVITY_KIND, DEFAULT_PING_TIMEOUT_SECS, MAX_DURATION_SECS, MAX_RESTORE_STAGGER_MS,
 	MAX_SHUTDOWN_TIMEOUT_SECS, MAX_WORKER_COUNT,
 };
 use watapachi_bot::lang::Lang;
@@ -874,4 +874,95 @@ fn soundcloud_config_defaults_and_bounds() {
 #[test]
 fn soundcloud_section_rejects_unknown_keys() {
 	assert!(load_text(&with_key_in_section("[soundcloud]", "bogus", "1")).is_err());
+}
+
+#[test]
+fn niconico_config_defaults() {
+	// 節ごと省略しても既定値で読める
+	let config = load_text(&without_section_and_keys("[niconico]", &[])).unwrap();
+	assert!(config.niconico.enabled);
+	assert_eq!(
+		config.niconico.segment_hosts,
+		vec![
+			"delivery.domand.nicovideo.jp".to_owned(),
+			"asset.domand.nicovideo.jp".to_owned()
+		]
+	);
+	assert_eq!(
+		(
+			config.niconico.header_bytes,
+			config.niconico.index_concurrency,
+			config.niconico.index_timeout_secs,
+			config.niconico.max_segments
+		),
+		(4096, 16, 15, 2000)
+	);
+	// 例の設定の値も既定値と同じ
+	let example = load_text(&example_text()).unwrap();
+	assert!(example.niconico.enabled);
+	assert_eq!(
+		example.niconico.segment_hosts,
+		config.niconico.segment_hosts
+	);
+	assert_eq!(example.niconico.max_segments, 2000);
+}
+
+#[test]
+fn niconico_config_bounds() {
+	for (key, bad) in [
+		("header_bytes", "1023"),
+		("header_bytes", "65537"),
+		("index_concurrency", "0"),
+		("index_concurrency", "65"),
+		("max_segments", "0"),
+		("max_segments", "10001"),
+		("index_timeout_secs", "0"),
+		("segment_hosts", "[]"),
+		("segment_hosts", "[\"A.com\"]"),
+		("segment_hosts", "[\"https://example.com\"]"),
+	] {
+		assert!(
+			load_text(&with_key_in_section("[niconico]", key, bad)).is_err(),
+			"{key} = {bad}"
+		);
+	}
+	for (key, ok) in [
+		("header_bytes", "1024"),
+		("header_bytes", "65536"),
+		("index_concurrency", "64"),
+		("max_segments", "10000"),
+	] {
+		assert!(
+			load_text(&with_key_in_section("[niconico]", key, ok)).is_ok(),
+			"{key} = {ok}"
+		);
+	}
+	assert!(load_text(&with_key_in_section("[niconico]", "bogus", "1")).is_err());
+}
+
+#[test]
+fn hls_source_config_is_built_from_either_section() {
+	let config = load_text(&example_text()).unwrap();
+	let sc = HlsSourceConfig::from(&config.soundcloud);
+	assert_eq!(sc.segment_hosts, config.soundcloud.segment_hosts);
+	assert_eq!(
+		(
+			sc.header_bytes,
+			sc.index_concurrency,
+			sc.index_timeout_secs,
+			sc.max_segments
+		),
+		(4096, 16, 15, 2000)
+	);
+	let nc = HlsSourceConfig::from(&config.niconico);
+	assert_eq!(nc.segment_hosts, config.niconico.segment_hosts);
+	assert_eq!(
+		(
+			nc.header_bytes,
+			nc.index_concurrency,
+			nc.index_timeout_secs,
+			nc.max_segments
+		),
+		(4096, 16, 15, 2000)
+	);
 }

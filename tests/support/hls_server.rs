@@ -497,6 +497,7 @@ pub fn soundcloud_stream(playlist_url: &str) -> ResolvedStream {
 		thumbnail: None,
 		webpage_url: None,
 		hls: None,
+		hls_cookie: None,
 	}
 }
 

@@ -54,6 +54,7 @@ fn resolved(url: String, filesize: u64, expires_at: Option<i64>) -> ResolvedStre
 		thumbnail: None,
 		webpage_url: None,
 		hls: None,
+		hls_cookie: None,
 	}
 }
 

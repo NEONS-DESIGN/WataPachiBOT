@@ -771,6 +771,7 @@ impl AttachmentRef {
 			thumbnail: None,
 			webpage_url: None,
 			hls: None,
+			hls_cookie: None,
 		}
 	}
 }
@@ -801,6 +802,7 @@ pub struct PlaylistMeta {
 /// - `http_headers` はチャンク取得時にそのまま付ける
 /// - `thumbnail` はワーカーが返した画像の URL。無ければ None (以前に保存した値を `track_meta` が残す)
 /// - `hls` は SoundCloud の HLS の曲の断片の目録。直列化せず、比較 (`==`) にも含めない
+/// - `hls_cookie` はニコニコ動画の配信への要求に付ける Cookie。ワーカーの応答から読み、`Debug` には値を出さない
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedStream {
 	#[serde(rename = "video_id")]
@@ -823,6 +825,66 @@ pub struct ResolvedStream {
 	/// 断片の目録。SoundCloud の HLS の曲で目録を作れたときだけ Some。DB にもワーカーとのやり取りにも載せない
 	#[serde(skip)]
 	pub hls: Option<Arc<HlsIndex>>,
+	/// ニコニコ動画の配信への要求に付ける Cookie (`domand_bid=<値>`)。ニコニコ動画以外は None
+	#[serde(default)]
+	pub hls_cookie: Option<HlsCookie>,
+}
+
+/// HLS の配信への要求に付ける Cookie の値 (`name=value` の形)。
+///
+/// - 認証に使う値のため、`Debug` では中身を出さない (ログとエラーの文言に載せない)
+/// - 直列化では文字列のまま扱う
+///
+/// # 呼び出し例
+/// ```ignore
+/// let cookie = HlsCookie::from("domand_bid=abc");
+/// request.header("Cookie", cookie.as_str());
+/// ```
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HlsCookie(String);
+
+impl HlsCookie {
+	/// Cookie の文字列 (`name=value`) を返す。
+	///
+	/// # 戻り値
+	/// 要求の `Cookie` ヘッダの値にそのまま使える文字列
+	///
+	/// # 呼び出し例
+	/// `let header = cookie.as_str();`
+	pub fn as_str(&self) -> &str {
+		&self.0
+	}
+}
+
+impl From<String> for HlsCookie {
+	/// 文字列から作る。
+	///
+	/// # 例
+	/// `let cookie = HlsCookie::from("domand_bid=abc".to_owned());`
+	fn from(value: String) -> Self {
+		Self(value)
+	}
+}
+
+impl From<&str> for HlsCookie {
+	/// 文字列から作る。
+	///
+	/// # 例
+	/// `let cookie = HlsCookie::from("domand_bid=abc");`
+	fn from(value: &str) -> Self {
+		Self(value.to_owned())
+	}
+}
+
+impl std::fmt::Debug for HlsCookie {
+	/// 値を伏せて出す。
+	///
+	/// # 例
+	/// `assert_eq!(format!("{:?}", HlsCookie::from("a=b")), "HlsCookie(***)");`
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("HlsCookie(***)")
+	}
 }
 
 /// ChunkedRequest で再生できるストリームの `protocol` の値 (yt-dlp の表記)。他は PipeInput で再生する。
@@ -871,6 +933,7 @@ impl PartialEq for ResolvedStream {
 			thumbnail,
 			webpage_url,
 			hls: _,
+			hls_cookie,
 		} = self;
 		*key == other.key
 			&& *title == other.title
@@ -885,6 +948,7 @@ impl PartialEq for ResolvedStream {
 			&& *protocol == other.protocol
 			&& *thumbnail == other.thumbnail
 			&& *webpage_url == other.webpage_url
+			&& *hls_cookie == other.hls_cookie
 	}
 }
 
@@ -923,6 +987,10 @@ pub enum ResolveErrorCode {
 	SoundCloudDisabled,
 	/// 曲が長すぎて断片の一覧が上限を超える (Bot 内で決める)
 	TooLong,
+	/// 有料・会員限定の動画 (ワーカーが返す)
+	Paid,
+	/// 設定でニコニコ動画の再生を受け付けない (Bot 内で決める)
+	NiconicoDisabled,
 }
 
 /// 解決処理全体のエラー。

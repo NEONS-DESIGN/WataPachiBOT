@@ -86,6 +86,7 @@ fn stream(n: u32, expires_at: i64) -> ResolvedStream {
 		thumbnail: None,
 		webpage_url: None,
 		hls: None,
+		hls_cookie: None,
 	}
 }
 

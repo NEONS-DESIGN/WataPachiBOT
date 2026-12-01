@@ -90,6 +90,21 @@ fn parses_resolve_response() {
 }
 
 #[test]
+fn paid_code_from_worker() {
+	let line = r#"{"id": 2, "ok": false, "error": {"code": "paid", "message": "pay"}}"#;
+	match parse_response(line).unwrap() {
+		WorkerResponse::Failure { code, .. } => {
+			assert_eq!(code, ErrorCode::Paid);
+			assert_eq!(
+				watapachi_bot::domain::ResolveErrorCode::from(code),
+				watapachi_bot::domain::ResolveErrorCode::Paid
+			);
+		}
+		other => panic!("失敗のはず: {other:?}"),
+	}
+}
+
+#[test]
 fn parses_error_response() {
 	let line = r#"{"id": 2, "ok": false, "error": {"code": "not_found", "message": "gone"}}"#;
 	match parse_response(line).unwrap() {
