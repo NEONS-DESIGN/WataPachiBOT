@@ -39,6 +39,10 @@ use watapachi_bot::resolver::Resolver;
 const NICO_KEY: &str = "https://www.nicovideo.jp/watch/sm1405937";
 /// 試験の YouTube の曲の識別子。
 const YOUTUBE_KEY: &str = "dQw4w9WgXcQ";
+/// 試験のマイリスト (`Query::Playlist` に入る正規形)。
+const MYLIST_URL: &str = "https://www.nicovideo.jp/mylist/3291521";
+/// 試験の YouTube のプレイリスト。
+const YOUTUBE_PLAYLIST: &str = "https://www.youtube.com/playlist?list=PLtest";
 /// 試験の形式の名前。
 const NICO_FORMAT_ID: &str = "audio-aac-64kbps";
 /// 配信が求める Cookie。
@@ -455,6 +459,21 @@ async fn niconico_disabled() {
 	);
 	assert!(env.worker.requests().is_empty());
 	assert!(env.server.requests().is_empty());
+}
+
+/// 無効の設定では、マイリストの一覧もワーカーに渡さずに `NiconicoDisabled` で断ること。
+/// YouTube のプレイリストは今までどおりワーカーへ渡すこと。
+#[tokio::test]
+async fn niconico_disabled_rejects_mylist() {
+	let env = NiconicoEnv::with(None, |c| c.enabled = false).await;
+	assert_eq!(
+		code_of(env.routing.flat_playlist(MYLIST_URL, 50).await),
+		ResolveErrorCode::NiconicoDisabled
+	);
+	assert!(env.worker.requests().is_empty());
+
+	let _ = env.routing.flat_playlist(YOUTUBE_PLAYLIST, 50).await;
+	assert_eq!(env.worker.requests().len(), 1, "YouTube は止めない");
 }
 
 #[tokio::test]

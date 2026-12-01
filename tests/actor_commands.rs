@@ -1760,3 +1760,35 @@ async fn attachment_cache_write_failure_queues_nothing() {
 	assert_eq!(meta_row(&env, &a.key()), None);
 	assert!(!env.has_notice("play.attachment_no_history"));
 }
+
+/// `niconico.enabled = false` では、ニコニコ動画の動画とマイリストの `?p` を `error.niconico_disabled` で断り、
+/// キューに何も入れないこと。
+///
+/// - 断るのは解決器 (無効なら `NiconicoDisabled` を返す)。アクターはそのコードを文面にする
+#[tokio::test]
+async fn niconico_disabled_rejects_query() {
+	const VIDEO: &str = "https://www.nicovideo.jp/watch/sm1405937";
+	const MYLIST: &str = "https://www.nicovideo.jp/mylist/3291521";
+	let env = Env::with_config(|config| config.niconico.enabled = false);
+	let disabled = || worker_error(ResolveErrorCode::NiconicoDisabled);
+	env.resolver
+		.set_result(&TrackKey(VIDEO.to_owned()), Err(disabled()));
+	env.resolver.set_playlist(MYLIST, Err(disabled()));
+
+	env.play(VIDEO);
+	wait_until("動画を断る", || {
+		env.count_notice("error.niconico_disabled") == 1
+	})
+	.await;
+	env.play(MYLIST);
+	wait_until("マイリストを断る", || {
+		env.count_notice("error.niconico_disabled") == 2
+	})
+	.await;
+	env.barrier().await;
+
+	assert!(env.queue_ids().is_empty());
+	assert!(plays(&env.audio).is_empty());
+	assert_eq!(env.resolver.playlist_calls().len(), 1);
+	assert!(!env.has_notice("error.lookup_failed"));
+}

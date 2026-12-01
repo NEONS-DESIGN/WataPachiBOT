@@ -1517,10 +1517,10 @@ impl GuildActor {
 	/// 今の曲の解決を別タスクで始める。結果は今の世代を添えた `Resolved` で届く。
 	///
 	/// - 今の曲に取り直しの指定 (曲の失敗の後) があれば、キャッシュを使わずに同じ形式で取り直す
-	/// - PipeInput で流す SoundCloud の曲は、取り直しの指定の有無によらず、断片の目録を作らずに取り直す
-	///   (`refresh_without_index`)。PipeInput は目録を使わないため、断片の取得と待ちを省き、目録の失敗で
+	/// - PipeInput で流す SoundCloud とニコニコ動画の曲は、取り直しの指定の有無によらず、断片の目録を作らずに
+	///   取り直す (`refresh_without_index`)。PipeInput は目録を使わないため、断片の取得と待ちを省き、目録の失敗で
 	///   飛ばされないようにする (回復の再接続のように、取り直しの指定が下りた後の解決も含む)。
-	///   SoundCloud の HLS の解決結果はキャッシュに書かないため、ワーカーへの問い合わせは 1 回のまま
+	///   どちらも HLS の解決結果はキャッシュに書かないため、ワーカーへの問い合わせは 1 回のまま
 	///
 	/// # 引数
 	/// - `key`: 今の曲
@@ -1537,7 +1537,7 @@ impl GuildActor {
 			.as_ref()
 			.filter(|current| current.item.key == key)
 			.map(|current| {
-				let without_index = current.use_pipe && key.kind() == TrackKind::SoundCloud;
+				let without_index = current.use_pipe && key.kind().builds_hls_index();
 				(current.refresh, without_index, current.format_id.clone())
 			});
 		let kind = TaskKind::Resolve {

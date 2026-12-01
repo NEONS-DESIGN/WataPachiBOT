@@ -140,6 +140,20 @@ impl TrackKind {
 	pub fn is_user_file(self) -> bool {
 		matches!(self, Self::Attachment | Self::Direct)
 	}
+
+	/// 解決で HLS の断片の目録を作る音源 (SoundCloud とニコニコ動画) か。
+	///
+	/// - この音源の曲は、目録があれば `HlsRequest` で流し、目録が無ければ PipeInput で流す。
+	///   PipeInput で流すときの取り直しは目録を作らない (`Resolver::refresh_without_index`)
+	///
+	/// # 戻り値
+	/// `SoundCloud` と `Niconico` なら true
+	///
+	/// # 例
+	/// `assert!(TrackKind::Niconico.builds_hls_index());`
+	pub fn builds_hls_index(self) -> bool {
+		matches!(self, Self::SoundCloud | Self::Niconico)
+	}
 }
 
 /// 添付ファイルの識別子を分けた中身。
@@ -893,8 +907,8 @@ pub const CHUNKED_PROTOCOL: &str = "https";
 impl ResolvedStream {
 	/// PipeInput で再生するか (ライブ配信と、断片の目録を持たない https 以外の配信)。
 	///
-	/// - 断片の目録 (`hls`) を持つ SoundCloud の曲は、HLS の印 (`protocol`) が https でなくても PipeInput にしない
-	///   (入力の層が目録から `HlsRequest` を作る)。目録を作れなかった曲は PipeInput にする
+	/// - 断片の目録 (`hls`) を持つ SoundCloud とニコニコ動画の曲は、HLS の印 (`protocol`) が https でなくても
+	///   PipeInput にしない (入力の層が目録から `HlsRequest` を作る)。目録を作れなかった曲は PipeInput にする
 	/// - YouTube と Bandcamp は目録を持たないため、`protocol` とライブ配信かだけで決まる
 	///
 	/// # 戻り値

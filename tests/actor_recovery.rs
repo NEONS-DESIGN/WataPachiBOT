@@ -1505,3 +1505,59 @@ async fn direct_resolve_failures_skip_without_retry() {
 	assert!(!env.has_notice("error.track_skipped"));
 	assert!(!env.has_notice("error.fetch_stopped"));
 }
+
+/// 試験のニコニコ動画の曲。
+fn nico_key(id: &str) -> TrackKey {
+	TrackKey(format!("https://www.nicovideo.jp/watch/{id}"))
+}
+
+/// 無効にした後にキューに残ったニコニコ動画の曲は、やり直さずに `error.niconico_disabled_skipped` を
+/// 曲名付きで知らせて飛ばし、次の曲を再生すること。
+#[tokio::test]
+async fn niconico_disabled_skips_queued() {
+	let env = Env::with_config(|config| config.niconico.enabled = false);
+	let cases = [nico_key("sm1"), nico_key("so2")];
+	let last = vid('e');
+	let mut entries: Vec<&TrackKey> = cases.iter().collect();
+	entries.push(&last);
+	env.set_playlist(&entries);
+	for key in &cases {
+		env.resolver
+			.set_result(key, Err(worker_error(ResolveErrorCode::NiconicoDisabled)));
+	}
+
+	env.play(PLAYLIST_URL);
+	wait_until("最後の曲の再生", || started(&env.audio, &last)).await;
+	env.barrier().await;
+
+	assert_eq!(
+		titles_of(&env, "error.niconico_disabled_skipped"),
+		cases.iter().map(title).collect::<Vec<_>>()
+	);
+	for key in &cases {
+		assert_eq!(env.resolver.resolve_count(key), 1, "{key:?}");
+	}
+	assert!(!env.has_notice("error.track_skipped"));
+	assert!(!env.has_notice("error.fetch_stopped"));
+}
+
+/// 解決が `Paid` (有料・会員限定) のニコニコ動画の曲は、やり直さずに `error.video_paid` を曲名付きで知らせて飛ばし、
+/// 次の曲を再生すること。
+#[tokio::test]
+async fn niconico_paid_track_is_skipped() {
+	let env = Env::new();
+	let paid = nico_key("so3");
+	let next = vid('f');
+	env.set_playlist(&[&paid, &next]);
+	env.resolver
+		.set_result(&paid, Err(worker_error(ResolveErrorCode::Paid)));
+
+	env.play(PLAYLIST_URL);
+	wait_until("次の曲の再生", || started(&env.audio, &next)).await;
+	env.barrier().await;
+
+	assert_eq!(titles_of(&env, "error.video_paid"), vec![title(&paid)]);
+	assert_eq!(env.resolver.resolve_count(&paid), 1, "やり直さない");
+	assert!(!env.has_notice("error.track_skipped"));
+	assert!(!env.has_notice("error.fetch_stopped"));
+}

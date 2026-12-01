@@ -372,7 +372,7 @@ fn thumbnail_url(ui: &UiConfig, id: &TrackKey) -> String {
 
 /// 曲のリンク先。音源ごとに決める。
 ///
-/// - YouTube は `ui.watch_url`、SoundCloud と Bandcamp と直リンクは識別子の URL そのもの
+/// - YouTube は `ui.watch_url`、SoundCloud と Bandcamp とニコニコ動画と直リンクは識別子の URL そのもの
 /// - 添付は元のメッセージへのリンク (`ui.message_url`)。識別子が読めなければ (起きない) 識別子をそのまま返す
 ///
 /// # 引数
@@ -467,7 +467,7 @@ fn soundcloud_page(url: &str) -> Option<Url> {
 /// カードに出す曲の画像の URL。
 ///
 /// - YouTube は `ui.thumbnail_url` の画像 (渡された値は使わない)
-/// - それ以外 (SoundCloud、Bandcamp、添付、直リンク) は渡された値 (解決で分かったもの、`track_meta` に残した値)。
+/// - それ以外 (SoundCloud、Bandcamp、ニコニコ動画、添付、直リンク) は渡された値 (解決で分かったもの、`track_meta` に残した値)。
 ///   無ければ画像なし
 ///
 /// # 引数

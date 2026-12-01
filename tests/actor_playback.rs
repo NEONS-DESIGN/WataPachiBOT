@@ -28,7 +28,7 @@ use watapachi_bot::db::queue::NewQueueItem;
 use watapachi_bot::db::settings;
 use watapachi_bot::domain::{
 	ChannelId, GuildId, PlaylistMeta, Priority, ResolveError, ResolveErrorCode, ResolvedStream,
-	TrackKey, TrackMeta, UserId,
+	TrackKey, TrackKind, TrackMeta, UserId,
 };
 use watapachi_bot::guild::message::{
 	GuildCommand, GuildMessage, LookupKind, QueryResult, TickKind,
@@ -1697,4 +1697,98 @@ async fn short_link_failure_uses_lookup_failure_notice() {
 	assert!(plays(&env.audio).is_empty());
 	assert!(env.resolver.resolve_calls().is_empty());
 	assert!(env.queue_ids().is_empty());
+}
+
+/// 試験のニコニコ動画の曲。
+const NICO_TRACK: &str = "https://www.nicovideo.jp/watch/sm1405937";
+/// 試験のニコニコ動画の曲の形式。
+const NICO_FORMAT_ID: &str = "audio-aac-64kbps";
+
+/// ニコニコ動画の HLS の曲の解決結果。`index` が None なら目録を作れなかった曲。
+fn nico_stream(key: &TrackKey, index: Option<Arc<HlsIndex>>) -> ResolvedStream {
+	ResolvedStream {
+		format_id: NICO_FORMAT_ID.to_string(),
+		..sc_stream(key, index)
+	}
+}
+
+/// 目録を持つニコニコ動画の曲は PipeInput にせず (`uses_pipe` が false)、目録の無い曲は PipeInput にすること。
+#[tokio::test]
+async fn niconico_hls_not_pipe() {
+	let (_server, index) = hls_index().await;
+	let key = sc_key(NICO_TRACK);
+	assert_eq!(key.kind(), TrackKind::Niconico, "試験の前提");
+	let with_index = nico_stream(&key, Some(index));
+	assert!(!with_index.uses_pipe());
+	let without_index = nico_stream(&key, None);
+	assert!(without_index.uses_pipe());
+
+	let env = Env::new();
+	env.resolver.set_result(&key, Ok(with_index));
+	env.play(NICO_TRACK);
+	wait_until("再生", || started(&env.audio, &key)).await;
+	env.barrier().await;
+	let played = plays(&env.audio);
+	assert_eq!(played.len(), 1);
+	assert!(!played[0].use_pipe, "目録を持つ曲は PipeInput にしない");
+
+	let env = Env::new();
+	env.resolver.set_result(&key, Ok(without_index));
+	env.play(NICO_TRACK);
+	wait_until("再生", || started(&env.audio, &key)).await;
+	env.barrier().await;
+	let played = plays(&env.audio);
+	assert_eq!(played.len(), 1);
+	assert!(played[0].use_pipe, "目録の無い HLS の曲は PipeInput にする");
+}
+
+/// PipeInput で流すニコニコ動画の曲の取り直しは、目録を作らない取り直し (`refresh_without_index`) を使うこと。
+///
+/// - 2 回目の失敗の後の PipeInput の段と、その後の回復の再接続の両方
+#[tokio::test]
+async fn niconico_refresh_without_index_on_pipe() {
+	let env = Env::new();
+	let (_server, index) = hls_index().await;
+	let a = sc_key(NICO_TRACK);
+	env.resolver
+		.set_result(&a, Ok(nico_stream(&a, Some(index))));
+
+	env.play(NICO_TRACK);
+	wait_until("再生", || started(&env.audio, &a)).await;
+	env.barrier().await;
+	fail_track(&env, &a).await;
+	wait_until("1 回目の再開", || plays(&env.audio).len() == 2).await;
+	env.barrier().await;
+	assert!(!plays(&env.audio)[1].use_pipe);
+	fail_track(&env, &a).await;
+	wait_until("PipeInput の段", || plays(&env.audio).len() == 3).await;
+	env.barrier().await;
+	let last = plays(&env.audio).pop().unwrap();
+	assert_eq!(last.key, a, "PipeInput には識別子の URL を渡す");
+	assert!(last.use_pipe);
+	assert!(env.has_notice("play.pipe_fallback"));
+
+	env.audio
+		.emit(AudioEvent::Disconnected {
+			reason: DisconnectKind::Lost,
+		})
+		.await;
+	wait_until("回復の再接続", || {
+		connects(&env.audio) == 2 && plays(&env.audio).len() == 4
+	})
+	.await;
+	env.barrier().await;
+
+	let format = Some(NICO_FORMAT_ID.to_string());
+	assert_eq!(
+		env.resolver.refresh_calls(),
+		vec![(a.clone(), format.clone())],
+		"1 回目の再開は目録を作る取り直し"
+	);
+	assert_eq!(
+		env.resolver.refresh_without_index_calls(),
+		vec![(a.clone(), format.clone()), (a.clone(), format)],
+		"PipeInput の段と回復の取り直しは目録を作らない"
+	);
+	assert!(plays(&env.audio)[3].use_pipe, "回復の後も PipeInput で流す");
 }

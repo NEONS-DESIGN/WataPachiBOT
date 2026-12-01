@@ -7,8 +7,8 @@
 //! - SoundCloud は `SoundCloudResolver` へ渡す。`resolve` と `Resolver::refresh` は断片の目録を付け、
 //!   再生中の取り直し (`UrlRefresher::refresh`) は目録を作らずに一覧の URL だけを取り直す
 //! - ニコニコ動画は `NiconicoResolver` へ渡す (SoundCloud と同じ。暗号化した断片の目録を付け、再生中の取り直しは目録を作らない)
-//! - `search` と `flat_playlist` は `CachedResolver` へ渡す。SoundCloud のプレイリストは、SoundCloud の再生が
-//!   無効ならワーカーに渡さずに断る
+//! - `search` と `flat_playlist` は `CachedResolver` へ渡す。SoundCloud のプレイリストとニコニコ動画のマイリストは、
+//!   それぞれの再生が無効ならワーカーに渡さずに断る
 //! - 短縮リンクの展開 (`expand_short_link`) は `SoundCloudResolver` へ渡す
 //!
 //! 呼び出し方:
@@ -25,6 +25,7 @@ use url::Url;
 use crate::audio::chunked::UrlRefresher;
 use crate::domain::{
 	PlaylistMeta, Priority, ResolveError, ResolvedStream, TrackKey, TrackKind, TrackMeta,
+	NICONICO_MYLIST_PREFIX,
 };
 use crate::guild::query::Query;
 use crate::resolver::cached::CachedResolver;
@@ -192,7 +193,8 @@ impl Resolver for RoutingResolver {
 	/// プレイリストの一覧
 	///
 	/// # エラー
-	/// SoundCloud のプレイリストで SoundCloud の再生が無効なら `SoundCloudDisabled` (ワーカーに渡さない)。
+	/// SoundCloud のプレイリストで SoundCloud の再生が無効なら `SoundCloudDisabled`、ニコニコ動画のマイリストで
+	/// ニコニコ動画の再生が無効なら `NiconicoDisabled` (どちらもワーカーに渡さない)。
 	/// そのほか `CachedResolver::flat_playlist` と同じ
 	///
 	/// # 例
@@ -200,6 +202,10 @@ impl Resolver for RoutingResolver {
 	async fn flat_playlist(&self, url: &str, limit: u32) -> Result<PlaylistMeta, ResolveError> {
 		if is_soundcloud_page_url(url) {
 			self.soundcloud.ensure_enabled()?;
+		}
+		// マイリストの URL は問い合わせの分類で正規形 (`NICONICO_MYLIST_PREFIX` + 番号) にしてある
+		if url.starts_with(NICONICO_MYLIST_PREFIX) {
+			self.niconico.ensure_enabled()?;
 		}
 		self.cached.flat_playlist(url, limit).await
 	}

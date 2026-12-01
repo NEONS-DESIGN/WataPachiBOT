@@ -1,8 +1,8 @@
 //! Songbird による `AudioBackend` の実装。
 //!
 //! - 接続は `Songbird::join` で作り、`VoiceSession` の操作は `Call` と `TrackHandle` へ委ねる
-//! - 入力は `InputFactory` が作る。通常は `ChunkedRequest`、断片の目録を持つ SoundCloud の曲は `HlsRequest`、
-//!   `use_pipe` なら `PipeInput`
+//! - 入力は `InputFactory` が作る。通常は `ChunkedRequest`、断片の目録を持つ SoundCloud とニコニコ動画の曲は
+//!   `HlsRequest`、`use_pipe` なら `PipeInput`
 //! - 添付と直リンクの曲は、LAN などのアドレスを断る Client (`GuardedClient`) で取得し、PipeInput にしない
 //! - Songbird の呼び出しはすべて `tokio::time::timeout` で包み、超えたら `AudioError::Timeout` を返す。
 //!   上限は `VoiceLimits` (アクターの外側の上限と同じ出どころ) の `call` と `join` を使う
@@ -68,7 +68,7 @@ use crate::audio::ranged::header_map;
 use crate::audio::watch::ReadActivity;
 use crate::config::VoiceConfig;
 use crate::db::now_secs;
-use crate::domain::{ChannelId, GuildId, ResolvedStream, TrackKind};
+use crate::domain::{ChannelId, GuildId, ResolvedStream, TrackKey, TrackKind};
 use crate::guild::message::GuildMessage;
 use crate::net::guard::GuardedClient;
 use crate::platform::job::Job;
@@ -158,12 +158,14 @@ pub struct InputFactory {
 	pub client: reqwest::Client,
 	/// 添付と直リンクの取得に使う、LAN などのアドレスを断る Client
 	pub guarded_client: GuardedClient,
-	/// SoundCloud の一覧と断片の取得に使う、転送をたどらない Client
+	/// SoundCloud とニコニコ動画の一覧・鍵・断片の取得に使う、転送をたどらない Client
 	pub hls_client: reqwest::Client,
 	pub refresher: Arc<dyn UrlRefresher>,
 	pub chunk: ChunkConfig,
-	/// SoundCloud の一覧の取り直しの設定 (許可のホスト、断片の数の上限、上限時間)
-	pub hls: HlsRefreshConfig,
+	/// SoundCloud の一覧の取り直しの設定 (`[soundcloud]` の許可のホストと断片の数の上限、上限時間。暗号化は断る)
+	pub hls_soundcloud: HlsRefreshConfig,
+	/// ニコニコ動画の一覧の取り直しの設定 (`[niconico]` の許可のホストと断片の数の上限、上限時間。AES-128 を受け付ける)
+	pub hls_niconico: HlsRefreshConfig,
 	/// PipeInput の起動方法。更新で環境が替わると入れ替わるため、`build` のたびに読む
 	pub pipe: Arc<ArcSwap<PipeSpec>>,
 	pub job: Arc<Job>,
@@ -174,11 +176,10 @@ pub struct InputFactory {
 impl InputFactory {
 	/// 要求から Songbird の入力を作る。
 	///
-	/// - `use_pipe` なら `PipeInput` を起動する。URL は、YouTube は `watch_url` の `{id}` を動画 ID にしたもの、
-	///   SoundCloud と Bandcamp は識別子の URL そのもの (SoundCloud はページの形も番号の形も yt-dlp が扱う)。
-	///   SoundCloud の曲は Cookie の指定 (`PipeSpec::cookie_args`) を外して起動する。
+	/// - `use_pipe` なら `PipeInput` を起動する。起動の方法と URL は `pipe_target` で決める。
 	///   子の起動を伴う同期の処理のため、非同期の文脈からは `spawn_blocking` の中で呼ぶ
-	/// - 解決結果が断片の目録 (`hls`) を持てば、`HlsRequest` を SoundCloud 用の Client (`hls_client`) で作る。
+	/// - 解決結果が断片の目録 (`hls`) を持てば、`HlsRequest` を転送をたどらない Client (`hls_client`) で作る。
+	///   取り直しの設定は曲の種類で選ぶ (ニコニコ動画は `hls_niconico`、それ以外は `hls_soundcloud`)。
 	///   音声の層からは `ChunkedRequest` と同じに見える (取り消しは `InputCancel::Chunk`)
 	/// - そうでなければ `request.stream` から `ChunkedRequest` を作る。通信は最初の読み取りまで行わない
 	/// - 添付と直リンクの曲は PipeInput にしない。`ChunkedRequest` は、URL を `GuardedClient::check` で
@@ -203,18 +204,8 @@ impl InputFactory {
 			if guarded {
 				return Err(AudioError::Failed(MSG_NO_PIPE_FOR_DIRECT.to_owned()));
 			}
-			// YouTube は watch_url の {id} を置き換え、SoundCloud と Bandcamp は識別子の URL そのもの
-			let url = match request.key.kind() {
-				TrackKind::YouTube => self.watch_url.replace(VIDEO_ID_PLACEHOLDER, &request.key.0),
-				_ => request.key.0.clone(),
-			};
-			// SoundCloud の取得にはブラウザの Cookie を使わない。YouTube と Bandcamp は設定のまま付ける
-			let spec = self.pipe.load();
-			let pipe = if request.key.kind() == TrackKind::SoundCloud {
-				PipeInput::spawn(&spec.without_cookies(), &url, &self.job)?
-			} else {
-				PipeInput::spawn(&spec, &url, &self.job)?
-			};
+			let (spec, url) = self.pipe_target(&request.key);
+			let pipe = PipeInput::spawn(&spec, &url, &self.job)?;
 			let failure = pipe.failure();
 			let cancel = InputCancel::Pipe(pipe.cancel_handle());
 			let activity = pipe.read_activity();
@@ -231,9 +222,10 @@ impl InputFactory {
 				request.key.log_label()
 			)));
 		};
-		// 添付と直リンクの曲は目録を持たない (SoundCloud の解決だけが作る)。持っていても守りの道を通す
+		// 添付と直リンクの曲は目録を持たない (SoundCloud とニコニコ動画の解決だけが作る)。持っていても守りの道を通す
 		if let (false, Some(index)) = (guarded, stream.hls.clone()) {
-			return Ok(self.build_hls(stream, index));
+			let hls = self.hls_config_for(request.key.kind()).clone();
+			return Ok(self.build_hls(stream, index, hls));
 		}
 		let client = if guarded {
 			self.checked_client(&stream.url)?
@@ -255,6 +247,59 @@ impl InputFactory {
 			cancel,
 			activity,
 		})
+	}
+
+	/// PipeInput の起動の方法と、yt-dlp に渡す URL を決める。
+	///
+	/// - URL は、YouTube は `watch_url` の `{id}` を動画 ID にしたもの、それ以外 (SoundCloud・Bandcamp・
+	///   ニコニコ動画) は識別子の URL そのもの (SoundCloud はページの形も番号の形も yt-dlp が扱う)
+	/// - SoundCloud の曲は Cookie の指定 (`PipeSpec::cookie_args`) を外す (ブラウザのログインの Cookie を使わない)。
+	///   YouTube・Bandcamp・ニコニコ動画は設定のまま付ける
+	/// - 起動の方法は更新で入れ替わるため、呼ぶたびに今のものを読む
+	///
+	/// # 引数
+	/// - `key`: 曲の識別子 (添付と直リンクは PipeInput にしないため、呼び出し側で除く)
+	///
+	/// # 戻り値
+	/// 起動の方法と URL
+	///
+	/// # 例
+	/// ```ignore
+	/// let (spec, url) = inputs.pipe_target(&request.key);
+	/// let pipe = PipeInput::spawn(&spec, &url, &job)?;
+	/// ```
+	pub fn pipe_target(&self, key: &TrackKey) -> (PipeSpec, String) {
+		let kind = key.kind();
+		let url = match kind {
+			TrackKind::YouTube => self.watch_url.replace(VIDEO_ID_PLACEHOLDER, &key.0),
+			_ => key.0.clone(),
+		};
+		let spec = self.pipe.load();
+		let spec = if kind == TrackKind::SoundCloud {
+			spec.without_cookies()
+		} else {
+			PipeSpec::clone(&spec)
+		};
+		(spec, url)
+	}
+
+	/// 曲の種類に合う一覧の取り直しの設定を返す。
+	///
+	/// - ニコニコ動画は `hls_niconico`、それ以外 (目録を作るのは SoundCloud だけ) は `hls_soundcloud`
+	///
+	/// # 引数
+	/// - `kind`: 曲の種類
+	///
+	/// # 戻り値
+	/// 取り直しの設定
+	///
+	/// # 例
+	/// `let hls = self.hls_config_for(request.key.kind()).clone();`
+	fn hls_config_for(&self, kind: TrackKind) -> &HlsRefreshConfig {
+		match kind {
+			TrackKind::Niconico => &self.hls_niconico,
+			_ => &self.hls_soundcloud,
+		}
 	}
 
 	/// YouTube の解決結果の取得先へ、先頭の 1 バイトの要求を投げっぱなしで送り、TLS の接続を温める。
@@ -296,25 +341,31 @@ impl InputFactory {
 	/// 断片の目録から `HlsRequest` の入力を作る。通信は最初の中身の読み取りまで行わない。
 	///
 	/// - 取得は転送をたどらない `hls_client` で行う (許可の外のホストへ要求を送らないため)
-	/// - 取り直しは `refresher` と `hls` の設定で行う
+	/// - 取り直しは `refresher` と、曲の種類で選んだ設定 (`hls`) で行う
 	///
 	/// # 引数
 	/// - `stream`: 解決結果 (取り直しに識別子と形式を使う)
 	/// - `index`: 解決結果の断片の目録
+	/// - `hls`: 曲の種類に合う一覧の取り直しの設定 (`hls_config_for`)
 	///
 	/// # 戻り値
 	/// 入力、失敗の記録、取り消しの口 (`InputCancel::Chunk`)、読み取りの見張り
 	///
 	/// # 例
-	/// `return Ok(self.build_hls(stream, index));`
-	fn build_hls(&self, stream: ResolvedStream, index: Arc<HlsIndex>) -> BuiltInput {
+	/// `return Ok(self.build_hls(stream, index, hls));`
+	fn build_hls(
+		&self,
+		stream: ResolvedStream,
+		index: Arc<HlsIndex>,
+		hls: HlsRefreshConfig,
+	) -> BuiltInput {
 		let hls = HlsRequest::new(
 			self.hls_client.clone(),
 			stream,
 			index,
 			Arc::clone(&self.refresher),
 			self.chunk.clone(),
-			self.hls.clone(),
+			hls,
 		);
 		let failure = hls.failure();
 		let cancel = InputCancel::Chunk(hls.cancel_handle());

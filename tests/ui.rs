@@ -565,6 +565,49 @@ fn card_uses_per_source_link_and_thumbnail() {
 	assert!(embed.image.is_none());
 }
 
+/// 試験のニコニコ動画の曲。
+const NICONICO_KEY: &str = "https://www.nicovideo.jp/watch/sm1405937";
+/// 試験のニコニコ動画の曲の画像 (`track_meta` の `thumbnail`)。
+const NICONICO_THUMBNAIL: &str = "https://nicovideo.cdn.nimg.jp/thumbnails/1405937/1405937.L";
+
+/// ニコニコ動画の曲のカードは、リンクを識別子の URL に、画像を `track_meta` の `thumbnail` にすること。
+///
+/// - 画像が分からなければ画像なし。キューの一覧の行も識別子の URL
+#[test]
+fn niconico_embed_link() {
+	let ui = ui();
+	let key = TrackKey(NICONICO_KEY.into());
+	assert_eq!(track_url(&ui, Id::new(1), &key), NICONICO_KEY);
+	assert_eq!(
+		thumbnail_for(&ui, &key, Some(NICONICO_THUMBNAIL)).as_deref(),
+		Some(NICONICO_THUMBNAIL)
+	);
+	assert_eq!(thumbnail_for(&ui, &key, None), None);
+
+	let mut card = track_card();
+	card.key = key.clone();
+	card.thumbnail = Some(NICONICO_THUMBNAIL.to_owned());
+	// 曲のページの URL (`webpage_url`) は SoundCloud の番号の形の曲だけが使う
+	card.webpage_url = Some("https://example.com/other".to_owned());
+	let embed = card_notice_embed("play.now_playing", Card::NowPlaying(card.clone()), None);
+	assert_eq!(embed.fields[0].value, format!("[曲名]({NICONICO_KEY})"));
+	assert_eq!(embed.image.unwrap().url, NICONICO_THUMBNAIL);
+
+	card.thumbnail = None;
+	let embed = card_notice_embed("play.queued", Card::Queued(card), None);
+	assert_eq!(embed.fields[0].value, format!("[曲名]({NICONICO_KEY})"));
+	assert!(embed.image.is_none());
+
+	let lines = vec![TrackLine {
+		number: 1,
+		key,
+		title: "曲名".to_owned(),
+		duration_s: Some(1),
+	}];
+	let page = track_page("t".to_owned(), &lines, &ui, Id::new(1));
+	assert!(page.description.unwrap().contains(NICONICO_KEY));
+}
+
 /// リンクの記法として効く `](` (直前がバックスラッシュでないもの) の数。
 fn live_link_openers(text: &str) -> usize {
 	text.match_indices("](")

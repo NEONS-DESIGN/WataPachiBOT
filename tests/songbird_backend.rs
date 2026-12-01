@@ -122,28 +122,31 @@ fn loopback_guarded() -> GuardedClient {
 	.unwrap()
 }
 
-/// 2 つの Client を指定して InputFactory を作る。SoundCloud の側は既定の設定 (試験の配信を許さない)。
+/// 本番の既定の `[soundcloud]` から作る取り直しの設定 (https の SoundCloud のホストだけを許し、試験の配信を許さない)。
+fn default_soundcloud_hls() -> HlsRefreshConfig {
+	HlsRefreshConfig::from_source(
+		&HlsSourceConfig::from(&SoundCloudConfig::default()),
+		Duration::from_secs(5),
+		Encryption::Reject,
+	)
+}
+
+/// 2 つの Client を指定して InputFactory を作る。HLS の側は既定の設定 (試験の配信を許さない)。
 fn factory_with(
 	client: reqwest::Client,
 	guarded: GuardedClient,
 	watch_url: &str,
 ) -> Arc<InputFactory> {
-	let soundcloud = SoundCloudConfig::default();
-	let hls = HlsRefreshConfig::from_source(
-		&HlsSourceConfig::from(&soundcloud),
-		Duration::from_secs(5),
-		Encryption::Reject,
-	);
 	Arc::new(factory_parts(
 		client,
 		guarded,
 		http_client::new_client(),
-		hls,
+		default_soundcloud_hls(),
 		watch_url,
 	))
 }
 
-/// すべての部品を指定して InputFactory を作る。
+/// すべての部品を指定して InputFactory を作る。SoundCloud とニコニコ動画の取り直しの設定はどちらも `hls`。
 fn factory_parts(
 	client: reqwest::Client,
 	guarded: GuardedClient,
@@ -157,7 +160,8 @@ fn factory_parts(
 		hls_client,
 		refresher: Arc::new(NoRefresh),
 		chunk: chunk_config(),
-		hls,
+		hls_soundcloud: hls.clone(),
+		hls_niconico: hls,
 		pipe: Arc::new(ArcSwap::from_pointee(PipeSpec {
 			python: python::test_python(),
 			args: vec![fixture("fake_ytdlp.py")],
@@ -861,6 +865,38 @@ fn factory_pipe_uses_soundcloud_key_url() {
 	assert_eq!(out, bytes);
 }
 
+/// 試験のニコニコ動画の曲の識別子。
+const NICO_KEY: &str = "https://www.nicovideo.jp/watch/sm1405937";
+
+/// ニコニコ動画の曲の PipeInput は、識別子の URL そのものを渡し、Cookie の指定を YouTube と同じに残すこと。
+/// SoundCloud の曲は今までどおり Cookie の指定を外し、YouTube は `watch_url` を使うこと。
+///
+/// - ニコニコ動画の識別子は問い合わせを持てない (持つと別の種類になる) ため、偽 yt-dlp を起動せず、
+///   起動の方法と URL を決める `pipe_target` で確かめる
+#[test]
+fn niconico_pipe_keeps_cookies() {
+	let with_cookies: Vec<String> = TEST_COOKIE_ARGS.iter().map(|s| (*s).to_owned()).collect();
+	let inputs = factory("https://www.youtube.com/watch?v={id}");
+
+	let niconico = TrackKey(NICO_KEY.to_owned());
+	assert_eq!(niconico.kind(), TrackKind::Niconico, "試験の前提");
+	let (spec, url) = inputs.pipe_target(&niconico);
+	assert_eq!(url, NICO_KEY, "識別子の URL そのもの");
+	assert_eq!(spec.cookie_args, with_cookies, "Cookie を付ける");
+
+	let soundcloud = TrackKey("https://soundcloud.com/artist/track".to_owned());
+	let (spec, url) = inputs.pipe_target(&soundcloud);
+	assert_eq!(url, soundcloud.0);
+	assert!(
+		spec.cookie_args.is_empty(),
+		"SoundCloud は Cookie を付けない"
+	);
+
+	let (spec, url) = inputs.pipe_target(&TrackKey(VIDEO_ID.to_owned()));
+	assert_eq!(url, format!("https://www.youtube.com/watch?v={VIDEO_ID}"));
+	assert_eq!(spec.cookie_args, with_cookies);
+}
+
 /// PipeInput の子が異常終了したら、標準出力の終わりで失敗を記録し、曲の終わりを `TrackFailed` にすること。
 #[test]
 fn factory_pipe_records_child_failure() {
@@ -1112,5 +1148,94 @@ async fn input_factory_builds_hls_request() {
 	assert!(
 		plain_side.requests().is_empty(),
 		"YouTube 用の Client を使わない"
+	);
+}
+
+/// 目録を持つ曲の入力を作り、中身の先頭 (見出しの直後) を読めたかを返す。
+///
+/// - 解決結果の識別子は `key` に替える (入力の層は識別子の種類で取り直しの設定を選ぶ)
+/// - 読み取りの失敗 (許可の外のホスト) は false。symphonia を通さず、同期の読み取りを `block_in_place` の中で行う
+async fn reads_hls_content(
+	inputs: &InputFactory,
+	key: &TrackKey,
+	server: &hls_server::HlsServer,
+	index: &Arc<watapachi_bot::audio::hls::HlsIndex>,
+) -> bool {
+	let mut stream = hls_server::soundcloud_stream(server.playlist_url().as_str());
+	stream.key = key.clone();
+	stream.hls = Some(Arc::clone(index));
+	let request = PlayRequest {
+		key: key.clone(),
+		stream: Some(stream),
+		..request(None, false)
+	};
+	let built = inputs.build(&request).unwrap();
+	let Input::Lazy(mut compose) = built.input else {
+		panic!("Lazy の入力であること");
+	};
+	let audio = compose.create_async().await.unwrap();
+	let head_len = index.head().len() as u64;
+	tokio::task::block_in_place(move || {
+		use std::io::{Seek, SeekFrom};
+		let mut input = audio.input;
+		let mut out = [0u8; 16];
+		input.seek(SeekFrom::Start(head_len)).is_ok() && input.read_exact(&mut out).is_ok()
+	})
+}
+
+/// 目録を持つ曲の `HlsRequest` は、ニコニコ動画の曲なら `[niconico]` の、SoundCloud の曲なら `[soundcloud]` の
+/// 許可のホストで断片を取ること。
+///
+/// - 片方だけが試験の配信を許す設定で、許す側の種類の曲は読め、許さない側の種類の曲は断片の要求を送らない
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn niconico_input_uses_niconico_hosts() {
+	let (server, index) = hls_input_support::fixture_index().await;
+	let allow = hls_input_support::hls_config(&server);
+	let deny = default_soundcloud_hls();
+	let base = || {
+		factory_parts(
+			http_client::new_client(),
+			loopback_guarded(),
+			hls_input_support::client(),
+			deny.clone(),
+			"https://www.youtube.com/watch?v={id}",
+		)
+	};
+	let niconico = TrackKey(NICO_KEY.to_owned());
+	let soundcloud = TrackKey(hls_server::TEST_TRACK.to_owned());
+	assert_eq!(soundcloud.kind(), TrackKind::SoundCloud, "試験の前提");
+	let segment_requests = || {
+		server
+			.requests()
+			.iter()
+			.filter(|r| r.path == server.segment_path(0))
+			.count()
+	};
+
+	let niconico_only = InputFactory {
+		hls_niconico: allow.clone(),
+		..base()
+	};
+	assert!(reads_hls_content(&niconico_only, &niconico, &server, &index).await);
+	let before = segment_requests();
+	assert!(before > 0, "ニコニコ動画の曲は試験の配信から取る");
+	assert!(!reads_hls_content(&niconico_only, &soundcloud, &server, &index).await);
+	assert_eq!(
+		segment_requests(),
+		before,
+		"SoundCloud の曲は要求を送らない"
+	);
+
+	let soundcloud_only = InputFactory {
+		hls_soundcloud: allow,
+		..base()
+	};
+	assert!(reads_hls_content(&soundcloud_only, &soundcloud, &server, &index).await);
+	let before = segment_requests();
+	assert!(!reads_hls_content(&soundcloud_only, &niconico, &server, &index).await);
+	assert_eq!(
+		segment_requests(),
+		before,
+		"ニコニコ動画の曲は要求を送らない"
 	);
 }
