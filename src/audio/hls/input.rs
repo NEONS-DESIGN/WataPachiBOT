@@ -5,6 +5,10 @@
 //!   全長は `HlsIndex::total_len` (`byte_len` と `SeekFrom::End` に使う)
 //! - 見出しの範囲の読み取りはメモリから返す (通信しない)
 //! - 中身の読み取りは、その断片のファイルの中身の位置へ Range で取る
+//! - 目録が鍵を持つ (暗号化した断片) ときだけ、中身の読み取りは断片を丸ごと Range なしで取り、解いてから中身を切り出す。
+//!   1 回の取得は断片の中身の全体 (読み手が待つ取得は位置を含む断片の中身の先頭から)。解いた中身は断片の番号ごとに
+//!   2 つまで持ち、同じ断片の別の位置の読み取りは通信せずに返す。断片・一覧・鍵の要求には解決結果の `hls_cookie` を付ける。
+//!   取り直しでは新しい一覧の鍵を 1 回だけ取り、URL・鍵・Cookie をまとめて差し替えて持ち分を捨てる
 //!
 //! 方式 (`ChunkedRequest` と同じ規則を、断片の中の位置で当てる):
 //! - 読み手が待つ取得は `initial_chunk_size` 単位 (断片の中身の先頭からの境界に揃える)、先読みは `chunk_size`。
@@ -44,6 +48,7 @@
 use std::future::Future;
 use std::io::{Error as IoError, ErrorKind, Result as IoResult, SeekFrom};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -62,8 +67,12 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use url::Url;
 
+use super::encrypted::{fetch_payload, slice_payload, DecryptedCache, WholeSegment};
 use super::index::{expires_of, parse_content_range};
-use super::{fetch_playlist, Encryption, HlsError, HlsIndex, HostPolicy};
+use super::{
+	cookie_header, fetch_key, fetch_playlist, Encryption, HlsError, HlsIndex, HostPolicy,
+	SegmentCipher,
+};
 use crate::audio::ranged::{
 	read_exact_body, ChunkCancel, ChunkConfig, ChunkError, ChunkFailure, ExpiryGate, UrlRefresher,
 	ADAPTER_BUFFER, PREFETCH_DENOMINATOR, PREFETCH_NUMERATOR, RETRY_DELAY,
@@ -71,7 +80,10 @@ use crate::audio::ranged::{
 use crate::audio::watch::{ReadActivity, WatchedSource};
 use crate::config::{Config, HlsSourceConfig};
 use crate::db::now_secs;
-use crate::domain::{ResolveError, ResolvedStream, TrackKey};
+use crate::domain::{HlsCookie, ResolveError, ResolvedStream, TrackKey};
+
+/// 最初の取得先 (目録の URL・鍵・解決結果の Cookie) の世代。
+const FIRST_GENERATION: u64 = 0;
 
 /// 一覧の取り直しの設定。
 #[derive(Debug, Clone)]
@@ -80,15 +92,17 @@ pub struct HlsRefreshConfig {
 	pub policy: HostPolicy,
 	/// 取り直した一覧の断片の数の上限
 	pub max_segments: u32,
-	/// 一覧の取得 (送信から本文の読み終わりまで) の上限。`UrlRefresher::refresh` の上限 (`refresh_timeout`) とは別に数える
+	/// 一覧の取得 (送信から本文の読み終わりまで) の上限。`UrlRefresher::refresh` の上限 (`refresh_timeout`) とは別に数える。
+	/// 暗号化した目録の取り直しでは、鍵の取得の上限にも使う
 	pub playlist_timeout: Duration,
+	/// 取り直した一覧の暗号化の扱い (SoundCloud は `Reject`、ニコニコ動画は `AllowAes128`)
+	pub encryption: Encryption,
 }
 
 impl HlsRefreshConfig {
-	/// 設定から作る。
+	/// SoundCloud の設定から作る。
 	///
-	/// - 判定は `soundcloud.segment_hosts` で、https だけを許す
-	/// - 断片の数の上限は `soundcloud.max_segments` (目録を作るときと同じ)
+	/// - `from_source` に `[soundcloud]` と `Encryption::Reject` を渡したものと同じ
 	/// - 一覧の取得の上限は、チャンクの 1 回の取得の上限 (`playback.chunk_fetch_timeout_secs`) と同じにする。
 	///   どちらも配信元への 1 回の HTTP の要求のため
 	///
@@ -101,20 +115,62 @@ impl HlsRefreshConfig {
 	/// # 例
 	/// `let hls = HlsRefreshConfig::from_config(&cfg);`
 	pub fn from_config(config: &Config) -> Self {
+		Self::from_source(
+			&HlsSourceConfig::from(&config.soundcloud),
+			Duration::from_secs(config.playback.chunk_fetch_timeout_secs),
+			Encryption::Reject,
+		)
+	}
+
+	/// 配信元の HLS の設定から作る。
+	///
+	/// - 判定は配信元の `segment_hosts` で、https だけを許す
+	/// - 断片の数の上限は配信元の `max_segments` (目録を作るときと同じ)
+	///
+	/// # 引数
+	/// - `config`: 配信元 (`[soundcloud]`・`[niconico]`) の HLS の設定
+	/// - `playlist_timeout`: 一覧と鍵の 1 回の取得の上限
+	/// - `encryption`: 取り直した一覧の暗号化の扱い
+	///
+	/// # 戻り値
+	/// 一覧の取り直しの設定
+	///
+	/// # 例
+	/// ```ignore
+	/// let hls = HlsRefreshConfig::from_source(
+	///     &HlsSourceConfig::from(&cfg.niconico),
+	///     Duration::from_secs(cfg.playback.chunk_fetch_timeout_secs),
+	///     Encryption::AllowAes128,
+	/// );
+	/// ```
+	pub fn from_source(
+		config: &HlsSourceConfig,
+		playlist_timeout: Duration,
+		encryption: Encryption,
+	) -> Self {
 		Self {
-			policy: HostPolicy::from_source(&HlsSourceConfig::from(&config.soundcloud)),
-			max_segments: config.soundcloud.max_segments,
-			playlist_timeout: Duration::from_secs(config.playback.chunk_fetch_timeout_secs),
+			policy: HostPolicy::from_source(config),
+			max_segments: config.max_segments,
+			playlist_timeout,
+			encryption,
 		}
 	}
 }
 
-/// 断片の取得先。取り直すたびに丸ごと差し替える。
+/// 断片の取得先。取り直すたびに丸ごと差し替える (URL・鍵・Cookie を同時に替えるため)。
+///
+/// - 鍵と Cookie を持つため `Debug` を付けない
 struct SegmentSources {
 	/// 取り直した断片の URL (一覧の順)。None は目録の URL を使う (URL を写して持たないため)
 	urls: Option<Vec<Url>>,
 	/// 断片の URL の `expires` の一番早い値 (UNIX 秒)。無ければ None
 	expires_at: Option<i64>,
+	/// 断片の復号の器。暗号化しない目録は None。取り直しで新しい鍵のものに替える
+	cipher: Option<Arc<SegmentCipher>>,
+	/// 暗号化した断片・一覧・鍵の要求に付ける Cookie。暗号化しない目録では使わない
+	cookie: Option<HlsCookie>,
+	/// 取得先の世代。取り直すたびに増やし、解いた断片の持ち分をこの世代に結び付ける
+	generation: u64,
 }
 
 /// 取得の共有部分。ストリームと取得タスクが `Arc` で共有する。
@@ -124,6 +180,10 @@ struct HlsFetcher {
 	format_id: String,
 	index: Arc<HlsIndex>,
 	sources: ArcSwap<SegmentSources>,
+	/// 取得先の世代の数え。取り直しのたびに 1 つ進める
+	generations: AtomicU64,
+	/// 解いた断片の中身の持ち分 (暗号化した目録だけで使う)
+	decrypted: DecryptedCache,
 	refresher: Arc<dyn UrlRefresher>,
 	chunk: ChunkConfig,
 	hls: HlsRefreshConfig,
@@ -134,6 +194,17 @@ struct HlsFetcher {
 }
 
 impl HlsFetcher {
+	/// 目録が暗号化した断片を指すか。暗号化した目録は断片を丸ごと取って解く読み方にする。
+	///
+	/// # 戻り値
+	/// 目録が鍵を持てば true
+	///
+	/// # 例
+	/// `if self.fetcher.is_encrypted() { ... }`
+	fn is_encrypted(&self) -> bool {
+		self.index.cipher().is_some()
+	}
+
 	/// 先読みの 1 回の取得量を返す。
 	///
 	/// # 戻り値
@@ -247,10 +318,15 @@ impl HlsFetcher {
 	///
 	/// - `UrlRefresher` で一覧の URL を得る (上限は `refresh_timeout`)。一覧の取得は `fetch_playlist` (上限は `playlist_timeout`)
 	/// - 断片の数と各断片の `EXTINF` が目録と同じときだけ差し替える
+	/// - 暗号化した目録では、取り直しの解決結果の `hls_cookie` を一覧と鍵の要求に付け、
+	///   形を確かめた後に新しい一覧の鍵を 1 回だけ取る (`so` の鍵の URL は 1 回しか使えないため)。
+	///   URL・鍵・Cookie をまとめて差し替え、解いた断片の持ち分を捨てる
+	/// - 暗号化しない目録の要求は今までと同じ (Cookie を付けない)
 	///
 	/// # エラー
 	/// - `Refresh`: `UrlRefresher` の失敗。打ち切りは `Refresh(ResolveError::Timeout)`
-	/// - `Source` (`HlsError`): 一覧の URL が読めない (`UnexpectedShape`)・許可の外 (`HostNotAllowed`)、一覧の取得や読み取りの失敗
+	/// - `Source` (`HlsError`): 一覧の URL が読めない (`UnexpectedShape`)・許可の外 (`HostNotAllowed`)、一覧の取得や読み取りの失敗、
+	///   鍵の取得の失敗、一覧の暗号化の有無が目録と違う (`UnexpectedShape`)
 	/// - `PlaylistChanged`: 断片の数か `EXTINF` が目録と違う。URL は差し替えない
 	///
 	/// # 例
@@ -265,17 +341,25 @@ impl HlsFetcher {
 		.map_err(ChunkError::Refresh)?;
 		let url = Url::parse(&fresh.url)
 			.map_err(|_| ChunkError::from(HlsError::UnexpectedShape("invalid playlist url")))?;
+		let encrypted = self.is_encrypted();
+		let cookie = if encrypted { fresh.hls_cookie } else { None };
+		let cookie_str = cookie.as_ref().map(HlsCookie::as_str);
 		let playlist = fetch_playlist(
 			&self.client,
 			&url,
 			&self.hls.policy,
 			self.hls.max_segments,
 			self.hls.playlist_timeout,
-			None,
-			Encryption::Reject,
+			cookie_str,
+			self.hls.encryption,
 		)
 		.await
 		.map_err(ChunkError::from)?;
+		if playlist.key().is_some() != encrypted {
+			return Err(
+				HlsError::UnexpectedShape("playlist encryption and cipher disagree").into(),
+			);
+		}
 		let indexed = self.index.segments();
 		let same_shape = playlist.segments().len() == indexed.len()
 			&& playlist
@@ -286,18 +370,140 @@ impl HlsFetcher {
 		if !same_shape {
 			return Err(ChunkError::PlaylistChanged);
 		}
+		let cipher = match playlist.key() {
+			Some(key_ref) => {
+				let key = fetch_key(
+					&self.client,
+					key_ref.uri(),
+					&self.hls.policy,
+					cookie_str,
+					self.hls.playlist_timeout,
+				)
+				.await
+				.map_err(ChunkError::from)?;
+				Some(Arc::new(SegmentCipher::new(
+					key,
+					key_ref.iv(),
+					playlist.media_sequence(),
+				)))
+			}
+			None => None,
+		};
 		let urls: Vec<Url> = playlist
 			.into_segments()
 			.into_iter()
 			.map(|segment| segment.into_parts().0)
 			.collect();
 		let expires_at = urls.iter().filter_map(expires_of).min();
+		let generation = self.generations.fetch_add(1, Ordering::SeqCst) + 1;
 		self.sources.store(Arc::new(SegmentSources {
 			urls: Some(urls),
 			expires_at,
+			cipher,
+			cookie,
+			generation,
 		}));
-		tracing::info!(key = %self.key.log_label(), "断片の URL を取り直しました");
+		self.decrypted.reset(generation);
+		tracing::info!(key = %self.key.log_label(), encrypted, "断片の URL を取り直しました");
 		Ok(())
+	}
+
+	/// 暗号化した断片を丸ごと取って解き、中身を持ち分に入れる。1 回だけ要求する。
+	///
+	/// - URL・鍵・Cookie は今の取得先 (`sources`) のものを使う。持ち分は取得先の世代に結び付ける
+	///
+	/// # 引数
+	/// - `segment`: 断片の番号
+	///
+	/// # 戻り値
+	/// 断片の中身 (`payload_len` バイト)
+	///
+	/// # エラー
+	/// `fetch_payload` のエラー。番号が範囲の外、取得先が鍵を持たない、Cookie が見出しの値に使えないときは
+	/// `Source` (`HlsError::UnexpectedShape`)
+	///
+	/// # 例
+	/// `let payload = self.fetch_decrypted(3).await?;`
+	async fn fetch_decrypted(&self, segment: usize) -> Result<Bytes, ChunkError> {
+		let sources = self.sources.load_full();
+		let (Some(url), Some(indexed)) = (
+			self.url_in(&sources, segment),
+			self.index.segments().get(segment),
+		) else {
+			return Err(HlsError::UnexpectedShape("segment out of range").into());
+		};
+		let Some(cipher) = sources.cipher.as_deref() else {
+			return Err(HlsError::UnexpectedShape("missing segment cipher").into());
+		};
+		let cookie = cookie_header(sources.cookie.as_ref().map(HlsCookie::as_str))?;
+		let target = WholeSegment {
+			segment,
+			url,
+			indexed,
+			cipher,
+		};
+		let payload = fetch_payload(
+			&self.client,
+			&target,
+			cookie.as_ref(),
+			&self.hls.policy,
+			self.chunk.fetch_timeout,
+		)
+		.await?;
+		self.decrypted
+			.insert(sources.generation, segment, payload.clone());
+		Ok(payload)
+	}
+
+	/// 持ち分にある断片の中身から、断片のファイルの中の範囲を切り出す。通信しない。
+	///
+	/// # 引数
+	/// - `segment`: 断片の番号
+	/// - `file_start`: 断片のファイルの中の開始バイト
+	/// - `file_end`: 断片のファイルの中の終了バイト (含まない)
+	///
+	/// # 戻り値
+	/// 切り出したバイト列。今の世代の持ち分に無い、範囲が中身の外なら None
+	///
+	/// # 例
+	/// `if let Some(data) = self.cached_range(3, start, end) { return Ok(data); }`
+	fn cached_range(&self, segment: usize, file_start: u64, file_end: u64) -> Option<Bytes> {
+		let generation = self.sources.load().generation;
+		let payload = self.decrypted.get(generation, segment)?;
+		let indexed = self.index.segments().get(segment)?;
+		slice_payload(&payload, indexed, file_start, file_end).ok()
+	}
+
+	/// 断片のファイルの範囲を 1 回だけ取る。暗号化した目録は断片を丸ごと取って解き、暗号化しない目録は Range で取る。
+	///
+	/// # 引数
+	/// - `segment`: 断片の番号
+	/// - `file_start`: 断片のファイルの中の開始バイト
+	/// - `file_end`: 断片のファイルの中の終了バイト (含まない)
+	///
+	/// # 戻り値
+	/// 取得したバイト列 (長さは `file_end - file_start`)
+	///
+	/// # エラー
+	/// `fetch_decrypted` または `fetch_once` のエラー
+	///
+	/// # 例
+	/// `let data = self.fetch_attempt(3, 1200, 5296).await?;`
+	async fn fetch_attempt(
+		&self,
+		segment: usize,
+		file_start: u64,
+		file_end: u64,
+	) -> Result<Bytes, ChunkError> {
+		if !self.is_encrypted() {
+			return self.fetch_once(segment, file_start, file_end).await;
+		}
+		let payload = self.fetch_decrypted(segment).await?;
+		let indexed =
+			self.index.segments().get(segment).ok_or_else(|| {
+				ChunkError::from(HlsError::UnexpectedShape("segment out of range"))
+			})?;
+		slice_payload(&payload, indexed, file_start, file_end)
 	}
 
 	/// 断片のファイルの範囲を 1 回だけ要求する。
@@ -402,6 +608,7 @@ impl HlsFetcher {
 
 	/// 仮想のファイルの範囲を取得する。再試行と URL の取り直しを含む。
 	///
+	/// - 暗号化した目録では、今の世代の解いた断片の持ち分にあれば通信せずに返す
 	/// - 試行の前に期限を確認する (`refresh_due`。`expiry_recheck_interval` に 1 回まで)。先読みは期限が近ければ、
 	///   読み手が待つ取得は期限を過ぎていれば、先に一覧を取り直す。
 	///   期限前に取り直しが失敗したら警告して今の URL を使い続ける (まだ使えるため)。期限を過ぎていれば失敗を返す
@@ -430,6 +637,11 @@ impl HlsFetcher {
 		let (segment, file_start, file_end) = self.file_range(start, end).ok_or_else(|| {
 			ChunkError::from(HlsError::UnexpectedShape("range outside segment payload"))
 		})?;
+		if self.is_encrypted() {
+			if let Some(data) = self.cached_range(segment, file_start, file_end) {
+				return Ok(data);
+			}
+		}
 		let attempts = self.chunk.attempts.max(1);
 		let mut last_error = ChunkError::Timeout;
 		for attempt in 0..attempts {
@@ -445,7 +657,7 @@ impl HlsFetcher {
 					tracing::warn!(key = %self.key.log_label(), %error, "期限前の一覧の取り直しに失敗しました。今の URL を使い続けます");
 				}
 			}
-			match self.fetch_once(segment, file_start, file_end).await {
+			match self.fetch_attempt(segment, file_start, file_end).await {
 				Ok(data) => return Ok(data),
 				Err(ChunkError::Forbidden) => {
 					tracing::warn!(key = %self.key.log_label(), segment, offset = file_start, "403 を受けました");
@@ -527,6 +739,7 @@ impl HlsStream {
 	/// - 同じ位置を取得中なら何もしない (先読みかどうかも始めたときのまま)
 	/// - 別の位置を取得中なら中断する。中断した結果は読まない
 	/// - 先読みは `chunk_size`、読み手が待つ取得は `blocking_size` だけ取得し、断片の中身の終わりで切る
+	/// - 暗号化した目録では、大きさによらず断片の中身の終わりまで取得する (断片を丸ごと解くため)
 	///
 	/// # 引数
 	/// - `start`: 仮想のファイルの開始バイト。断片の中身の中にあること
@@ -551,12 +764,16 @@ impl HlsStream {
 		if let Some(previous) = self.pending.take() {
 			previous.task.abort();
 		}
-		let size = if prefetch {
-			self.fetcher.chunk_size()
+		let end = if self.fetcher.is_encrypted() {
+			segment_end
 		} else {
-			self.fetcher.blocking_size()
+			let size = if prefetch {
+				self.fetcher.chunk_size()
+			} else {
+				self.fetcher.blocking_size()
+			};
+			start.saturating_add(size).min(segment_end)
 		};
-		let end = start.saturating_add(size).min(segment_end);
 		let task = tokio::spawn(Arc::clone(&self.fetcher).fetch(start, end, prefetch));
 		self.pending = Some(Pending {
 			start,
@@ -570,6 +787,7 @@ impl HlsStream {
 	/// 位置を読むために待つ取得の開始バイトを返す。
 	///
 	/// - 取得中の範囲 (先読みを含む) が位置を含むなら、その開始バイト (取得をやり直さない)
+	/// - 暗号化した目録では、位置を含む断片の中身の先頭 (断片を丸ごと解くため)
 	/// - それ以外は、位置を含む断片の中身の先頭から数えた `blocking_size` の境界の開始バイト
 	///
 	/// # 戻り値
@@ -588,6 +806,9 @@ impl HlsStream {
 			.index
 			.segments()
 			.get(self.fetcher.segment_at(pos)?)?;
+		if self.fetcher.is_encrypted() {
+			return Some(segment.virtual_offset());
+		}
 		let size = self.fetcher.blocking_size();
 		let offset = pos - segment.virtual_offset();
 		Some(segment.virtual_offset() + offset / size * size)
@@ -599,6 +820,14 @@ impl HlsStream {
 	/// `let failure = stream.failure();`
 	pub fn failure(&self) -> ChunkFailure {
 		self.fetcher.failure.clone()
+	}
+
+	/// 解いて持っている断片の番号を返す (試験と診断用)。暗号化しない目録では常に空。
+	///
+	/// # 例
+	/// `assert!(stream.decrypted_segments().len() <= 2);`
+	pub fn decrypted_segments(&self) -> Vec<usize> {
+		self.fetcher.decrypted.segments()
 	}
 
 	/// 読み取りの失敗を error ログに出し、記録して `io::Error` に包む。
@@ -784,8 +1013,9 @@ impl HlsRequest {
 	///
 	/// # 引数
 	/// - `client`: HTTP のクライアント。転送をたどらない設定 (`redirect::Policy::none()`) にする
-	/// - `stream`: 解決結果。取り直しに `key` と `format_id` を使う (`url` の一覧の URL は使わない)
-	/// - `index`: 断片の目録 (`build_index` で作ったもの)
+	/// - `stream`: 解決結果。取り直しに `key` と `format_id` を使う (`url` の一覧の URL は使わない)。
+	///   暗号化した目録では `hls_cookie` を断片の要求に付ける (目録を作ったときと同じ解決結果を渡す)
+	/// - `index`: 断片の目録 (`build_index` で作ったもの)。鍵を持てば断片を丸ごと取って解く読み方にする
 	/// - `refresher`: 一覧の URL の取り直しに使う
 	/// - `chunk`: チャンク取得の設定 (`ChunkedRequest` と同じもの)。`available_at` を扱わないため、
 	///   取り直しの上限からその待ちの分を外して使う (`ChunkConfig::without_available_wait`)
@@ -804,6 +1034,9 @@ impl HlsRequest {
 		let sources = SegmentSources {
 			urls: None,
 			expires_at: index.expires_at(),
+			cipher: index.cipher().cloned(),
+			cookie: stream.hls_cookie,
+			generation: FIRST_GENERATION,
 		};
 		let activity = ReadActivity::labeled(stream.key.log_label());
 		let fetcher = HlsFetcher {
@@ -812,6 +1045,8 @@ impl HlsRequest {
 			format_id: stream.format_id,
 			index,
 			sources: ArcSwap::from_pointee(sources),
+			generations: AtomicU64::new(FIRST_GENERATION),
+			decrypted: DecryptedCache::new(FIRST_GENERATION),
 			refresher,
 			chunk: chunk.without_available_wait(),
 			hls,

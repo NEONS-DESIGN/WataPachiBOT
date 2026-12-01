@@ -7,9 +7,11 @@
 //!   古い URL の断片への 403 (`forbid_after`)、取り直した URL も含めた 403 (`forbid_all_after`)、
 //!   一覧の応答だけの遅れ (`set_playlist_delay`)、次に返す一覧の `EXTINF` の書き換え、
 //!   断片の Range の無視 (`ignore_segment_ranges`。200 で全体を返す)、
-//!   パスごとの Cookie の要求 (`require_cookie`。違えば 403)、2 回目からの中身の差し替え (`change_after_first`)
+//!   パスごとの Cookie の要求 (`require_cookie`。違えば 403)、2 回目からの中身の差し替え (`change_after_first`)、
+//!   取り直した URL (`gen=<n>` 付き) だけに返す中身 (`replace_fresh_file`)
 //! - 受けた要求のパス・問い合わせ・Range・Cookie、一覧の取得の数、断片の本文として返したバイト数を記録する
-//! - `fresh_refresher` は、この配信の一覧の URL を返す `UrlRefresher` (取り直しの試験に使う)
+//! - `fresh_refresher` は、この配信の一覧の URL を返す `UrlRefresher` (取り直しの試験に使う)。
+//!   `fresh_refresher_with_cookie` は解決結果に `hls_cookie` も付ける
 //!
 //! 呼び出し方:
 //! ```ignore
@@ -37,7 +39,7 @@ use tokio::task::JoinHandle;
 use url::Url;
 use watapachi_bot::audio::chunked::UrlRefresher;
 use watapachi_bot::audio::hls::{parse_playlist, Encryption, HlsPlaylist, HostPolicy};
-use watapachi_bot::domain::{ResolveError, ResolvedStream, TrackKey};
+use watapachi_bot::domain::{HlsCookie, ResolveError, ResolvedStream, TrackKey};
 
 /// 試験の配信のホスト。試験の許可の一覧に入れる
 pub const TEST_HOST: &str = "127.0.0.1";
@@ -98,6 +100,8 @@ struct Faults {
 	later_bodies: HashMap<String, Bytes>,
 	/// 1 回目の中身を返し終えたパス
 	served_once: HashSet<String>,
+	/// パスごとの、取り直した URL (`gen=<n>` 付き) への要求に返す中身
+	fresh_bodies: HashMap<String, Bytes>,
 }
 
 /// サーバーの共有状態。
@@ -222,6 +226,11 @@ async fn handle(State(shared): State<Arc<Shared>>, uri: Uri, headers: HeaderMap)
 		}
 		if let Some(required) = faults.required_cookies.get(&path) {
 			forbidden |= cookie.as_deref() != Some(required.as_str());
+		}
+		if is_fresh {
+			if let Some(fresh) = faults.fresh_bodies.get(&path) {
+				data = Some(fresh.clone());
+			}
 		}
 		if !forbidden && data.is_some() {
 			if faults.served_once.contains(&path) {
@@ -510,6 +519,16 @@ impl HlsServer {
 			.insert(path.to_owned(), Bytes::from(data));
 	}
 
+	/// `path` への取り直した URL (`gen=<n>` 付き) の要求に `data` を返す (取り直しで鍵と暗号文が替わる配信元の試験に使う)。
+	pub fn replace_fresh_file(&self, path: &str, data: Vec<u8>) {
+		self.shared
+			.faults
+			.lock()
+			.unwrap()
+			.fresh_bodies
+			.insert(path.to_owned(), Bytes::from(data));
+	}
+
 	/// HTTP で返した一覧の数。
 	pub fn playlist_fetches(&self) -> usize {
 		self.shared.faults.lock().unwrap().playlist_fetches
@@ -540,6 +559,17 @@ impl HlsServer {
 			playlist_url: self.playlist_url().to_string(),
 			calls: AtomicU32::new(0),
 			delay,
+			cookie: None,
+		})
+	}
+
+	/// この配信の一覧の URL と `hls_cookie` (`cookie`) を返す `UrlRefresher`。
+	pub fn fresh_refresher_with_cookie(&self, cookie: &str) -> Arc<FreshRefresher> {
+		Arc::new(FreshRefresher {
+			playlist_url: self.playlist_url().to_string(),
+			calls: AtomicU32::new(0),
+			delay: Duration::ZERO,
+			cookie: Some(cookie.to_owned()),
 		})
 	}
 }
@@ -571,6 +601,8 @@ pub struct FreshRefresher {
 	calls: AtomicU32,
 	/// 応答の前に待つ時間
 	delay: Duration,
+	/// 解決結果の `hls_cookie`。None なら付けない
+	cookie: Option<String>,
 }
 
 impl FreshRefresher {
@@ -592,7 +624,9 @@ impl UrlRefresher for FreshRefresher {
 		if !self.delay.is_zero() {
 			tokio::time::sleep(self.delay).await;
 		}
-		Ok(soundcloud_stream(&self.playlist_url))
+		let mut stream = soundcloud_stream(&self.playlist_url);
+		stream.hls_cookie = self.cookie.as_deref().map(HlsCookie::from);
+		Ok(stream)
 	}
 }
 

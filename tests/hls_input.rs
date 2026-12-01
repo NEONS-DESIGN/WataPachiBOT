@@ -10,6 +10,7 @@ mod hls_input_support;
 mod hls_server;
 
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hls_input_support::*;
@@ -19,7 +20,7 @@ use symphonia::core::units::Time;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::runtime::Handle;
 use watapachi_bot::audio::chunked::ChunkError;
-use watapachi_bot::audio::hls::{HlsError, HlsRequest};
+use watapachi_bot::audio::hls::{HlsError, HlsRequest, HlsStream};
 
 /// io::Error から ChunkError を取り出す。
 fn chunk_error(error: &std::io::Error) -> Option<&ChunkError> {
@@ -565,4 +566,308 @@ fn hls_error_wrapped_in_chunk_error_keeps_text_and_source() {
 	let chained =
 		std::error::Error::source(&error).and_then(|inner| inner.downcast_ref::<HlsError>());
 	assert_eq!(chained, Some(&HlsError::HostNotAllowed));
+}
+
+/// 解いて持つ断片の数の上限 (今の断片と先読みした次の断片)。
+const MAX_DECRYPTED: usize = 2;
+/// 位置を指定して読む量。
+const READ_AT_BYTES: usize = 2000;
+
+/// 記録の `mark` 件目以後の、`path` への要求の数 (目録を作るときの要求を数えないため)。
+fn requests_since(server: &hls_server::HlsServer, mark: usize, path: &str) -> usize {
+	server.requests()[mark..]
+		.iter()
+		.filter(|r| r.path == path)
+		.count()
+}
+
+/// `pos` へシークして `len` バイト読む。
+async fn read_at(stream: &mut HlsStream, pos: u64, len: usize) -> Vec<u8> {
+	stream.seek(SeekFrom::Start(pos)).await.unwrap();
+	let mut out = vec![0u8; len];
+	stream.read_exact(&mut out).await.unwrap();
+	out
+}
+
+/// `pos` へシークして終わりまで読む。
+async fn read_from(stream: &mut HlsStream, pos: u64) -> Vec<u8> {
+	stream.seek(SeekFrom::Start(pos)).await.unwrap();
+	let mut out = Vec::new();
+	stream.read_to_end(&mut out).await.unwrap();
+	out
+}
+
+/// 暗号化した入力と暗号化しない入力で、同じ位置から読んだものが同じこと。`len` が None なら終わりまで読む。
+async fn assert_same_at(fixture: &EncryptedFixture, pos: u64, len: Option<usize>) {
+	let mut encrypted = encrypted_request(fixture, Arc::new(FailingRefresher)).into_stream();
+	let mut plain = fixture.plain_request().into_stream();
+	let (got, expected) = match len {
+		Some(len) => (
+			read_at(&mut encrypted, pos, len).await,
+			read_at(&mut plain, pos, len).await,
+		),
+		None => (
+			read_from(&mut encrypted, pos).await,
+			read_from(&mut plain, pos).await,
+		),
+	};
+	assert!(!got.is_empty());
+	assert!(got == expected, "位置 {pos} の読み取りが違う");
+}
+
+#[tokio::test]
+async fn encrypted_read_from_start() {
+	let fixture = encrypted_fixture(&[]).await;
+	let bytes =
+		read_all(encrypted_request(&fixture, Arc::new(FailingRefresher)).into_stream()).await;
+	assert_eq!(bytes.len() as u64, fixture.index.total_len());
+	assert!(
+		bytes == fixture.plain_bytes().await,
+		"暗号化しない読み取りと違う"
+	);
+}
+
+#[tokio::test]
+async fn encrypted_seek_inside_segment() {
+	let fixture = encrypted_fixture(&[]).await;
+	for i in [0, 5, 14] {
+		let segment = &fixture.index.segments()[i];
+		let pos = segment.virtual_offset() + segment.payload_len() / 2 + 3;
+		assert_same_at(&fixture, pos, Some(READ_AT_BYTES)).await;
+	}
+}
+
+#[tokio::test]
+async fn encrypted_seek_segment_boundary() {
+	let fixture = encrypted_fixture(&[]).await;
+	let head_len = fixture.index.head().len() as u64;
+	// 見出しと中身の境目、中身の先頭
+	assert_same_at(&fixture, head_len - 3, Some(READ_AT_BYTES)).await;
+	assert_same_at(&fixture, head_len, Some(READ_AT_BYTES)).await;
+	for i in [1, 6, 15] {
+		let offset = fixture.index.segments()[i].virtual_offset();
+		// 前の断片の終わりから次の断片へまたぐ読み取りと、断片の先頭ちょうど
+		assert_same_at(&fixture, offset - 5, Some(10)).await;
+		assert_same_at(&fixture, offset, Some(100)).await;
+	}
+}
+
+#[tokio::test]
+async fn encrypted_seek_last_segment_full_padding() {
+	let last = segment_names().pop().unwrap();
+	let padded = pad_fragment_to_block(&fixture_file(&last));
+	let fixture = encrypted_fixture(&[(last.as_str(), padded.clone())]).await;
+	let last_index = fixture.index.segments().len() - 1;
+	let cipher_len = fixture
+		.server
+		.file(fixture.server.segment_path(last_index))
+		.len();
+	// 平文が 16 の倍数のため、埋め草は 16 バイトちょうど
+	assert_eq!(cipher_len, padded.len() + BLOCK);
+	let segment = &fixture.index.segments()[last_index];
+	assert_eq!(segment.file_len(), cipher_len as u64);
+	assert_same_at(&fixture, segment.virtual_offset(), None).await;
+	assert_same_at(
+		&fixture,
+		segment.virtual_offset() + segment.payload_len() / 2,
+		None,
+	)
+	.await;
+	assert_same_at(&fixture, fixture.index.total_len() - 1, None).await;
+}
+
+#[tokio::test]
+async fn encrypted_whole_segment_fetch() {
+	let fixture = encrypted_fixture(&[]).await;
+	let server = &fixture.server;
+	let mark = server.requests().len();
+	let mut stream = encrypted_request(&fixture, Arc::new(FailingRefresher)).into_stream();
+	let mut out = Vec::new();
+	let mut buf = vec![0u8; 1024];
+	loop {
+		let n = stream.read(&mut buf).await.unwrap();
+		if n == 0 {
+			break;
+		}
+		out.extend_from_slice(&buf[..n]);
+		assert!(stream.decrypted_segments().len() <= MAX_DECRYPTED);
+	}
+	assert!(
+		out == fixture.plain_bytes().await,
+		"暗号化しない読み取りと違う"
+	);
+	let requests = server.requests()[mark..].to_vec();
+	let segment_requests: Vec<_> = requests
+		.iter()
+		.filter(|r| r.path.ends_with(".m4s"))
+		.collect();
+	// 断片ごとに Range を付けずに 1 回だけ取る (同じ断片の続きの読み取りでは要求しない)
+	assert_eq!(
+		segment_requests.len(),
+		server.segment_count(),
+		"{requests:?}"
+	);
+	assert!(
+		segment_requests.iter().all(|r| r.range.is_none()),
+		"{requests:?}"
+	);
+	for i in 0..server.segment_count() {
+		assert_eq!(
+			requests_since(server, mark, server.segment_path(i)),
+			1,
+			"断片 {i}"
+		);
+	}
+	// 今の断片の中へ戻っても要求しない
+	let last = server.segment_count() - 1;
+	let last_offset = fixture.index.segments()[last].virtual_offset();
+	read_at(&mut stream, last_offset, 10).await;
+	assert_eq!(requests_since(server, mark, server.segment_path(last)), 1);
+	// 持つのは 2 つまでのため、先頭の断片は取り直す
+	let first_offset = fixture.index.segments()[0].virtual_offset();
+	read_at(&mut stream, first_offset, 10).await;
+	assert_eq!(requests_since(server, mark, server.segment_path(0)), 2);
+	let held = stream.decrypted_segments();
+	assert!(held.len() <= MAX_DECRYPTED, "{held:?}");
+	assert!(held.contains(&0), "{held:?}");
+	// 最後の断片はまだ持っているため、読み手のバッファが別の断片でも要求しない
+	assert!(held.contains(&last), "{held:?}");
+	assert!(!held.contains(&(last - 1)), "{held:?}");
+	read_at(&mut stream, last_offset + 20, 10).await;
+	assert_eq!(requests_since(server, mark, server.segment_path(last)), 1);
+}
+
+#[tokio::test]
+async fn encrypted_segment_size_changed() {
+	// 暗号文の大きさが目録と違う
+	let fixture = encrypted_fixture(&[]).await;
+	let path = fixture.server.segment_path(0).to_owned();
+	let mut grown = fixture.server.file(&path).to_vec();
+	grown.extend_from_slice(&[0; BLOCK]);
+	fixture.server.replace_file(&path, grown);
+	let mark = fixture.server.requests().len();
+	let failure = read_until_error(encrypted_request(&fixture, Arc::new(FailingRefresher)))
+		.await
+		.expect("失敗が記録されていない");
+	assert!(
+		matches!(
+			*failure,
+			ChunkError::SegmentLengthChanged { segment: 0, old, new } if new == old + BLOCK as u64
+		),
+		"想定外のエラー: {failure:?}"
+	);
+	// 恒久的な失敗のため再試行しない
+	assert_eq!(requests_since(&fixture.server, mark, &path), 1);
+	// 暗号文の大きさは同じで、解いた中身の大きさが目録と違う
+	let fixture = encrypted_fixture(&[]).await;
+	let name = segment_names().remove(0);
+	let mut longer = fixture_file(&name);
+	longer.push(0);
+	let changed = encrypt(&longer, TEST_KEY, TEST_IV);
+	let path = fixture.server.segment_path(0).to_owned();
+	assert_eq!(changed.len(), fixture.server.file(&path).len());
+	fixture.server.replace_file(&path, changed);
+	let failure = read_until_error(encrypted_request(&fixture, Arc::new(FailingRefresher)))
+		.await
+		.expect("失敗が記録されていない");
+	assert!(
+		matches!(
+			*failure,
+			ChunkError::SegmentLengthChanged { segment: 0, old, new } if new == old + 1
+		),
+		"想定外のエラー: {failure:?}"
+	);
+}
+
+#[tokio::test]
+async fn encrypted_segment_sends_cookie() {
+	let fixture = encrypted_fixture(&[]).await;
+	let server = &fixture.server;
+	for i in 0..server.segment_count() {
+		server.require_cookie(server.segment_path(i), TEST_COOKIE);
+	}
+	let mark = server.requests().len();
+	let bytes =
+		read_all(encrypted_request(&fixture, Arc::new(FailingRefresher)).into_stream()).await;
+	assert!(
+		bytes == fixture.plain_bytes().await,
+		"暗号化しない読み取りと違う"
+	);
+	let segments: Vec<_> = server.requests()[mark..]
+		.iter()
+		.filter(|r| r.path.ends_with(".m4s"))
+		.cloned()
+		.collect();
+	assert_eq!(segments.len(), server.segment_count());
+	assert!(segments
+		.iter()
+		.all(|r| r.cookie.as_deref() == Some(TEST_COOKIE)));
+}
+
+#[tokio::test]
+async fn encrypted_segment_full_200() {
+	let fixture = encrypted_fixture(&[]).await;
+	fixture.server.ignore_segment_ranges();
+	let bytes =
+		read_all(encrypted_request(&fixture, Arc::new(FailingRefresher)).into_stream()).await;
+	assert!(
+		bytes == fixture.plain_bytes().await,
+		"暗号化しない読み取りと違う"
+	);
+}
+
+#[tokio::test]
+async fn encrypted_refresh_replaces_key() {
+	let fixture = encrypted_fixture(&[]).await;
+	switch_to_fresh_key(&fixture, 3);
+	let refresher = fixture.server.fresh_refresher_with_cookie(FRESH_COOKIE);
+	let req = encrypted_request(&fixture, refresher.clone());
+	let failure = req.failure();
+	let bytes = read_all(req.into_stream()).await;
+	assert!(failure.get().is_none(), "{:?}", failure.get());
+	assert!(
+		bytes == fixture.plain_bytes().await,
+		"暗号化しない読み取りと違う"
+	);
+	assert_eq!(refresher.calls(), 1);
+	assert_eq!(fixture.server.playlist_fetches(), 1);
+	// 新しい鍵は 1 回だけ取る
+	assert_eq!(fixture.server.request_count(FRESH_KEY_PATH), 1);
+}
+
+#[tokio::test]
+async fn encrypted_refresh_sends_cookie() {
+	let fixture = encrypted_fixture(&[]).await;
+	switch_to_fresh_key(&fixture, 3);
+	let mark = fixture.server.requests().len();
+	let refresher = fixture.server.fresh_refresher_with_cookie(FRESH_COOKIE);
+	let bytes = read_all(encrypted_request(&fixture, refresher).into_stream()).await;
+	assert!(
+		bytes == fixture.plain_bytes().await,
+		"暗号化しない読み取りと違う"
+	);
+	let requests = fixture.server.requests()[mark..].to_vec();
+	let playlist_at = requests
+		.iter()
+		.position(|r| r.path == PLAYLIST_PATH)
+		.expect("一覧を取り直していない");
+	let key = requests
+		.iter()
+		.find(|r| r.path == FRESH_KEY_PATH)
+		.expect("新しい鍵を取っていない");
+	assert_eq!(requests[playlist_at].cookie.as_deref(), Some(FRESH_COOKIE));
+	assert_eq!(key.cookie.as_deref(), Some(FRESH_COOKIE));
+	// 取り直しの前の断片の要求は最初の Cookie、後は取り直しの Cookie
+	assert!(requests[..playlist_at]
+		.iter()
+		.filter(|r| r.path.ends_with(".m4s"))
+		.all(|r| r.cookie.as_deref() == Some(TEST_COOKIE)));
+	let after: Vec<_> = requests[playlist_at..]
+		.iter()
+		.filter(|r| r.path.ends_with(".m4s"))
+		.collect();
+	assert!(!after.is_empty());
+	assert!(after
+		.iter()
+		.all(|r| r.cookie.as_deref() == Some(FRESH_COOKIE)));
 }

@@ -4,10 +4,12 @@
 //! - `remux` が MP4 の箱の読み書き。初期化の断片と各断片の `moof` を読み、断片化していない `moov` を組む
 //! - `index` が目録 (`HlsIndex`) の組み立て。初期化の断片と各断片の先頭を並列で取る
 //! - `input` が目録から 1 つの MP4 を見せる Songbird の入力 (`HlsRequest`)。断片の中身を Range で読み、シークできる
+//! - `encrypted` が `input` の中で使う、暗号化した断片を丸ごと取って解く読み方と、解いた断片の持ち分
 //!
 //! 一覧・鍵・断片の URL は署名を含むため、エラーの文言にもログにも URL を入れない。鍵と Cookie も出さない。
 
 pub mod crypto;
+mod encrypted;
 pub mod index;
 pub mod input;
 pub mod playlist;

@@ -38,7 +38,7 @@ use watapachi_bot::audio::backend::{AudioError, AudioEvent, DisconnectKind, Play
 use watapachi_bot::audio::chunked::{
 	ChunkConfig, ChunkError, ChunkFailure, UrlRefresher, EXPIRY_RECHECK_INTERVAL,
 };
-use watapachi_bot::audio::hls::{HlsRefreshConfig, HostPolicy};
+use watapachi_bot::audio::hls::{Encryption, HlsRefreshConfig};
 use watapachi_bot::audio::limits::{VoiceLimits, OUTER_MARGIN};
 use watapachi_bot::audio::pipe::PipeSpec;
 use watapachi_bot::audio::songbird_backend::{
@@ -129,11 +129,11 @@ fn factory_with(
 	watch_url: &str,
 ) -> Arc<InputFactory> {
 	let soundcloud = SoundCloudConfig::default();
-	let hls = HlsRefreshConfig {
-		policy: HostPolicy::from_source(&HlsSourceConfig::from(&soundcloud)),
-		max_segments: soundcloud.max_segments,
-		playlist_timeout: Duration::from_secs(5),
-	};
+	let hls = HlsRefreshConfig::from_source(
+		&HlsSourceConfig::from(&soundcloud),
+		Duration::from_secs(5),
+		Encryption::Reject,
+	);
 	Arc::new(factory_parts(
 		client,
 		guarded,
