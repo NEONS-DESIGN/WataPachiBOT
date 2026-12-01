@@ -28,6 +28,30 @@ fn kind_is_decided_by_the_shape() {
 }
 
 #[test]
+fn niconico_track_kind() {
+	for key in [
+		"https://www.nicovideo.jp/watch/sm9",
+		"https://www.nicovideo.jp/watch/so123",
+		"https://www.nicovideo.jp/watch/nm2829323",
+	] {
+		assert_eq!(TrackKey(key.into()).kind(), TrackKind::Niconico, "{key}");
+	}
+	// 動画 ID だけでは ニコニコ動画の識別子ではない
+	assert_ne!(TrackKey("sm9".into()).kind(), TrackKind::Niconico);
+	// 11 文字の動画 ID は今までどおり YouTube
+	assert_eq!(TrackKey("dQw4w9WgXcQ".into()).kind(), TrackKind::YouTube);
+	// 形が違うものは ニコニコ動画にしない
+	for key in [
+		"https://www.nicovideo.jp/watch/lv123",
+		"https://www.nicovideo.jp/watch/sm",
+		"https://www.nicovideo.jp/watch/SM9",
+		"https://www.nicovideo.jp/watch/sm9?x=1",
+	] {
+		assert_ne!(TrackKey(key.into()).kind(), TrackKind::Niconico, "{key}");
+	}
+}
+
+#[test]
 fn soundcloud_kind_is_decided_by_the_shape() {
 	for key in [
 		"https://soundcloud.com/forss/flickermood",

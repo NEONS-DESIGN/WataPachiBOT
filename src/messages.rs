@@ -29,6 +29,7 @@ pub const NOTICE_KEYS: &[&str] = &[
 	"error.video_private",
 	"error.unsupported_url",
 	"error.soundcloud_unsupported_url",
+	"error.niconico_unsupported_url",
 	"error.lookup_failed",
 	"error.lookup_search_empty",
 	"error.lookup_not_found",

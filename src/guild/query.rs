@@ -10,8 +10,9 @@
 use url::Url;
 
 use crate::domain::{
-	is_soundcloud_api_segments, is_soundcloud_name, is_soundcloud_private_segment,
-	is_soundcloud_track_segments, is_video_id, is_youtube_host, soundcloud_path_segments, TrackKey,
+	is_niconico_video_id, is_soundcloud_api_segments, is_soundcloud_name,
+	is_soundcloud_private_segment, is_soundcloud_track_segments, is_video_id, is_youtube_host,
+	soundcloud_path_segments, TrackKey, NICONICO_MYLIST_PREFIX, NICONICO_WATCH_PREFIX,
 	SOUNDCLOUD_API_HOST, SOUNDCLOUD_HOST, SOUNDCLOUD_RESERVED, SOUNDCLOUD_SECRET_QUERY,
 	SOUNDCLOUD_SHORT_HOST, YOUTUBE_HOSTS, YOUTUBE_SHORT_HOST as SHORT_HOST,
 };
@@ -44,6 +45,23 @@ const SOUNDCLOUD_SET_SEGMENTS: usize = 3;
 const SOUNDCLOUD_PRIVATE_SET_SEGMENTS: usize = SOUNDCLOUD_SET_SEGMENTS + 1;
 /// SoundCloud のページのホストに付きうる接頭辞 (小文字)。正規形の `soundcloud.com` に寄せる。
 const SOUNDCLOUD_PAGE_HOST_PREFIXES: [&str; 2] = ["www.", "m."];
+/// ニコニコ動画の動画とマイリストのページのホスト (小文字)。
+const NICONICO_PAGE_HOSTS: [&str; 4] = [
+	"nicovideo.jp",
+	"www.nicovideo.jp",
+	"sp.nicovideo.jp",
+	"embed.nicovideo.jp",
+];
+/// ニコニコ動画の短縮リンクのホスト。パスの先頭が動画 ID かマイリストの区間。
+const NICONICO_SHORT_HOST: &str = "nico.ms";
+/// ニコニコ動画の動画のパスの先頭の区間 (`/watch/<ID>`)。
+const NICONICO_WATCH_SEGMENT: &str = "watch";
+/// ニコニコ動画のショート動画のパスの先頭の区間 (`/shorts/<ID>`)。
+const NICONICO_SHORTS_SEGMENT: &str = "shorts";
+/// ニコニコ動画のマイリストのパスの区間 (`/mylist/<番号>`)。
+const NICONICO_MYLIST_SEGMENT: &str = "mylist";
+/// ニコニコ動画の利用者のページのパスの先頭の区間 (`/user/<番号>/mylist/<番号>`)。
+const NICONICO_USER_SEGMENT: &str = "user";
 /// 直リンクの URL の長さの上限 (バイト)。`#` 以降を除いた文字列に適用する。Embed の URL の上限に合わせる。
 pub const MAX_DIRECT_URL_LEN: usize = 2048;
 /// 動画のパス。
@@ -70,6 +88,8 @@ pub enum Query {
 	SoundCloudUnsupported,
 	/// SoundCloud の短縮リンク (`https://on.soundcloud.com/<コード>`)。行き先は問い合わせて決める。
 	SoundCloudShortLink(Url),
+	/// ニコニコ動画のホストだが、動画でもマイリストでもない URL。
+	NiconicoUnsupported,
 	/// 囲みと空白を除くと何も残らない引数 (`<>`、`< >` など)。検索しない。
 	Empty,
 }
@@ -144,6 +164,9 @@ fn classify_url(url: &Url) -> Query {
 		if is_soundcloud_host(&host) {
 			return classify_soundcloud(url, &host);
 		}
+		if is_niconico_host(&host) {
+			return classify_niconico(url);
+		}
 		if is_bandcamp_domain(&host) {
 			return classify_bandcamp(url);
 		}
@@ -195,6 +218,139 @@ fn is_soundcloud_page_host(host: &str) -> bool {
 /// SoundCloud のホストなら true
 fn is_soundcloud_host(host: &str) -> bool {
 	is_soundcloud_page_host(host) || host == SOUNDCLOUD_API_HOST || host == SOUNDCLOUD_SHORT_HOST
+}
+
+/// ニコニコ動画のホスト (ページ、短縮リンク) か。直リンクと見分けるのに使う。
+///
+/// # 引数
+/// - `host`: 小文字にしたホスト名
+///
+/// # 戻り値
+/// ニコニコ動画のホストなら true
+fn is_niconico_host(host: &str) -> bool {
+	host == NICONICO_SHORT_HOST || NICONICO_PAGE_HOSTS.contains(&host)
+}
+
+/// ニコニコ動画の動画の URL を、曲の識別子にそろえる。
+///
+/// - ページのホストでは `/watch/<ID>` と `/shorts/<ID>`、`nico.ms` では `/<ID>` を動画とみなす
+/// - ID は小文字にし、`sm`・`so`・`nm` + 数字の形だけを受ける。クエリと `#` 以降は捨てる
+/// - 認証情報つきの URL と、ホストがニコニコ動画でない URL は受けない
+///
+/// # 引数
+/// - `url`: 解釈済みの URL
+///
+/// # 戻り値
+/// `https://www.nicovideo.jp/watch/<ID>` の曲の識別子。動画の URL でなければ None
+///
+/// # 呼び出し例
+/// ```
+/// use url::Url;
+/// use watapachi_bot::guild::query::normalize_niconico_video;
+/// let url = Url::parse("https://nico.ms/sm9?ref=x").unwrap();
+/// let key = normalize_niconico_video(&url).map(|k| k.0);
+/// assert_eq!(key.as_deref(), Some("https://www.nicovideo.jp/watch/sm9"));
+/// ```
+pub fn normalize_niconico_video(url: &Url) -> Option<TrackKey> {
+	if !url.username().is_empty() || url.password().is_some() {
+		return None;
+	}
+	let host = url.host_str()?.to_ascii_lowercase();
+	let segments = soundcloud_path_segments(url);
+	let id = if host == NICONICO_SHORT_HOST {
+		match segments.as_slice() {
+			[id] => *id,
+			_ => return None,
+		}
+	} else if NICONICO_PAGE_HOSTS.contains(&host.as_str()) {
+		match segments.as_slice() {
+			[kind, id] if *kind == NICONICO_WATCH_SEGMENT || *kind == NICONICO_SHORTS_SEGMENT => {
+				*id
+			}
+			_ => return None,
+		}
+	} else {
+		return None;
+	};
+	let id = id.to_ascii_lowercase();
+	is_niconico_video_id(&id).then(|| TrackKey(format!("{NICONICO_WATCH_PREFIX}{id}")))
+}
+
+/// ニコニコ動画のマイリストの URL を、正規の形の文字列にする。
+///
+/// - ページのホストでは `/mylist/<番号>` と `/user/<番号>/mylist/<番号>`、`nico.ms` では `/mylist/<番号>` を受ける
+/// - 番号は 1 桁以上の ASCII の数字。クエリと `#` 以降は捨てる。認証情報つきの URL は受けない
+///
+/// # 引数
+/// - `url`: 解釈済みの URL
+///
+/// # 戻り値
+/// `https://www.nicovideo.jp/mylist/<番号>`。マイリストの URL でなければ None
+///
+/// # 呼び出し例
+/// ```
+/// use url::Url;
+/// use watapachi_bot::guild::query::normalize_niconico_mylist;
+/// let url = Url::parse("https://nico.ms/mylist/3291521").unwrap();
+/// let list = normalize_niconico_mylist(&url);
+/// assert_eq!(list.as_deref(), Some("https://www.nicovideo.jp/mylist/3291521"));
+/// ```
+pub fn normalize_niconico_mylist(url: &Url) -> Option<String> {
+	if !url.username().is_empty() || url.password().is_some() {
+		return None;
+	}
+	let host = url.host_str()?.to_ascii_lowercase();
+	let segments = soundcloud_path_segments(url);
+	let number = if host == NICONICO_SHORT_HOST {
+		match segments.as_slice() {
+			[kind, number] if *kind == NICONICO_MYLIST_SEGMENT => *number,
+			_ => return None,
+		}
+	} else if NICONICO_PAGE_HOSTS.contains(&host.as_str()) {
+		match segments.as_slice() {
+			[kind, number] if *kind == NICONICO_MYLIST_SEGMENT => *number,
+			[user, owner, kind, number]
+				if *user == NICONICO_USER_SEGMENT
+					&& is_digits(owner)
+					&& *kind == NICONICO_MYLIST_SEGMENT =>
+			{
+				*number
+			}
+			_ => return None,
+		}
+	} else {
+		return None;
+	};
+	is_digits(number).then(|| format!("{NICONICO_MYLIST_PREFIX}{number}"))
+}
+
+/// 1 桁以上の ASCII の数字だけの文字列か。
+///
+/// # 引数
+/// - `text`: 調べる文字列
+///
+/// # 戻り値
+/// 数字だけで空でなければ true
+fn is_digits(text: &str) -> bool {
+	!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// ニコニコ動画の URL を分類する。
+///
+/// # 引数
+/// - `url`: ニコニコ動画のホストの URL (呼び出し側で `is_niconico_host` を確かめたもの)
+///
+/// # 戻り値
+/// 動画なら `Track`、マイリストなら `Playlist`。それ以外 (認証情報つき、長すぎる URL を含む) は
+/// `NiconicoUnsupported`。`nico.ms` は通信せずにパスだけで決める
+fn classify_niconico(url: &Url) -> Query {
+	if url.as_str().len() > MAX_DIRECT_URL_LEN {
+		return Query::NiconicoUnsupported;
+	}
+	if let Some(key) = normalize_niconico_video(url) {
+		return Query::Track(key);
+	}
+	normalize_niconico_mylist(url).map_or(Query::NiconicoUnsupported, Query::Playlist)
 }
 
 /// SoundCloud の曲の URL を、キャッシュの鍵にできる形にそろえる。
@@ -786,6 +942,51 @@ mod tests {
 		assert_eq!(
 			classify(&format!("HTTPS://WWW.YOUTUBE.COM/watch?v={ID}")),
 			video_of(ID)
+		);
+	}
+
+	#[test]
+	fn niconico_query_classification() {
+		let watch = Query::Track(TrackKey("https://www.nicovideo.jp/watch/sm9".into()));
+		for text in [
+			"https://www.nicovideo.jp/watch/sm9",
+			"https://NICOVIDEO.jp/watch/SM9?ref=x#a",
+			"https://sp.nicovideo.jp/watch/sm9",
+			"https://embed.nicovideo.jp/watch/sm9",
+			"https://www.nicovideo.jp/shorts/sm9",
+			"https://nico.ms/sm9",
+			"<https://nico.ms/sm9>",
+			"http://www.nicovideo.jp/watch/sm9",
+		] {
+			assert_eq!(classify(text), watch, "{text}");
+		}
+		let mylist = Query::Playlist("https://www.nicovideo.jp/mylist/3291521".into());
+		for text in [
+			"https://www.nicovideo.jp/mylist/3291521",
+			"https://www.nicovideo.jp/user/317063/mylist/3291521",
+			"https://nico.ms/mylist/3291521",
+		] {
+			assert_eq!(classify(text), mylist, "{text}");
+		}
+		for text in [
+			"https://nico.ms/l/sm9",
+			"https://www.nicovideo.jp/watch/lv123",
+			"https://www.nicovideo.jp/series/1",
+			"https://www.nicovideo.jp/user/317063",
+			"https://www.nicovideo.jp/my/mylist",
+			"https://www.nicovideo.jp/tag/x",
+			"https://user@www.nicovideo.jp/watch/sm9",
+		] {
+			assert_eq!(classify(text), Query::NiconicoUnsupported, "{text}");
+		}
+		let key = normalize_niconico_video(&Url::parse("https://nico.ms/so123").unwrap());
+		assert_eq!(
+			key.map(|k| k.kind()),
+			Some(crate::domain::TrackKind::Niconico)
+		);
+		assert_eq!(
+			normalize_niconico_video(&Url::parse("https://example.com/watch/sm9").unwrap()),
+			None
 		);
 	}
 }

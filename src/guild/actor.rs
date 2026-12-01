@@ -378,6 +378,7 @@ impl GuildActor {
 		let rejected = match query {
 			Query::Unsupported => Some(keys::UNSUPPORTED_URL),
 			Query::SoundCloudUnsupported => Some(keys::SOUNDCLOUD_UNSUPPORTED_URL),
+			Query::NiconicoUnsupported => Some(keys::NICONICO_UNSUPPORTED_URL),
 			Query::Empty => Some(keys::LOOKUP_SEARCH_EMPTY),
 			Query::Track(_)
 			| Query::Playlist(_)
@@ -743,6 +744,7 @@ impl GuildActor {
 				// 短縮リンクの行き先が再び短縮リンクになることは無い (`expand_short_link` は曲かプレイリストだけを返す)
 				Query::Unsupported
 				| Query::SoundCloudUnsupported
+				| Query::NiconicoUnsupported
 				| Query::SoundCloudShortLink(_)
 				| Query::Empty => Err(ResolveError::Worker {
 					code: ResolveErrorCode::UnsupportedUrl,
@@ -2577,6 +2579,7 @@ fn lookup_kind(query: &Query) -> LookupKind {
 		Query::Track(_)
 		| Query::Unsupported
 		| Query::SoundCloudUnsupported
+		| Query::NiconicoUnsupported
 		| Query::SoundCloudShortLink(_)
 		| Query::Empty => LookupKind::Video,
 	}

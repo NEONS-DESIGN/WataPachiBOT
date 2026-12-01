@@ -23,13 +23,31 @@ use url::Url;
 
 use crate::audio::chunked::UrlRefresher;
 use crate::domain::{
-	PlaylistMeta, Priority, ResolveError, ResolvedStream, TrackKey, TrackKind, TrackMeta,
+	PlaylistMeta, Priority, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey, TrackKind,
+	TrackMeta,
 };
 use crate::guild::query::Query;
 use crate::resolver::cached::CachedResolver;
 use crate::resolver::direct::DirectResolver;
 use crate::resolver::soundcloud::{is_soundcloud_page_url, SoundCloudResolver};
 use crate::resolver::Resolver;
+
+/// ニコニコ動画の解決器が無い間に返す失敗の文言。
+const NICONICO_NOT_READY_MESSAGE: &str = "ニコニコ動画の再生には対応していません";
+
+/// ニコニコ動画の解決器が組み込まれるまでの、対応外の失敗を作る。
+///
+/// # 戻り値
+/// `UnsupportedUrl` の `ResolveError::Worker`
+///
+/// # 例
+/// `return Err(niconico_not_ready());`
+fn niconico_not_ready() -> ResolveError {
+	ResolveError::Worker {
+		code: ResolveErrorCode::UnsupportedUrl,
+		message: NICONICO_NOT_READY_MESSAGE.to_owned(),
+	}
+}
 
 /// 音源の種類ごとに解決を振り分ける解決器。
 ///
@@ -94,6 +112,7 @@ impl Resolver for RoutingResolver {
 		match key.kind() {
 			TrackKind::YouTube | TrackKind::Bandcamp => self.cached.resolve(key, priority).await,
 			TrackKind::SoundCloud => self.soundcloud.resolve(key, priority).await,
+			TrackKind::Niconico => Err(niconico_not_ready()),
 			TrackKind::Attachment => self.direct.resolve_attachment(key, false).await,
 			TrackKind::Direct => self.direct.resolve_direct(key).await,
 		}
@@ -123,6 +142,7 @@ impl Resolver for RoutingResolver {
 				Resolver::refresh(self.cached.as_ref(), key, format_id).await
 			}
 			TrackKind::SoundCloud => self.soundcloud.refresh(key, format_id).await,
+			TrackKind::Niconico => Err(niconico_not_ready()),
 			TrackKind::Attachment => self.direct.resolve_attachment(key, true).await,
 			TrackKind::Direct => self.direct.resolve_direct(key).await,
 		}

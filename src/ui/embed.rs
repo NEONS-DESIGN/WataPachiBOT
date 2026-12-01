@@ -390,7 +390,9 @@ fn thumbnail_url(ui: &UiConfig, id: &TrackKey) -> String {
 pub fn track_url(ui: &UiConfig, guild: GuildId, key: &TrackKey) -> String {
 	match key.kind() {
 		TrackKind::YouTube => watch_url(ui, key),
-		TrackKind::SoundCloud | TrackKind::Bandcamp | TrackKind::Direct => key.0.clone(),
+		TrackKind::SoundCloud | TrackKind::Bandcamp | TrackKind::Niconico | TrackKind::Direct => {
+			key.0.clone()
+		}
 		TrackKind::Attachment => key.attachment_parts().map_or_else(
 			|| key.0.clone(),
 			|parts| message_url(ui, guild, parts.channel, parts.message),

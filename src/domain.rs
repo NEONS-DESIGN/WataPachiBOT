@@ -46,6 +46,12 @@ pub const YOUTUBE_SHORT_HOST: &str = "youtu.be";
 const BANDCAMP_HOST_SUFFIX: &str = ".bandcamp.com";
 /// Bandcamp の曲のページのパスの先頭。
 const BANDCAMP_TRACK_PATH_PREFIX: &str = "/track/";
+/// ニコニコ動画の動画の識別子の接頭辞。後ろが動画 ID。
+pub const NICONICO_WATCH_PREFIX: &str = "https://www.nicovideo.jp/watch/";
+/// ニコニコ動画のマイリストの URL の接頭辞。後ろが番号。
+pub const NICONICO_MYLIST_PREFIX: &str = "https://www.nicovideo.jp/mylist/";
+/// ニコニコ動画の動画 ID の接頭辞 (小文字)。後ろに 1 桁以上の数字が続く。
+const NICONICO_ID_PREFIXES: [&str; 3] = ["sm", "so", "nm"];
 /// SoundCloud の曲とプレイリストのページのホスト (識別子の正規形)。
 pub const SOUNDCLOUD_HOST: &str = "soundcloud.com";
 /// SoundCloud の曲の番号つきの URL (プレイリストの要素) のホスト。
@@ -103,6 +109,7 @@ const DISCORD_EXPIRY_RADIX: u32 = 16;
 /// - YouTube: 動画 ID (`[A-Za-z0-9_-]` の 11 文字)
 /// - SoundCloud: 曲のページの URL、または `api-v2.soundcloud.com/tracks/<番号>` の URL
 /// - Bandcamp: 曲のページの URL
+/// - ニコニコ動画: `https://www.nicovideo.jp/watch/<動画 ID>`
 /// - 添付: `discord:<チャンネル>/<メッセージ>/<添付>`
 /// - 直リンク: 音声ファイルの URL
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -114,6 +121,7 @@ pub enum TrackKind {
 	YouTube,
 	SoundCloud,
 	Bandcamp,
+	Niconico,
 	Attachment,
 	Direct,
 }
@@ -147,6 +155,7 @@ impl TrackKey {
 	///
 	/// - 動画 ID の形なら YouTube
 	/// - `discord:` で始まれば添付
+	/// - `https://www.nicovideo.jp/watch/` の後ろが動画 ID だけなら ニコニコ動画 (URL の解析はしない)
 	/// - ホストが `soundcloud.com` で曲のページの形 (2 区間、または 3 区間で 3 つ目が `s-` で始まる)、
 	///   または `api-v2.soundcloud.com` で `/tracks/<数字>` の形なら SoundCloud
 	/// - ホストが `.bandcamp.com` で終わり、パスが `/track/` で始まる URL なら Bandcamp
@@ -163,6 +172,13 @@ impl TrackKey {
 		}
 		if self.0.starts_with(ATTACHMENT_KEY_PREFIX) {
 			return TrackKind::Attachment;
+		}
+		if self
+			.0
+			.strip_prefix(NICONICO_WATCH_PREFIX)
+			.is_some_and(is_niconico_video_id)
+		{
+			return TrackKind::Niconico;
 		}
 		if let Ok(url) = Url::parse(&self.0) {
 			if is_soundcloud_track_url(&url) {
@@ -246,22 +262,42 @@ impl TrackKey {
 	pub fn log_label(&self) -> Cow<'_, str> {
 		let kind = self.kind();
 		match kind {
-			TrackKind::Direct | TrackKind::Bandcamp | TrackKind::SoundCloud => {
-				match Url::parse(&self.0) {
-					Ok(mut url) => {
-						url.set_query(None);
-						url.set_fragment(None);
-						if kind == TrackKind::SoundCloud {
-							mask_soundcloud_private_segment(&mut url);
-						}
-						Cow::Owned(url.to_string())
+			TrackKind::Direct
+			| TrackKind::Bandcamp
+			| TrackKind::SoundCloud
+			| TrackKind::Niconico => match Url::parse(&self.0) {
+				Ok(mut url) => {
+					url.set_query(None);
+					url.set_fragment(None);
+					if kind == TrackKind::SoundCloud {
+						mask_soundcloud_private_segment(&mut url);
 					}
-					Err(_) => Cow::Borrowed(&self.0),
+					Cow::Owned(url.to_string())
 				}
-			}
+				Err(_) => Cow::Borrowed(&self.0),
+			},
 			TrackKind::YouTube | TrackKind::Attachment => Cow::Borrowed(&self.0),
 		}
 	}
+}
+
+/// ニコニコ動画の動画 ID の形か。
+///
+/// - `sm`・`so`・`nm` のどれかの後ろに 1 桁以上の ASCII の数字が続く形だけを受ける (小文字のみ)
+///
+/// # 引数
+/// - `id`: 調べる文字列
+///
+/// # 戻り値
+/// 動画 ID の形なら true
+///
+/// # 例
+/// `assert!(is_niconico_video_id("sm9"));`
+pub fn is_niconico_video_id(id: &str) -> bool {
+	NICONICO_ID_PREFIXES.iter().any(|prefix| {
+		id.strip_prefix(prefix)
+			.is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+	})
 }
 
 /// URL のパスを区間に分ける。末尾の `/` による空の区間は除く。
