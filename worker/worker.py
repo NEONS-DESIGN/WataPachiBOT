@@ -36,7 +36,7 @@ import speedups
 from fallback import FallbackFailedError, FallbackMemory
 from protocol import (
 	ALLOWED_HOSTS, UnsupportedUrlError, classify_error, cookie_failure, is_bot_check, is_drm_protected,
-	is_soundcloud_url, mask_soundcloud_text, soundcloud_log_label, validate_url,
+	classify_niconico_error, is_niconico_url, is_soundcloud_url, mask_soundcloud_text, soundcloud_log_label, validate_url,
 )
 from runner import BoundedRunner
 
@@ -171,6 +171,7 @@ def reset_connections(instances: list[Any]) -> None:
 ALLOWED_EXTRACTORS = (
 	r"(?i)youtube(:.*)?", r"(?i)youtubeytbe", r"(?i)bandcamp", r"(?i)bandcamp:album",
 	r"(?i)soundcloud", r"(?i)soundcloud:set",
+	r"(?i)niconico", r"(?i)niconico:playlist",
 )
 
 # SoundCloud の形式の選び方。HLS の AAC、無ければ progressive の MP3、最後に何でも。試聴 (preview) の形式は前の 2 つから外す
@@ -179,6 +180,12 @@ SOUNDCLOUD_FORMAT = (
 )
 # 選ばれた形式の format_id にこの語があれば、試聴だけの曲として断る
 SOUNDCLOUD_PREVIEW_MARK = "preview"
+# ニコニコ動画の形式の選び方。HLS の AAC、無ければ何でも
+NICONICO_FORMAT = "bestaudio[format_id^=audio-aac]/bestaudio"
+# 解決結果の availability がこれ (または未設定) なら誰でも再生できる。それ以外は有料・会員限定として断る
+PUBLIC_AVAILABILITY = "public"
+# 応答の hls_cookie に残す Cookie の名前。一覧と鍵の取得に要るのはこれだけで、他のログインの Cookie は渡さない
+NICONICO_HLS_COOKIE_NAME = "domand_bid"
 # HLS の protocol 名。期限と大きさは Rust 側が一覧から決めるため、応答では None にする
 HLS_PROTOCOLS = ("m3u8", "m3u8_native")
 
@@ -532,6 +539,23 @@ def is_soundcloud_target(url: str) -> bool:
 	return parsed.hostname is not None and is_soundcloud_url(parsed.hostname, parsed.path, parsed.query)
 
 
+def is_niconico_target(url: str) -> bool:
+	"""
+	検査済みの URL がニコニコ動画のものか返す。
+
+	Args:
+		url: validate_url を通した URL
+	Returns:
+		ニコニコ動画の動画・マイリストの URL なら True
+	Raises:
+		なし
+	Example:
+		is_niconico_target("https://www.nicovideo.jp/watch/sm9") -> True
+	"""
+	parsed = urllib.parse.urlparse(url)
+	return parsed.hostname is not None and is_niconico_url(parsed.hostname, parsed.path)
+
+
 def is_youtube_target(url: str) -> bool:
 	"""
 	検査済みの URL が YouTube のもの (ホストが ALLOWED_HOSTS) か返す。パスの形は見ない。
@@ -580,7 +604,7 @@ def stream_result(info: dict[str, Any], used_fallback: bool, length_from_list: b
 		used_fallback: 予備設定 (Cookie なしを含む) で取得したか。応答の fallback になる
 		length_from_list: HLS の長さと期限を一覧に任せるか (SoundCloud)
 	Returns:
-		RESOLVE_KEYS と filesize、expires_at、is_live、available_at、fallback を含む辞書
+		RESOLVE_KEYS と filesize、expires_at、is_live、available_at、fallback、hls_cookie (常に None) を含む辞書
 	Raises:
 		なし
 	Example:
@@ -596,6 +620,7 @@ def stream_result(info: dict[str, Any], used_fallback: bool, length_from_list: b
 	result["is_live"] = bool(info.get("is_live"))
 	result["available_at"] = selected_available_at(info)
 	result["fallback"] = used_fallback
+	result["hls_cookie"] = None
 	return result
 
 
@@ -640,6 +665,30 @@ def collect_entries(raw: Any, limit: int) -> tuple[list[dict[str, Any]], bool]:
 				item["url"] = url
 			entries.append(item)
 	return entries, False
+
+
+def niconico_hls_cookie(cookies: object) -> str | None:
+	"""
+	ニコニコ動画の形式の cookies (Set-Cookie 風の 1 つの文字列) から、domand_bid だけを取り出す。
+	- ほかの Cookie (ログインの user_session など) と属性 (Domain、Path、Expires) は捨てる
+
+	Args:
+		cookies: yt-dlp の形式の cookies の値
+	Returns:
+		"domand_bid=<値>"。文字列でない、または domand_bid が無ければ None
+	Raises:
+		なし
+	Example:
+		niconico_hls_cookie("nicosid=a; Path=/; domand_bid=b; Expires=1") -> "domand_bid=b"
+	"""
+	if not isinstance(cookies, str):
+		return None
+	prefix = f"{NICONICO_HLS_COOKIE_NAME}="
+	for part in cookies.split(";"):
+		part = part.strip()
+		if part.startswith(prefix) and len(part) > len(prefix):
+			return part
+	return None
 
 
 class PreviewOnlyError(Exception):
@@ -688,6 +737,47 @@ def raise_soundcloud_failure(error: Exception) -> NoReturn:
 	message = str(error)
 	code = "drm" if is_drm_protected(message) else classify_error(message)
 	raise SoundCloudFailedError(mask_soundcloud_text(message), code) from error
+
+
+class NiconicoFailedError(Exception):
+	"""
+	ニコニコ動画の解決・一覧の取得の失敗。応答では code のエラーコードになる。
+	- 有料・会員限定は paid、センシティブな動画は age_restricted にする (YouTube には使わない)
+
+	呼び出し例:
+		raise NiconicoFailedError("ERROR: [niconico] sm9: Premium members only", "paid")
+	"""
+
+	def __init__(self, message: str, code: str) -> None:
+		"""
+		Args:
+			message: 失敗の文言
+			code: ERROR_CODES のいずれか
+		Example:
+			NiconicoFailedError("Premium members only", "paid")
+		"""
+		super().__init__(message)
+		self.code = code
+
+
+def raise_niconico_failure(error: Exception) -> NoReturn:
+	"""
+	ニコニコ動画の取得の失敗を、分類を済ませた NiconicoFailedError にして送出する。
+
+	Args:
+		error: yt-dlp の extract_info などが送出した例外
+	Returns:
+		なし (必ず送出する)
+	Raises:
+		NiconicoFailedError: 常に
+	Example:
+		try:
+			info = instance.extract_info(url, download=False)
+		except Exception as error:
+			raise_niconico_failure(error)
+	"""
+	message = str(error)
+	raise NiconicoFailedError(message, classify_niconico_error(message)) from error
 
 
 class SoundCloudStderrLogger(StderrLogger):
@@ -741,6 +831,11 @@ class Worker:
 			self._soundcloud_base["logger"] = SoundCloudStderrLogger()
 		self._soundcloud_streams: dict[str | None, Any] = {}
 		self._soundcloud_flat: Any | None = None
+		# ニコニコ動画用の設定。YouTube の高速化の設定 (speedups) を足す前の共通の設定を写す。Cookie は残す。
+		# 予備設定での取り直しは使わない。インスタンスは最初のニコニコ動画の要求で作る (メインスレッドだけが使う)
+		self._niconico_base = dict(options)
+		self._niconico_streams: dict[str | None, Any] = {}
+		self._niconico_flat: Any | None = None
 		# format_id ごとの固定用インスタンス。同じ形式の再利用で生成コストを避ける。キーの None は既定の形式
 		self._pinned: dict[str | None, Any] = {None: self.stream}
 		# 最後に通信を伴う要求を処理した、または接続を温めた時刻 (_now の値)。放置の後に接続を張り直す判定に使う
@@ -1073,6 +1168,8 @@ class Worker:
 		validate_url(url)
 		if is_soundcloud_target(url):
 			return self._resolve_soundcloud(url, format_id)
+		if is_niconico_target(url):
+			return self._resolve_niconico(url, format_id)
 		info, used_fallback = self._extract_stream(url, format_id)
 		if info.get("entries") is not None and not info.get("url"):
 			raise ValueError("resolve に再生リストの URL が渡されました")
@@ -1138,6 +1235,75 @@ class Worker:
 			raise PreviewOnlyError("soundcloud preview only")
 		return stream_result(info, False, length_from_list=True)
 
+	def _niconico_stream(self, format_id: str | None) -> Any:
+		"""
+		ニコニコ動画の解決用インスタンスを返す。無ければ作る。メインスレッドだけが呼ぶこと。
+
+		Args:
+			format_id: 固定する形式。None なら NICONICO_FORMAT
+		Returns:
+			YoutubeDL のインスタンス (形式ごとに 1 つ)
+		Example:
+			self._niconico_stream(None).extract_info(url, download=False)
+		"""
+		key = format_id or None
+		if key not in self._niconico_streams:
+			self._niconico_streams[key] = self._yt_dlp.YoutubeDL({**self._niconico_base, "format": key or NICONICO_FORMAT})
+		return self._niconico_streams[key]
+
+	def _niconico_list(self) -> Any:
+		"""
+		ニコニコ動画の一覧用インスタンスを返す。無ければ作る。メインスレッドだけが呼ぶこと。
+
+		Returns:
+			YoutubeDL のインスタンス
+		Example:
+			self._niconico_list().extract_info(url, download=False, process=False)
+		"""
+		if self._niconico_flat is None:
+			self._niconico_flat = self._yt_dlp.YoutubeDL(
+				{**self._niconico_base, "extract_flat": "in_playlist", "noplaylist": False},
+			)
+		return self._niconico_flat
+
+	def _resolve_niconico(self, url: str, format_id: str | None) -> dict[str, Any]:
+		"""
+		ニコニコ動画の 1 本を解決する。予備設定での取り直しは使わず、1 回だけ取得する。
+		- availability が PUBLIC_AVAILABILITY でも未設定でもなければ paid。取得の失敗は NiconicoFailedError にする
+			(有料・会員限定は paid、センシティブは age_restricted、他は文言の分類)
+		- HLS の filesize と expires_at は None にする。hls_cookie には domand_bid だけを入れる (ほかの Cookie は応答に出さない)
+		- http_headers の Cookie は取り除く
+
+		Args:
+			url: 検査済みのニコニコ動画の動画の URL
+			format_id: 固定する形式。None なら NICONICO_FORMAT
+		Returns:
+			resolve と同じ形の辞書 (fallback は常に False)
+		Raises:
+			NiconicoFailedError: 解決できない場合 (有料、domand_bid が無い場合を含む)
+			ValueError: 結果が再生リストで url を持たない場合
+		Example:
+			self._resolve_niconico("https://www.nicovideo.jp/watch/sm9", None)["hls_cookie"] -> "domand_bid=..."
+		"""
+		try:
+			info = self._niconico_stream(format_id).extract_info(url, download=False)
+		except Exception as error:
+			raise_niconico_failure(error)
+		if info.get("entries") is not None and not info.get("url"):
+			raise ValueError("resolve に再生リストの URL が渡されました")
+		availability = info.get("availability")
+		if availability is not None and availability != PUBLIC_AVAILABILITY:
+			raise NiconicoFailedError("niconico: paid or members only", "paid")
+		hls_cookie = niconico_hls_cookie(info.get("cookies"))
+		if hls_cookie is None:
+			raise NiconicoFailedError("niconico: playback cookie is missing", "internal")
+		result = stream_result(info, False, length_from_list=True)
+		result["hls_cookie"] = hls_cookie
+		headers = result.get("http_headers")
+		if isinstance(headers, dict):
+			result["http_headers"] = {key: value for key, value in headers.items() if str(key).lower() != "cookie"}
+		return result
+
 	def flat_playlist(self, url: str, limit: int) -> dict[str, Any]:
 		"""
 		プレイリストの ID 一覧を返す。
@@ -1150,6 +1316,7 @@ class Worker:
 		Raises:
 			yt_dlp.utils.DownloadError: 取得できない場合 (YouTube)
 			SoundCloudFailedError: SoundCloud の一覧を取得できない場合 (DRM 保護を含む)
+			NiconicoFailedError: ニコニコ動画のマイリストを取得できない場合
 			UnsupportedUrlError: URL が YouTube のものでない場合
 		Example:
 			worker.flat_playlist("https://www.youtube.com/playlist?list=PL...", 100)["entries"]
@@ -1160,6 +1327,11 @@ class Worker:
 				return self._extract_list(url, limit, self._soundcloud_list())
 			except Exception as error:
 				raise_soundcloud_failure(error)
+		if is_niconico_target(url):
+			try:
+				return self._extract_list(url, limit, self._niconico_list())
+			except Exception as error:
+				raise_niconico_failure(error)
 		return self._extract_list(self._mix_watch_url(url), limit)
 
 	def _mix_watch_url(self, url: str) -> str:
@@ -1326,8 +1498,10 @@ class Worker:
 			reset_connections(self._main_instances())
 		"""
 		soundcloud_flat = [] if self._soundcloud_flat is None else [self._soundcloud_flat]
+		niconico_flat = [] if self._niconico_flat is None else [self._niconico_flat]
 		return [
 			*self._pinned.values(), self.flat, self.searcher, *self._soundcloud_streams.values(), *soundcloud_flat,
+			*self._niconico_streams.values(), *niconico_flat,
 		]
 
 	def after_response(self) -> None:
@@ -1418,7 +1592,7 @@ def error_response(request_id: Any, error: Exception) -> dict[str, Any]:
 		code = "unsupported_url"
 	elif isinstance(error, PreviewOnlyError):
 		code = "preview"
-	elif isinstance(error, SoundCloudFailedError):
+	elif isinstance(error, (SoundCloudFailedError, NiconicoFailedError)):
 		code = error.code
 	elif isinstance(error, FallbackFailedError):
 		code = classify_error(str(error.first))

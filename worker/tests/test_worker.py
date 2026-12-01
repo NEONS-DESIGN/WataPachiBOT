@@ -451,7 +451,7 @@ def test_allowed_extractors_fullmatch_youtube_family():
 	allowed = ["youtube", "youtube:search", "youtube:tab", "youtube:playlist", "YoutubeYtBe", "youtube:music:search_url"]
 	for name in allowed:
 		assert any(re.fullmatch(p, name) for p in ALLOWED_EXTRACTORS), name
-	for name in ["Generic", "generic", "niconico", "vimeo"]:
+	for name in ["Generic", "generic", "vimeo", "twitch"]:
 		assert not any(re.fullmatch(p, name) for p in ALLOWED_EXTRACTORS), name
 
 
@@ -1353,3 +1353,194 @@ def test_search_uses_cookieless_searcher_that_skips_ytcfg(monkeypatch, deno_on_p
 	assert list_params["cookiesfrombrowser"] == ("firefox",)
 	assert "extractor_args" not in list_params
 	assert worker.searcher in worker._main_instances()
+
+
+NICONICO_VIDEO_URL = "https://www.nicovideo.jp/watch/sm9"
+NICONICO_MYLIST_URL = "https://www.nicovideo.jp/mylist/12345"
+NICONICO_COOKIE_TEXT = "nicosid=a; Domain=.nicovideo.jp; Path=/; user_session=s; domand_bid=b; Expires=1"
+NICONICO_INFO = {
+	"id": "sm9", "title": "t", "url": "https://delivery.domand.nicovideo.jp/x/playlist.m3u8?s=1",
+	"format_id": "audio-aac-192kbps", "protocol": "m3u8_native", "ext": "m4a", "filesize": 123,
+	"webpage_url": NICONICO_VIDEO_URL, "availability": "public", "cookies": NICONICO_COOKIE_TEXT,
+	"http_headers": {"User-Agent": "ua"},
+}
+
+
+def test_niconico_validate_url() -> None:
+	"""動画とマイリストの正規化した形は通り、他の形は unsupported_url になる"""
+	assert validate_url(NICONICO_VIDEO_URL) == NICONICO_VIDEO_URL
+	assert validate_url(NICONICO_MYLIST_URL) == NICONICO_MYLIST_URL
+	assert validate_url("https://www.nicovideo.jp/watch/so123") and validate_url("https://www.nicovideo.jp/watch/nm1")
+	for url in (
+		"https://www.nicovideo.jp/series/1",
+		"https://www.nicovideo.jp/user/1",
+		"https://www.nicovideo.jp:8443/watch/sm9",
+		"https://user:pw@www.nicovideo.jp/watch/sm9",
+		"https://www.nicovideo.jp/watch/sm9?ref=x",
+		"https://www.nicovideo.jp/watch/1234",
+		"https://nico.ms/sm9",
+		"https://sp.nicovideo.jp/watch/sm9",
+		"https://evilnicovideo.jp/watch/sm9",
+	):
+		with pytest.raises(UnsupportedUrlError):
+			validate_url(url)
+
+
+def test_is_niconico_url_and_paid_restriction() -> None:
+	"""is_niconico_url は正規化した形だけを通し、is_paid_restriction は 3 つの文言だけに当たる"""
+	from protocol import is_niconico_url, is_paid_restriction
+
+	assert is_niconico_url("www.nicovideo.jp", "/watch/sm9")
+	assert not is_niconico_url("nicovideo.jp", "/watch/sm9")
+	assert is_paid_restriction("ERROR: [niconico] sm9: Premium members only")
+	assert is_paid_restriction("PPV video, payment information required")
+	assert is_paid_restriction("Channel members only")
+	assert not is_paid_restriction("Sensitive content, login required")
+	assert classify_error("ERROR: [niconico] sm9: Premium members only") != "paid"
+
+
+def niconico_worker(monkeypatch: pytest.MonkeyPatch, results: dict[str, Any], cookies: str | None = "firefox") -> tuple[Any, list[dict[str, Any]]]:
+	"""
+	ニコニコ動画の試験用の Worker を作る (soundcloud_worker と同じ差し替え)。
+
+	Args:
+		monkeypatch: pytest の monkeypatch
+		results: URL と extract_info の戻り値 (または送出する例外) の対応
+		cookies: Worker に渡す Cookie の指定
+	Returns:
+		(Worker、呼び出しの記録の一覧)
+	Example:
+		worker, calls = niconico_worker(monkeypatch, {NICONICO_VIDEO_URL: NICONICO_INFO})
+	"""
+	return soundcloud_worker(monkeypatch, results, cookies)
+
+
+def test_niconico_uses_youtube_cookie_option(monkeypatch, deno_on_path) -> None:
+	"""ニコニコ動画の設定は YouTube と同じ Cookie の指定を持ち、speedups の項目を持たず、予備設定で取り直さない"""
+	import worker as worker_module
+	from conftest import FakeDownloadError
+
+	worker, calls = niconico_worker(monkeypatch, {NICONICO_VIDEO_URL: FakeDownloadError("ERROR: [niconico] sm9: HTTP Error 404")})
+	with pytest.raises(worker_module.NiconicoFailedError):
+		worker.resolve(NICONICO_VIDEO_URL, None)
+	assert len(calls) == 1
+	params = calls[0]["params"]
+	assert params["cookiesfrombrowser"] == worker._stream_base["cookiesfrombrowser"] == ("firefox",)
+	assert "extractor_args" not in params
+	assert "impersonate" not in params
+
+
+def test_niconico_format_selection(monkeypatch, deno_on_path) -> None:
+	"""渡す format は NICONICO_FORMAT。format_id の固定はその形式になる"""
+	from worker import NICONICO_FORMAT
+
+	worker, calls = niconico_worker(monkeypatch, {NICONICO_VIDEO_URL: NICONICO_INFO})
+	worker.resolve(NICONICO_VIDEO_URL, None)
+	worker.resolve(NICONICO_VIDEO_URL, "audio-aac-64kbps")
+	assert [call["params"]["format"] for call in calls] == [NICONICO_FORMAT, "audio-aac-64kbps"]
+	assert NICONICO_FORMAT == "bestaudio[format_id^=audio-aac]/bestaudio"
+
+
+def test_niconico_paid_by_availability(monkeypatch, deno_on_path) -> None:
+	"""availability が public 以外なら paid、public と None なら成功する"""
+	import worker as worker_module
+
+	for availability in ("premium_only", "subscriber_only", "needs_auth"):
+		worker, _ = niconico_worker(monkeypatch, {NICONICO_VIDEO_URL: {**NICONICO_INFO, "availability": availability}})
+		with pytest.raises(worker_module.NiconicoFailedError) as raised:
+			worker.resolve(NICONICO_VIDEO_URL, None)
+		assert worker_module.error_response(1, raised.value)["error"]["code"] == "paid"
+	for availability in ("public", None):
+		worker, _ = niconico_worker(monkeypatch, {NICONICO_VIDEO_URL: {**NICONICO_INFO, "availability": availability}})
+		assert worker.resolve(NICONICO_VIDEO_URL, None)["id"] == "sm9"
+
+
+def test_niconico_paid_by_login_message(monkeypatch, deno_on_path) -> None:
+	"""ログインを求める失敗は、有料の 3 つの文言が paid、センシティブの 2 つの文言が age_restricted になる"""
+	import worker as worker_module
+	from conftest import FakeDownloadError
+
+	for message, code in (
+		("ERROR: [niconico] sm9: Premium members only", "paid"),
+		("ERROR: [niconico] sm9: PPV video, payment information required", "paid"),
+		("ERROR: [niconico] sm9: Channel members only", "paid"),
+		("ERROR: [niconico] sm9: Sensitive content, login required", "age_restricted"),
+		("ERROR: [niconico] sm9: Sensitive content, adjust display settings to watch", "age_restricted"),
+		("ERROR: [niconico] sm9: HTTP Error 404: Not Found", "not_found"),
+	):
+		worker, calls = niconico_worker(monkeypatch, {NICONICO_VIDEO_URL: FakeDownloadError(message)})
+		with pytest.raises(worker_module.NiconicoFailedError) as raised:
+			worker.resolve(NICONICO_VIDEO_URL, None)
+		assert worker_module.error_response(1, raised.value)["error"]["code"] == code, message
+		assert len(calls) == 1
+
+
+def test_niconico_hls_cookie_only_domand_bid(monkeypatch, deno_on_path) -> None:
+	"""hls_cookie は domand_bid だけ。無ければ internal。http_headers に Cookie を入れない"""
+	import worker as worker_module
+
+	worker, _ = niconico_worker(monkeypatch, {NICONICO_VIDEO_URL: {
+		**NICONICO_INFO, "http_headers": {"User-Agent": "ua", "Cookie": "user_session=s"},
+	}})
+	result = worker.resolve(NICONICO_VIDEO_URL, None)
+	assert result["hls_cookie"] == "domand_bid=b"
+	assert "Cookie" not in {key.title() for key in result["http_headers"]}
+	assert "user_session" not in json.dumps(result)
+
+	worker, _ = niconico_worker(monkeypatch, {NICONICO_VIDEO_URL: {**NICONICO_INFO, "cookies": "nicosid=a; Path=/"}})
+	with pytest.raises(worker_module.NiconicoFailedError) as raised:
+		worker.resolve(NICONICO_VIDEO_URL, None)
+	assert worker_module.error_response(1, raised.value)["error"]["code"] == "internal"
+
+
+def test_niconico_response_hls_fields(monkeypatch, deno_on_path) -> None:
+	"""HLS の応答は protocol が m3u8_native で、filesize と expires_at が None、fallback は False"""
+	worker, _ = niconico_worker(monkeypatch, {NICONICO_VIDEO_URL: NICONICO_INFO})
+	result = worker.resolve(NICONICO_VIDEO_URL, None)
+	assert result["protocol"] == "m3u8_native"
+	assert result["filesize"] is None
+	assert result["expires_at"] is None
+	assert result["fallback"] is False
+
+
+def test_niconico_mylist_entries_keep_unavailable(monkeypatch, deno_on_path) -> None:
+	"""マイリストの一覧の要素は、有料や削除済みの動画も含めてすべて url を持って返る"""
+	entries = [
+		{"id": f"sm{n}", "url": f"https://www.nicovideo.jp/watch/sm{n}", "title": f"t{n}", "duration": None, "availability": a}
+		for n, a in ((1, "public"), (2, "premium_only"), (3, None))
+	]
+	worker, calls = niconico_worker(monkeypatch, {NICONICO_MYLIST_URL: {"_type": "playlist", "title": "M", "entries": entries}})
+	result = worker.flat_playlist(NICONICO_MYLIST_URL, 10)
+	assert [entry["url"] for entry in result["entries"]] == [f"https://www.nicovideo.jp/watch/sm{n}" for n in (1, 2, 3)]
+	assert calls[0]["params"]["extract_flat"] == "in_playlist"
+	assert calls[0]["params"]["cookiesfrombrowser"] == ("firefox",)
+
+
+def test_allowed_extractors_fullmatch_niconico() -> None:
+	"""ニコニコ動画の動画とマイリストの抽出器だけを通す"""
+	import re
+
+	from worker import ALLOWED_EXTRACTORS
+
+	for name in ("Niconico", "niconico:playlist"):
+		assert any(re.fullmatch(p, name) for p in ALLOWED_EXTRACTORS), name
+	for name in ("niconico:series", "niconico:user", "NiconicoLive"):
+		assert not any(re.fullmatch(p, name) for p in ALLOWED_EXTRACTORS), name
+
+
+def test_youtube_response_has_no_hls_cookie(monkeypatch, deno_on_path) -> None:
+	"""YouTube の解決の応答の hls_cookie は None"""
+	worker, _ = niconico_worker(monkeypatch, {"https://www.youtube.com/watch?v=jNQXAC9IVRw": {
+		"id": "jNQXAC9IVRw", "title": "t", "url": "https://x.invalid/a?expire=9", "format_id": "251",
+	}})
+	assert worker.resolve("https://www.youtube.com/watch?v=jNQXAC9IVRw", None)["hls_cookie"] is None
+
+
+def test_niconico_logs_no_cookie(monkeypatch, deno_on_path, capsys) -> None:
+	"""解決の間にワーカーが標準エラーへ出すログに、domand_bid の値が出ない"""
+	worker, _ = niconico_worker(monkeypatch, {NICONICO_VIDEO_URL: NICONICO_INFO})
+	result = worker.resolve(NICONICO_VIDEO_URL, None)
+	assert result["hls_cookie"] == "domand_bid=b"
+	worker.handle({"id": 1, "op": "resolve", "url": NICONICO_VIDEO_URL})
+	err = capsys.readouterr().err
+	assert "domand_bid" not in err

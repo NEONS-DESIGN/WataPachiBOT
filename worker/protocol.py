@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 OPS: tuple[str, ...] = ("resolve", "flat_playlist", "search", "ping")
 
 # エラーコード。protocol.json の error_codes と同じ順序にする
-ERROR_CODES: tuple[str, ...] = ("not_found", "private", "geo_blocked", "age_restricted", "rate_limited", "unsupported_url", "internal", "preview", "drm")
+ERROR_CODES: tuple[str, ...] = ("not_found", "private", "geo_blocked", "age_restricted", "rate_limited", "unsupported_url", "internal", "preview", "drm", "paid")
 
 # ボット判定 ("Sign in to confirm you're not a bot") の文言。rate_limited の規則の一部で、
 # 予備設定 (TLS 偽装) で取り直すかの判定 (is_bot_check) にも使う
@@ -75,6 +75,50 @@ def is_drm_protected(message: str) -> bool:
 		is_drm_protected("ERROR: [soundcloud] 1: This video is DRM protected") -> True
 	"""
 	return re.search(DRM_PATTERN, message.lower()) is not None
+
+
+# ニコニコ動画の有料・会員限定の失敗の文言。ニコニコ動画の解決と一覧の失敗にだけ当てる (ERROR_PATTERNS には入れない)
+# - yt-dlp がログインを求める失敗として出す、プレミアム会員限定・有料 (PPV)・チャンネル会員限定の文言
+PAID_PATTERN = r"premium members only|ppv video, payment information required|channel members only"
+# ニコニコ動画のセンシティブな動画の文言。ログインが要る、または表示の設定が要るときに出る (age_restricted にする)
+SENSITIVE_PATTERN = r"sensitive content"
+
+
+def is_paid_restriction(message: str) -> bool:
+	"""
+	例外メッセージが有料・会員限定の失敗か。ニコニコ動画の解決と一覧の失敗の判定にだけ使う。
+
+	Args:
+		message: yt-dlp の例外メッセージ
+	Returns:
+		PAID_PATTERN のどれかを含むなら True
+	Raises:
+		なし
+	Example:
+		is_paid_restriction("ERROR: [niconico] sm1: Premium members only") -> True
+	"""
+	return re.search(PAID_PATTERN, message.lower()) is not None
+
+
+def classify_niconico_error(message: str) -> str:
+	"""
+	ニコニコ動画の取得の失敗をエラーコードへ分類する。
+	- 有料・会員限定は paid、センシティブな動画は age_restricted、それ以外は classify_error
+
+	Args:
+		message: yt-dlp の例外メッセージ
+	Returns:
+		ERROR_CODES のいずれか
+	Raises:
+		なし
+	Example:
+		classify_niconico_error("ERROR: [niconico] sm1: Sensitive content, login required") -> "age_restricted"
+	"""
+	if is_paid_restriction(message):
+		return "paid"
+	if re.search(SENSITIVE_PATTERN, message.lower()):
+		return "age_restricted"
+	return classify_error(message)
 
 
 def is_bot_check(message: str) -> bool:
@@ -169,6 +213,12 @@ SOUNDCLOUD_MASK = "***"
 SOUNDCLOUD_TOKEN_IN_TEXT = re.compile(rf"/{SOUNDCLOUD_TOKEN_PATTERN}")
 SOUNDCLOUD_SECRET_QUERY_IN_TEXT = re.compile(r"secret_token=[^&\s]+")
 
+# ニコニコ動画のページのホスト (完全一致)。ボットが送るのは正規化した形だけ
+NICONICO_HOST = "www.nicovideo.jp"
+# 動画 (sm・so・nm + 数字) とマイリスト (数字) の正規化した形のパス
+NICONICO_VIDEO_PATH = re.compile(r"/watch/(?:sm|so|nm)[0-9]+")
+NICONICO_MYLIST_PATH = re.compile(r"/mylist/[0-9]+")
+
 # 受け付ける URL のスキーム
 ALLOWED_SCHEMES: frozenset[str] = frozenset(("http", "https"))
 
@@ -179,7 +229,7 @@ class UnsupportedUrlError(ValueError):
 
 def validate_url(url: object) -> str:
 	"""
-	URL が YouTube、Bandcamp の曲・アルバム、SoundCloud の曲・プレイリストのものか検査する。SSRF の防止が目的 (URL は利用者の入力で、ワーカーは Cookie を持つ)。
+	URL が YouTube、Bandcamp の曲・アルバム、SoundCloud の曲・プレイリスト、ニコニコ動画の動画・マイリストのものか検査する。SSRF の防止が目的 (URL は利用者の入力で、ワーカーは Cookie を持つ)。
 
 	Args:
 		url: 要求に入っていた URL
@@ -204,6 +254,8 @@ def validate_url(url: object) -> str:
 	if port is not None or host is None:
 		raise UnsupportedUrlError("unsupported url")
 	if host in ALLOWED_HOSTS or is_bandcamp_page(host, parsed.path) or is_soundcloud_url(host, parsed.path, parsed.query):
+		return url
+	if not parsed.query and is_niconico_url(host, parsed.path):
 		return url
 	raise UnsupportedUrlError("unsupported url")
 
@@ -294,3 +346,23 @@ def soundcloud_log_label(url: str) -> str:
 	"""
 	parsed = urlparse(url)
 	return mask_soundcloud_text(parsed._replace(query="", fragment="").geturl())
+
+
+def is_niconico_url(host: str, path: str) -> bool:
+	"""
+	ニコニコ動画の動画またはマイリストの、正規化した URL か判定する。
+	- ホストは www.nicovideo.jp。パスは /watch/(sm|so|nm)<数字> か /mylist/<数字> だけ
+
+	Args:
+		host: URL のホスト (urlparse の hostname。小文字)
+		path: URL のパス
+	Returns:
+		ニコニコ動画の動画かマイリストなら True
+	Raises:
+		なし
+	Example:
+		is_niconico_url("www.nicovideo.jp", "/watch/sm9") -> True
+	"""
+	if host != NICONICO_HOST:
+		return False
+	return NICONICO_VIDEO_PATH.fullmatch(path) is not None or NICONICO_MYLIST_PATH.fullmatch(path) is not None
