@@ -48,6 +48,15 @@ fn default_skip_streak_reset() -> u64 {
 	DEFAULT_SKIP_STREAK_RESET_SECS
 }
 
+/// `playback.linger_secs` の省略時の値 (秒)。
+/// 続けて `?p` されたときに、Discord への接続 (本番で 0.5〜1 秒) を省けるようにする
+pub const DEFAULT_LINGER_SECS: u64 = 30;
+
+/// `playback.linger_secs` の省略時の値を返す (serde の既定値)。
+fn default_linger() -> u64 {
+	DEFAULT_LINGER_SECS
+}
+
 /// `voice.access_check_timeout_secs` の省略時の値 (秒)。
 pub const DEFAULT_ACCESS_CHECK_TIMEOUT_SECS: u64 = 3;
 
@@ -699,6 +708,11 @@ pub struct PlaybackConfig {
 	/// 省略時は `DEFAULT_SKIP_STREAK_RESET_SECS` (この項目より前に作った `config.toml` を読めるようにする)
 	#[serde(default = "default_skip_streak_reset")]
 	pub skip_streak_reset_secs: u64,
+	/// キューを流し終えた後に、退出せずボイスチャンネルに残る秒数。0 ならすぐ退出する。
+	/// 残っている間の `?p` は接続を省いてすぐ解決と再生に進む。聞き手が居なくなったら待たずに退出する。
+	/// 省略時は `DEFAULT_LINGER_SECS` (この項目より前に作った `config.toml` を読めるようにする)
+	#[serde(default = "default_linger")]
+	pub linger_secs: u64,
 	/// PipeInput が yt-dlp の `-f` に渡す形式の指定。
 	pub pipe_format: String,
 }
@@ -1045,6 +1059,7 @@ impl Config {
 			1,
 			"playback.skip_streak_reset_secs",
 		)?;
+		check_secs(p.linger_secs, 0, "playback.linger_secs")?;
 
 		let h = &self.health;
 		check_secs(h.check_interval_secs, 1, "health.check_interval_secs")?;
@@ -1081,6 +1096,15 @@ impl Config {
 				connect.as_secs_f64(),
 				OUTER_MARGIN.as_secs()
 			),
+		)?;
+
+		// 検索と解決のキャッシュは track_meta と結合して引くため、track_meta が先に消えると
+		// 検索のキャッシュが残っていても当たらず、毎回ワーカーで検索し直す
+		let cache = &self.cache;
+		check(
+			cache.track_days >= 1 && cache.track_days >= cache.search_days,
+			"cache.track_days",
+			"1 以上で、cache.search_days 以上",
 		)?;
 
 		let db = &self.db;

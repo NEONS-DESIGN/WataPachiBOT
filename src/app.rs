@@ -104,6 +104,10 @@ pub const DB_STAGE_RESERVE: Duration = Duration::from_secs(5);
 /// コンソールの窓を閉じたときの終了全体の上限。Windows は `CTRL_CLOSE_EVENT` の約 5 秒後に
 /// プロセスを強制終了するため、それより短く取り、アクターと DB の段を間に合わせる。
 const CONSOLE_CLOSE_BUDGET: Duration = Duration::from_secs(4);
+/// 音声の取得 (googlevideo、SoundCloud、ニコニコ動画) の接続 (TCP と TLS) の上限。
+/// 要求ごとの上限 (`playback.chunk_fetch_timeout_secs` など) より短くし、つながらない接続で 1 回の試行を使い切らないようにする。
+/// ふつうは 0.1 秒もかからない
+const MEDIA_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Songbird のミキサースレッド 1 本に載せる通話の数。
 /// - ミキサーは再生中の入力を同期で読み、チャンク入力の取得が止まると読みもその場で止まる
@@ -185,7 +189,7 @@ pub struct RunningParts {
 enum StopReason {
 	/// Ctrl+C を受けた
 	Signal,
-	/// コンソールの窓が閉じられた (`CTRL_CLOSE_EVENT`)
+	/// コンソールの窓が閉じられた (`CTRL_CLOSE_EVENT`)、またはログオフ・OS の終了の通知 (`CTRL_LOGOFF_EVENT`・`CTRL_SHUTDOWN_EVENT`) を受けた
 	ConsoleClosed,
 	/// サービス制御マネージャーから停止か OS の終了の合図を受けた
 	ServiceStop,
@@ -458,6 +462,7 @@ async fn connect(
 	// チャンクの取得と全長の取得で 1 つを共有し、googlevideo への TLS 接続を使い回す。
 	// 上限は要求ごとに付ける。Client::new は TLS の初期化の失敗で panic するため builder で作る
 	let media_http = reqwest::Client::builder()
+		.connect_timeout(MEDIA_CONNECT_TIMEOUT)
 		.build()
 		.context("動画の取得に使う HTTP クライアントを作れません")?;
 	let length = HttpStreamLength::new(
@@ -468,6 +473,7 @@ async fn connect(
 	// 転送はたどらない (許可の外のホストへ要求を送らないため)。上限は要求ごとに付ける
 	let hls_http = reqwest::Client::builder()
 		.redirect(reqwest::redirect::Policy::none())
+		.connect_timeout(MEDIA_CONNECT_TIMEOUT)
 		.build()
 		.context("SoundCloud とニコニコ動画の取得に使う HTTP クライアントを作れません")?;
 	let cached = Arc::new(CachedResolver::new(
@@ -770,11 +776,13 @@ async fn wait_for_service_stop(
 	}
 }
 
-/// Ctrl+C、コンソールの窓を閉じる操作、Shard の受信ループの終わりのどれかを待つ。
+/// Ctrl+C、コンソールの終わりの通知 (窓を閉じる・ログオフ・OS の終了)、Shard の受信ループの終わりのどれかを待つ。
 ///
-/// - Ctrl+C か窓を閉じる操作を待てない (登録に失敗した) ときはエラーのログを残し、残りだけを待つ
-/// - 窓を閉じる操作 (`CTRL_CLOSE_EVENT`) を受けた後、Windows は約 5 秒でプロセスを強制終了する。
+/// - 通知を待てない (登録に失敗した) ときはエラーのログを残し、残りだけを待つ
+/// - 窓を閉じる操作 (`CTRL_CLOSE_EVENT`) とログオフ・OS の終了 (`CTRL_LOGOFF_EVENT`・`CTRL_SHUTDOWN_EVENT`) を
+///   受けた後、Windows は数秒でプロセスを強制終了する。どれも短い期限で終了する (`StopReason::ConsoleClosed`)。
 ///   tokio は通知の後に通知のスレッドを止めて戻さないため、その間は終了処理を進められる
+/// - OS の終了とログオフの通知は、コンソールの窓を持つ対話のプロセスには届かないことがある (届けば位置を保存して終わる)
 ///
 /// # 引数
 /// - `shard_task`: Shard の受信ループ。終わった場合は以後 poll しないこと
@@ -786,24 +794,31 @@ async fn wait_for_service_stop(
 /// `let reason = wait_for_console_stop(&mut shard_task).await;`
 async fn wait_for_console_stop(shard_task: &mut JoinHandle<ShardExit>) -> StopReason {
 	let mut signal_available = true;
-	let mut console_close = match tokio::signal::windows::ctrl_close() {
-		Ok(listener) => Some(listener),
-		Err(error) => {
-			tracing::error!(%error, "コンソールの窓を閉じる操作を待てません");
-			None
-		}
-	};
+	let (end_tx, mut end_rx) = tokio::sync::mpsc::unbounded_channel();
+	watch_console_end(
+		tokio::signal::windows::ctrl_close(),
+		"コンソールの窓が閉じられました",
+		end_tx.clone(),
+	);
+	watch_console_end(
+		tokio::signal::windows::ctrl_logoff(),
+		"ログオフの通知を受けました",
+		end_tx.clone(),
+	);
+	watch_console_end(
+		tokio::signal::windows::ctrl_shutdown(),
+		"OS の終了の通知を受けました",
+		end_tx,
+	);
+	let mut end_available = true;
 	loop {
 		tokio::select! {
-			closed = recv_console_close(&mut console_close), if console_close.is_some() => match closed {
-				Some(()) => {
-					tracing::info!("コンソールの窓が閉じられました。短い期限で終了します");
+			ended = end_rx.recv(), if end_available => match ended {
+				Some(label) => {
+					tracing::info!("{label}。短い期限で終了します");
 					return StopReason::ConsoleClosed;
 				}
-				None => {
-					tracing::error!("コンソールの窓を閉じる操作の通知が止まりました");
-					console_close = None;
-				}
+				None => end_available = false,
 			},
 			signal = tokio::signal::ctrl_c(), if signal_available => match signal {
 				Ok(()) => {
@@ -820,23 +835,63 @@ async fn wait_for_console_stop(shard_task: &mut JoinHandle<ShardExit>) -> StopRe
 	}
 }
 
-/// コンソールの窓を閉じる操作を 1 回待つ。
+/// コンソールの終わりの通知 (窓を閉じる・ログオフ・OS の終了) の受け口。tokio の種類ごとの受け口をまとめて扱う。
+trait ConsoleEndSignal: Send + 'static {
+	/// 通知を 1 回待つ。通知が止まったら None。
+	fn recv_end(&mut self) -> impl Future<Output = Option<()>> + Send;
+}
+
+impl ConsoleEndSignal for tokio::signal::windows::CtrlClose {
+	fn recv_end(&mut self) -> impl Future<Output = Option<()>> + Send {
+		self.recv()
+	}
+}
+
+impl ConsoleEndSignal for tokio::signal::windows::CtrlLogoff {
+	fn recv_end(&mut self) -> impl Future<Output = Option<()>> + Send {
+		self.recv()
+	}
+}
+
+impl ConsoleEndSignal for tokio::signal::windows::CtrlShutdown {
+	fn recv_end(&mut self) -> impl Future<Output = Option<()>> + Send {
+		self.recv()
+	}
+}
+
+/// コンソールの終わりの通知を別タスクで 1 回待ち、受けたら `label` を送る。
+///
+/// - 登録に失敗した、または通知が止まったら、エラーのログを残して何も送らない
+/// - すべての受け口が送らずに終わると、受け側の `recv` は None を返す
 ///
 /// # 引数
-/// - `listener`: 登録した受け口。None なら永遠に待つ (`select!` の枝は条件で止める)
-///
-/// # 戻り値
-/// 受けたら Some(())、通知が止まったら None
+/// - `registered`: tokio の登録の結果 (`ctrl_close()` など)
+/// - `label`: 受けたときのログの文言
+/// - `tx`: 受けたことを知らせる送信口
 ///
 /// # 例
-/// `recv_console_close(&mut console_close).await`
-async fn recv_console_close(
-	listener: &mut Option<tokio::signal::windows::CtrlClose>,
-) -> Option<()> {
-	match listener {
-		Some(listener) => listener.recv().await,
-		None => std::future::pending().await,
-	}
+/// `watch_console_end(tokio::signal::windows::ctrl_close(), "コンソールの窓が閉じられました", tx);`
+fn watch_console_end<S: ConsoleEndSignal>(
+	registered: std::io::Result<S>,
+	label: &'static str,
+	tx: tokio::sync::mpsc::UnboundedSender<&'static str>,
+) {
+	let mut signal = match registered {
+		Ok(signal) => signal,
+		Err(error) => {
+			tracing::error!(%error, label, "コンソールの終わりの通知を待てません");
+			return;
+		}
+	};
+	tokio::spawn(async move {
+		match signal.recv_end().await {
+			// 待つ側が終わっていれば、終了は別のきっかけで進んでいる
+			Some(()) => {
+				let _ = tx.send(label);
+			}
+			None => tracing::error!(label, "コンソールの終わりの通知が止まりました"),
+		}
+	});
 }
 
 /// 終了の各段を、全体で `shutdown.timeout_secs` の期限の中で順に行う。

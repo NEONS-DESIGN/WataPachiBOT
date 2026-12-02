@@ -159,6 +159,10 @@ impl GuildActor {
 	/// if !self.in_bot_channel(context.voice_channel) { ... }
 	/// ```
 	fn in_bot_channel(&self, invoker: Option<ChannelId>) -> bool {
+		// キューを流し終えて待っている間は Idle と同じに扱う (別のチャンネルからの ?p で入り直せるようにする)
+		if self.linger.is_some() {
+			return true;
+		}
 		match (self.state, self.channels) {
 			(PlayerState::Idle, _) | (_, None) => true,
 			(_, Some(channels)) => invoker == Some(channels.voice),
@@ -697,6 +701,7 @@ impl GuildActor {
 	/// - 1 人以上に戻ったら取り消す
 	/// - 0 人から 1 人以上に戻ったとき、健全性を判定している (曲の開始を受けた後) なら、猶予を取り直す
 	/// - Idle では何もしない (猶予の取り直しは除く)
+	/// - キューを流し終えて待っている間に 0 人になったら、待たずに知らせずに退出する
 	///
 	/// # 引数
 	/// - `listeners`: Bot 以外の聞き手の人数
@@ -720,6 +725,9 @@ impl GuildActor {
 					"聞き手が戻ったため自動退出を取り消します"
 				);
 			}
+			return;
+		}
+		if self.leave_if_lingering().await {
 			return;
 		}
 		if self.state == PlayerState::Idle || self.alone.is_some() {

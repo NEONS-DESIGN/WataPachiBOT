@@ -192,4 +192,32 @@ impl GuildActor {
 			}
 		}
 	}
+
+	/// キューの先頭の並びから外れた曲の先読みの解決を止める。
+	///
+	/// - 先行の解決 (接続を待つ間の、すぐ再生する曲の解決) は同じ種類の処理だが、止めない
+	/// - 今の曲になった曲 (`?skip` で先読み中の曲が今の曲になった) も止めない。今の曲は先読みの結果が届けば
+	///   その結果で始まる (`on_prefetched`)。止めると、今の曲の解決がワーカーの待ち行列の後ろから始まり直す
+	/// - 止めた処理の結果は届かない (`on_task_joined` は取り消しを無視する)。ワーカーの待ち行列からも外れる
+	///
+	/// # 引数
+	/// - `stale`: 並びから外れた曲
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// if let Some(key) = plan.abandoned { self.abort_prefetch(&key); }
+	/// ```
+	pub(super) fn abort_prefetch(&mut self, stale: &TrackKey) {
+		let current = self.current.as_ref().map(|current| &current.item.key);
+		if self.prefetch.is_early(stale) || current == Some(stale) {
+			return;
+		}
+		for (kind, handle) in self.task_kinds.values() {
+			if let TaskKind::Prefetch { key, .. } = kind {
+				if key == stale {
+					handle.abort();
+				}
+			}
+		}
+	}
 }

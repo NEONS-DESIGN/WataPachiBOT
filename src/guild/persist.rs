@@ -311,12 +311,8 @@ impl GuildActor {
 			current.restored = true;
 		}
 		self.state = PlayerState::Preparing;
-		if let Some(stream) = self.prefetch.take_stream(&key) {
+		if let Some(stream) = self.take_stream_or_resolve(key) {
 			self.play_resolved(stream).await;
-			return;
-		}
-		if !self.prefetch.is_early(&key) {
-			self.spawn_resolve(key);
 		}
 	}
 

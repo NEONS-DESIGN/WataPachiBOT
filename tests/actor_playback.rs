@@ -21,7 +21,7 @@ use actor_env::*;
 use fake_audio::{AudioCall, AudioOp, FakeAudio};
 use fake_notifier::Logged::{Edited, Sent};
 use hls_server::{HlsServer, TEST_HOST};
-use watapachi_bot::audio::backend::{AudioError, AudioEvent, DisconnectKind, PlayRequest};
+use watapachi_bot::audio::backend::{AudioError, AudioEvent, DisconnectKind, PlayRequest, TrackId};
 use watapachi_bot::audio::hls::{build_index, HlsIndex};
 use watapachi_bot::config::{HlsSourceConfig, SoundCloudConfig};
 use watapachi_bot::db::queue::NewQueueItem;
@@ -1314,14 +1314,27 @@ async fn loop_with_single_track_replays_it() {
 
 	env.play(&watch_url(&a));
 	wait_until("1 回目の再生", || started(&env.audio, &a)).await;
+	// 1 曲だけのループでも、次の周の同じ曲を準備しておく
+	wait_until("次の周の準備", || {
+		preloads(&env.audio).iter().any(|r| r.key == a)
+	})
+	.await;
 	env.barrier().await;
-	end_track(&env, &a).await;
+	// `end_track` は曲の最後の識別子 (準備した方) を選ぶため、再生中の 1 つ目を直に終える
+	env.audio
+		.emit(AudioEvent::TrackEnded { track: TrackId(1) })
+		.await;
 	wait_until("2 回目の再生", || {
-		plays(&env.audio).iter().filter(|r| r.key == a).count() == 2
+		env.audio
+			.calls()
+			.iter()
+			.any(|call| matches!(call, AudioCall::StartPreloaded(_)))
 	})
 	.await;
 	env.barrier().await;
 
+	// 2 周目は準備した曲で始め、作り直さない
+	assert_eq!(plays(&env.audio).iter().filter(|r| r.key == a).count(), 1);
 	assert!(env.queue_ids().is_empty());
 	assert_eq!(env.playback()[0].item.key, a);
 	assert_eq!(env.history().len(), 1);

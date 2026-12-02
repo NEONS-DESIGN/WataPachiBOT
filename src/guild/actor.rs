@@ -125,6 +125,8 @@ pub(crate) fn spawn(
 		task_kinds: HashMap::new(),
 		connect_cancel: Arc::new(AtomicBool::new(false)),
 		startup: None,
+		linger: None,
+		first_audio_from: None,
 	};
 	tokio::spawn(actor.run());
 	tx
@@ -217,6 +219,12 @@ struct GuildActor {
 	connect_cancel: Arc<AtomicBool>,
 	/// 再生の開始までの時間の記録。セッションを始めてから、最初の曲の再生を頼むまでの間だけ持つ。
 	startup: Option<StartupTiming>,
+	/// キューを流し終えた後に接続したまま待ち、退出する時刻 (`playback.linger_secs`)。待っている間だけ持つ。
+	/// - 待つ間の状態は Preparing で、今の曲は無い。`?p` で待ちを終えて同じ接続のまま次の曲へ進む
+	linger: Option<Instant>,
+	/// セッションを始めた時刻。最初の曲の再生を頼んでから、その曲の開始 (`TrackStarted`) を受けるまでの間だけ持つ
+	/// (最初の音までの時間をログに出す計測)。
+	first_audio_from: Option<Instant>,
 }
 
 /// セッションを始めてから最初の曲の再生を頼むまでの時間の記録 (ログに出す計測)。
@@ -249,6 +257,7 @@ impl GuildActor {
 			let save = self.save_at;
 			let idle = self.idle;
 			let alone = self.alone;
+			let linger = self.linger;
 			let health = self.sup.health_at;
 			// 回復中は解決のやり直しを待たせる (時刻は残し、再接続の後に過ぎていればすぐやり直す)
 			let retry = self
@@ -268,6 +277,7 @@ impl GuildActor {
 				}
 				() = wait_deadline(slow) => self.on_slow(),
 				() = wait_deadline(alone) => self.on_alone_timeout().await,
+				() = wait_deadline(linger) => self.on_linger_timeout().await,
 				() = wait_deadline(health) => self.on_health_due().await,
 				() = wait_deadline(save) => self.on_save_due().await,
 				() = wait_deadline(retry) => self.on_retry_due(),
@@ -389,9 +399,12 @@ impl GuildActor {
 			self.notify(context.text_channel, plain(key));
 			return;
 		}
-		self.begin_session_if_idle(voice, context.text_channel);
-		self.follow_text_channel(context.text_channel).await;
+		self.begin_session_if_needed(voice, context.text_channel)
+			.await;
+		// 問い合わせを先に始め、通知先の書き込みを待つ間も解決を進める (結果の通知先は context が持つ)
+		let text = context.text_channel;
 		self.spawn_lookup(query, context).await;
+		self.follow_text_channel(text).await;
 	}
 
 	/// `?p` の実行者が入っているボイスチャンネルを返す。入っていなければ `error.not_in_voice` を通知する。
@@ -413,20 +426,97 @@ impl GuildActor {
 		context.voice_channel
 	}
 
-	/// Idle なら、準備中を通知して再生のセッションを始める (`begin_session`)。Idle でなければ何もしない。
+	/// Idle なら、準備中を通知して再生のセッションを始める (`begin_session`)。
+	///
+	/// - キューを流し終えて待っている (`linger`) なら、待ちを終える。実行者が同じボイスチャンネルに居れば
+	///   接続をそのまま使い (`resume_from_linger`)、別のチャンネルなら知らせずに退出してから新しいセッションを始める
+	/// - それ以外 (接続中・準備中・再生中など) は何もしない
 	///
 	/// # 引数
-	/// - `voice`: 接続するボイスチャンネル
+	/// - `voice`: 実行者のボイスチャンネル
 	/// - `text`: 通知先のテキストチャンネル
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// self.begin_session_if_idle(voice, context.text_channel);
+	/// self.begin_session_if_needed(voice, context.text_channel).await;
 	/// ```
-	fn begin_session_if_idle(&mut self, voice: ChannelId, text: ChannelId) {
+	async fn begin_session_if_needed(&mut self, voice: ChannelId, text: ChannelId) {
+		if self.linger.is_some() {
+			if self
+				.channels
+				.is_some_and(|channels| channels.voice == voice)
+			{
+				self.resume_from_linger(text);
+				return;
+			}
+			tracing::info!(
+				guild = self.guild.get(),
+				"待ちの間に別のボイスチャンネルから ?p されたため、退出して入り直します"
+			);
+			self.leave().await;
+		}
 		if self.state == PlayerState::Idle {
 			self.begin_session(SessionChannels { voice, text });
 		}
+	}
+
+	/// キューを流し終えた後の待ちを終え、同じ接続のまま新しい曲の準備に戻る。
+	///
+	/// - 準備中を通知し、通知先を `text` にする (`playback_state` は次の曲の取り出しで書く)
+	/// - セッションで曲を今の曲にしたかの印を下ろす (この後の問い合わせが失敗しても再生の終了を重ねて知らせないため)
+	/// - 開始までの時間の記録を始め直す (接続の時間は 0 として記録する)
+	///
+	/// # 引数
+	/// - `text`: `?p` を受けたテキストチャンネル
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// self.resume_from_linger(context.text_channel);
+	/// ```
+	fn resume_from_linger(&mut self, text: ChannelId) {
+		self.linger = None;
+		self.notify(text, plain(keys::PREPARING));
+		if let Some(channels) = self.channels.as_mut() {
+			channels.text = text;
+		}
+		self.played_in_session = false;
+		let now = Instant::now();
+		self.slow = Some(now + self.slow_threshold());
+		self.startup = Some(StartupTiming {
+			opened: now,
+			connected: Some(Duration::ZERO),
+		});
+	}
+
+	/// キューを流し終えた後の待ちの時刻になった。知らせずに退出する (キューは空)。
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// () = wait_deadline(linger) => self.on_linger_timeout().await,
+	/// ```
+	async fn on_linger_timeout(&mut self) {
+		self.linger = None;
+		tracing::debug!(guild = self.guild.get(), "待ちの時間を過ぎたため退出します");
+		self.leave().await;
+	}
+
+	/// キューを流し終えた後の待ちの最中なら、知らせずに退出する。
+	///
+	/// - 聞き手が居なくなったとき、接続が切れたときに使う (待ちは次の `?p` のためなので、続ける意味が無い)
+	///
+	/// # 戻り値
+	/// 待ちの最中で退出したら true
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// if self.leave_if_lingering().await { return; }
+	/// ```
+	pub(super) async fn leave_if_lingering(&mut self) -> bool {
+		if self.linger.is_none() {
+			return false;
+		}
+		self.on_linger_timeout().await;
+		true
 	}
 
 	/// `?p` を受けたテキストチャンネルを、セッションの通知先にする (自動退出などを最後の `?p` の場所へ知らせる)。
@@ -502,7 +592,8 @@ impl GuildActor {
 			self.notify(context.text_channel, plain(keys::LOOKUP_FAILED));
 			return;
 		};
-		self.begin_session_if_idle(voice, context.text_channel);
+		self.begin_session_if_needed(voice, context.text_channel)
+			.await;
 		self.follow_text_channel(context.text_channel).await;
 		let streams: Vec<ResolvedStream> =
 			attachments.iter().map(AttachmentRef::to_stream).collect();
@@ -973,13 +1064,8 @@ impl GuildActor {
 			self.prefetch.stash(stream);
 		}
 		// 接続を待つ間は、すぐ再生する曲の解決を先に始める (接続の後の最初の音を早める)
-		if let (true, true, false, None, Some(item)) = (
-			starts_now,
-			appended.added > 0,
-			stashed,
-			self.voice.as_ref(),
-			first_item.as_ref(),
-		) {
+		let resolve_early = starts_now && appended.added > 0 && !stashed && self.voice.is_none();
+		if let Some(item) = first_item.as_ref().filter(|_| resolve_early) {
 			self.spawn_early_resolve(item.key.clone());
 		}
 		let notice = if appended.added == 0 {
@@ -1304,12 +1390,8 @@ impl GuildActor {
 			}
 			self.drop_preloaded(track).await;
 		}
-		if let Some(stream) = self.prefetch.take_stream(&key) {
+		if let Some(stream) = self.take_stream_or_resolve(key) {
 			return self.play_stream(stream).await;
-		}
-		// 接続を待つ間に始めた解決の最中なら、重ねて解決せずにその結果を待つ (`on_prefetched`)
-		if !self.prefetch.is_early(&key) {
-			self.spawn_resolve(key);
 		}
 		if self.slow.is_none() {
 			self.slow = Some(Instant::now() + self.slow_threshold());
@@ -1317,9 +1399,44 @@ impl GuildActor {
 		Next::Stay
 	}
 
-	/// キューが空のときの処理。問い合わせ待ちがあれば Preparing で待ち、無ければ退出する。
+	/// 今の曲の解決結果を用意する。預けた結果 (先読み・`?p` の解決) があれば返し、無ければ解決を始めて None を返す。
 	///
-	/// - 退出したら、退出の後にセッションのテキストチャンネルへ `play.completed` を送る。
+	/// - 接続を待つ間に始めた解決 (`spawn_early_resolve`) の最中なら、重ねて解決せずにその結果を待つ (`on_prefetched`)
+	/// - 今の曲に取り直しの指定がある、または PipeInput で流す (曲の失敗の後) ときは、預けた結果を使わずに解決する
+	///   (`spawn_resolve` が取り直しと目録の要否を決めるため)
+	/// - 曲の開始、起動時の復元、回復の再接続の後に使う
+	///
+	/// # 引数
+	/// - `key`: 今の曲
+	///
+	/// # 戻り値
+	/// 預けた解決結果。解決を始めた、または先行の解決を待つなら None (結果は後でメッセージで届く)
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// if let Some(stream) = self.take_stream_or_resolve(key) { self.play_resolved(stream).await; }
+	/// ```
+	pub(super) fn take_stream_or_resolve(&mut self, key: TrackKey) -> Option<ResolvedStream> {
+		let fresh_only = self
+			.current
+			.as_ref()
+			.is_some_and(|current| current.refresh || current.use_pipe);
+		if !fresh_only {
+			if let Some(stream) = self.prefetch.take_stream(&key) {
+				return Some(stream);
+			}
+		}
+		if !self.prefetch.is_early(&key) {
+			self.spawn_resolve(key);
+		}
+		None
+	}
+
+	/// キューが空のときの処理。問い合わせ待ちがあれば Preparing で待ち、無ければ待つか退出する。
+	///
+	/// - キューを読み切った (`completed`) とき、接続していて `playback.linger_secs` が 0 でなければ、
+	///   退出せずにその秒数だけ Preparing のまま待つ (`linger`)。待つ間の `?p` は接続を省いて次の曲へ進む
+	/// - 待たずに退出したら、退出の後にセッションのテキストチャンネルへ `play.completed` を送る。待つときは待ち始めに送る。
 	///   ただし `completed` が false のとき、またはこのセッションで 1 曲も今の曲にしていないときは送らない
 	///   (例: 最初の `?p` の問い合わせの失敗、ライブ配信を断ったとき。失敗の通知はすでに出ている)
 	///
@@ -1339,6 +1456,23 @@ impl GuildActor {
 		// 退出で消えるので、先に控える
 		let channels = self.channels;
 		let played = self.played_in_session;
+		let linger = Duration::from_secs(self.deps.config.playback.linger_secs);
+		let lingers = completed && !linger.is_zero() && self.voice.is_some();
+		if let Some(channels) = channels.filter(|_| lingers) {
+			tracing::debug!(
+				guild = self.guild.get(),
+				secs = linger.as_secs(),
+				"キューを流し終えたため、接続したまま待ちます"
+			);
+			self.state = PlayerState::Preparing;
+			self.slow = None;
+			self.startup = None;
+			self.linger = Some(Instant::now() + linger);
+			if played {
+				self.notify(channels.text, plain(keys::COMPLETED));
+			}
+			return;
+		}
 		self.leave().await;
 		if let (Some(channels), true, true) = (channels, completed, played) {
 			self.notify(channels.text, plain(keys::COMPLETED));
@@ -1510,7 +1644,8 @@ impl GuildActor {
 	/// セッションの最初の曲の再生を頼んだときに、セッションの始めからの時間を INFO に 1 行残す。
 	///
 	/// - 記録はセッションごとに 1 回だけ出し、出したら捨てる (曲の作り直しや次の曲では出さない)
-	/// - 時間は再生を頼んだ時点まで。入力の最初の取得と送信の始まりは含まない
+	/// - 時間は再生を頼んだ時点まで。入力の最初の取得と送信の始まりは含まない。
+	///   曲の開始を受けた時点までの時間は `on_track_started` が別に出す
 	///
 	/// # 呼び出し例
 	/// ```ignore
@@ -1520,6 +1655,7 @@ impl GuildActor {
 		let Some(startup) = self.startup.take() else {
 			return;
 		};
+		self.first_audio_from = Some(startup.opened);
 		tracing::info!(
 			guild = self.guild.get(),
 			elapsed_ms = startup.opened.elapsed().as_millis() as u64,
@@ -1805,10 +1941,11 @@ impl GuildActor {
 	/// ```ignore
 	/// self.prefetch_upcoming(upcoming).await;
 	/// ```
-	async fn prefetch_upcoming(&mut self, upcoming: Vec<TrackKey>) {
+	async fn prefetch_upcoming(&mut self, mut upcoming: Vec<TrackKey>) {
 		if !self.prefetch_wanted() {
 			return;
 		}
+		self.append_looped_current(&mut upcoming).await;
 		if let Some(track) = self.prefetch.take_stale_preload(upcoming.first()) {
 			self.drop_preloaded(track).await;
 		}
@@ -1816,11 +1953,42 @@ impl GuildActor {
 			return;
 		}
 		let plan = self.prefetch.plan(&upcoming);
+		if let Some(key) = plan.abandoned {
+			self.abort_prefetch(&key);
+		}
 		if let Some(stream) = plan.preload {
 			self.preload(stream).await;
 		}
 		if let Some(key) = plan.resolve {
 			self.spawn_prefetch(key, Priority::Prefetch);
+		}
+	}
+
+	/// ループ中でキューの曲が先読みの曲数に満たなければ、今の曲を先読みの並びの末尾に足す。
+	///
+	/// - 今の曲はキューから取り出してあり、終わるとキューの末尾へ戻ってから取り出される。足さないと、
+	///   キューが空 (1 曲だけのループ) のときに次の周の曲を準備できず、毎周の継ぎ目で解決からやり直す
+	/// - 今の曲がすでに並びにあれば足さない
+	///
+	/// # 引数
+	/// - `upcoming`: キューの先頭からの曲 (キューの順)。足すときは末尾に足す
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// self.append_looped_current(&mut upcoming).await;
+	/// ```
+	async fn append_looped_current(&mut self, upcoming: &mut Vec<TrackKey>) {
+		let short = u32::try_from(upcoming.len()).unwrap_or(u32::MAX) < self.prefetch.depth();
+		let Some(key) = self
+			.current
+			.as_ref()
+			.map(|current| current.item.key.clone())
+			.filter(|key| short && !upcoming.contains(key))
+		else {
+			return;
+		};
+		if self.settings().await.loop_limit().is_some() {
+			upcoming.push(key);
 		}
 	}
 
@@ -1914,6 +2082,7 @@ impl GuildActor {
 	///
 	/// - 状態は `play` の成功で変えているため、状態は変えない
 	/// - 今の曲なら、健全性の猶予の起点をこの時刻にする (それまでは判定しない)
+	/// - セッションの最初の曲なら、セッションの始めからの時間を INFO に 1 回だけ残す (入力の準備と解析を含む)
 	/// - 今の曲でなければログに残すだけ
 	///
 	/// # 引数
@@ -1937,6 +2106,13 @@ impl GuildActor {
 		if is_current {
 			self.sup.started_at = Some(Instant::now());
 			self.sup.judge.reset();
+			if let Some(opened) = self.first_audio_from.take() {
+				tracing::info!(
+					guild = self.guild.get(),
+					elapsed_ms = opened.elapsed().as_millis() as u64,
+					"セッションの最初の曲の開始を受けました"
+				);
+			}
 		}
 	}
 
@@ -2190,6 +2366,8 @@ impl GuildActor {
 		self.save_at = None;
 		self.pending_restore = None;
 		self.startup = None;
+		self.linger = None;
+		self.first_audio_from = None;
 		self.abort_session_tasks();
 	}
 

@@ -14,6 +14,7 @@ use twilight_model::channel::ChannelType;
 use twilight_model::guild::Permissions;
 
 use super::bot_permissions::BotPermissions;
+use super::cache_view::voice_users;
 use crate::audio::access::{AccessVerdict, Denial, VoiceAccess, VoicePermission};
 use crate::domain::{ChannelId, GuildId, UserId};
 
@@ -196,11 +197,7 @@ impl VoiceAccess for DiscordVoiceAccess {
 				return AccessVerdict::Unknown;
 			}
 		};
-		// 声の状態のロックは集めた後に手放す
-		let users: Vec<UserId> = match self.cache.voice_channel_states(channel) {
-			Some(states) => states.map(|state| state.user_id()).collect(),
-			None => Vec::new(),
-		};
+		let users = voice_users(&self.cache, channel);
 		judge(perms, info.user_limit, count_occupants(users, self.bot_id))
 	}
 }

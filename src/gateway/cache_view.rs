@@ -172,15 +172,32 @@ pub fn listeners_in_channel(
 	channel: ChannelId,
 	bot_id: UserId,
 ) -> u32 {
-	// 声の状態のロックを手放してから利用者を引く
-	let users: Vec<UserId> = match cache.voice_channel_states(channel) {
-		Some(states) => states.map(|state| state.user_id()).collect(),
-		None => Vec::new(),
-	};
-	let members = users
+	let members = voice_users(cache, channel)
 		.into_iter()
 		.map(|user| (user, cache.user(user).map(|found| found.bot)));
 	count_listeners(members, bot_id)
+}
+
+/// ボイスチャンネルに入っている利用者 (Bot を含む) を集める。
+///
+/// - 声の状態のロックは集め終えたら手放す (集めた後に利用者の情報を引く呼び出し側が、ロックを持ったまま引かないため)
+///
+/// # 引数
+/// - `cache`: キャッシュ
+/// - `channel`: ボイスチャンネル
+///
+/// # 戻り値
+/// 入っている利用者。キャッシュに声の状態が無ければ空
+///
+/// # 呼び出し例
+/// ```ignore
+/// let users = voice_users(&cache, channel);
+/// ```
+pub fn voice_users(cache: &DefaultInMemoryCache, channel: ChannelId) -> Vec<UserId> {
+	match cache.voice_channel_states(channel) {
+		Some(states) => states.map(|state| state.user_id()).collect(),
+		None => Vec::new(),
+	}
 }
 
 /// 復元のための、ボイスチャンネルの聴者 (Bot 以外) の人数。

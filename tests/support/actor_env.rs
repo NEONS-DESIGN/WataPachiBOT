@@ -222,9 +222,12 @@ impl Env {
 	}
 
 	/// config.example.toml の既定値を `edit` で書き換えた設定と、一時ディレクトリの DB で環境を作る。
+	/// - キューを流し終えた後の待ち (`playback.linger_secs`) は 0 (すぐ退出) にしてから `edit` を当てる。
+	///   待ちを試すときは `edit` で値を入れる
 	pub fn with_config(edit: impl FnOnce(&mut Config)) -> Self {
 		let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
 		let mut config = Config::load(&root.join("config.example.toml")).unwrap();
+		config.playback.linger_secs = 0;
 		edit(&mut config);
 		let dir = tempfile::tempdir().unwrap();
 		let db_path = dir.path().join("test.db");

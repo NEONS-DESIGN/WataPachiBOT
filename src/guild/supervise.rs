@@ -489,7 +489,7 @@ impl GuildActor {
 
 	/// 音声接続の切断を受ける。
 	///
-	/// - `Lost`: 自動の回復を始める
+	/// - `Lost`: 自動の回復を始める。キューを流し終えて待っている間なら、知らせずに退出する
 	/// - `Kicked`: `?leave` と同じくキューと `playback_state` を消して退出し、通知する。
 	///   Idle と回復中 (切断した古いセッションのイベント) は無視する
 	///
@@ -502,7 +502,12 @@ impl GuildActor {
 	/// ```
 	pub(super) async fn on_disconnected(&mut self, reason: DisconnectKind) {
 		match reason {
-			DisconnectKind::Lost => self.begin_recovery(Trigger::Auto(CAUSE_LOST)).await,
+			DisconnectKind::Lost => {
+				// キューを流し終えて待っている間は、入り直さずに知らせずに退出する
+				if !self.leave_if_lingering().await {
+					self.begin_recovery(Trigger::Auto(CAUSE_LOST)).await;
+				}
+			}
 			DisconnectKind::Kicked => {
 				let Some(channels) = self
 					.channels
@@ -700,6 +705,8 @@ impl GuildActor {
 			"自動の回復の上限に達したため一時停止します"
 		);
 		if self.state == PlayerState::Playing {
+			// 音声の呼び出しの時間切れから来たときは、呼び出しの側が応答しないセッションとして呼ばずに Timeout を返す。
+			// そのセッションは送信も止まっている見込みが高く、再び呼んで上限まで待たせないため、状態だけ Paused にする
 			if let Err(error) = self.call_voice(|voice| voice.pause()).await {
 				tracing::warn!(guild = self.guild.get(), %error, "一時停止できません");
 			}
@@ -726,6 +733,7 @@ impl GuildActor {
 
 	/// 回復の再接続ができた。今の曲を保存した位置から再生し直す (今の曲が無ければ次の曲へ)。
 	///
+	/// - 今の曲の解決結果が預けてあればそれを使い、無ければ解決し直す (`take_stream_or_resolve`)
 	/// - `?rejoin` なら再接続を通知する。自動の回復は通知しない
 	/// - `rate_limited` の待ちが残っていれば、解決はその時刻まで待つ (`on_retry_due` が始める)
 	///
@@ -748,7 +756,11 @@ impl GuildActor {
 				guild = self.guild.get(),
 				"解決のやり直しの待ちが残っているため、時刻まで待ちます"
 			),
-			Some(key) => self.spawn_resolve(key),
+			Some(key) => {
+				if let Some(stream) = self.take_stream_or_resolve(key) {
+					self.play_resolved(stream).await;
+				}
+			}
 			None => self.start_next().await,
 		}
 	}

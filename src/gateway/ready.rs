@@ -3,9 +3,8 @@
 //! - 開いた後の `Ready` (再開できない再接続) では復元をせず、載っていたギルドを「作り直し中」として覚える。
 //!   キャッシュが空になり、そのギルドの `GuildCreate` が届くまで、ボイスの状態や役職で判定できないため。
 //!   `GuildCreate` が届くか、`wait` の期限を過ぎたら外す (`is_rebuilding`)
-//! - Dispatcher は `Ready` を別タスクで門に渡し、`GuildCreate` はその場で門に渡すため、
-//!   `Ready` の直後に届いた `GuildCreate` が `Ready` より先に門へ届きうる。
-//!   `Ready` の前に届いたギルドは覚えておき、`Ready` の待つギルドから差し引く
+//! - Dispatcher は `Ready` も `GuildCreate` も受信の順にその場で門に渡す。
+//!   門は受け渡しの順に頼らず、`Ready` の前に届いたギルドも覚えておき、`Ready` の待つギルドから差し引く
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};

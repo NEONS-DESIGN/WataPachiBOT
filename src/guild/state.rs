@@ -18,10 +18,13 @@ use crate::domain::ChannelId;
 ///                             ↑            │
 ///                             └── 次の曲 ──┘
 /// Playing/Paused ─異常検知・?rejoin→ Recovering ─→ Preparing
+/// Preparing ─キューが空 (linger_secs > 0)→ Preparing (待ち) ─?p→ Preparing
+///                                                        └─時間切れ・聞き手 0 人→ Idle
 /// どの状態からも ─?leave・自動退出→ Idle
 /// ```
 ///
 /// - `Paused` は一時停止、`Recovering` は接続の回復 (切断から再接続まで) が使う
+/// - キューを流し終えた後の待ちは、今の曲の無い Preparing で表す (アクターの `linger` が時刻を持つ)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayerState {
 	/// ボイスチャンネルに居ない。

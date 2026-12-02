@@ -10,7 +10,7 @@ use watapachi_bot::audio::limits::VoiceLimits;
 use watapachi_bot::config::{
 	ActivityKind, Config, ConfigError, HlsSourceConfig, ProcessPriority,
 	DEFAULT_ACCESS_CHECK_TIMEOUT_SECS, DEFAULT_ACTIVITY_KIND, DEFAULT_BOT_PRIORITY,
-	DEFAULT_INTERACTIVE_QUEUE_LIMIT, DEFAULT_LEAVE_CONFIRM_TIMEOUT_MS,
+	DEFAULT_INTERACTIVE_QUEUE_LIMIT, DEFAULT_LEAVE_CONFIRM_TIMEOUT_MS, DEFAULT_LINGER_SECS,
 	DEFAULT_MENTION_REPLY_INTERVAL_SECS, DEFAULT_PING_TIMEOUT_SECS,
 	DEFAULT_QUEUE_WAIT_TIMEOUT_SECS, DEFAULT_SKIP_STREAK_RESET_SECS, DEFAULT_WORKER_PRIORITY,
 	MAX_DURATION_SECS, MAX_INTERACTIVE_QUEUE_LIMIT, MAX_LEAVE_CONFIRM_TIMEOUT_MS,
@@ -246,6 +246,40 @@ fn skip_streak_reset_is_checked_and_defaults_when_omitted() {
 		DEFAULT_SKIP_STREAK_RESET_SECS
 	);
 	assert_eq!(DEFAULT_SKIP_STREAK_RESET_SECS, 30);
+}
+
+#[test]
+fn linger_is_checked_and_defaults_when_omitted() {
+	let config = Config::load(&root("config.example.toml")).unwrap();
+	assert_eq!(config.playback.linger_secs, 30);
+	// 0 はすぐ退出する (今までの動き)
+	assert_eq!(invalid_key(&replace_line("linger_secs", 0)), None);
+	assert_eq!(
+		invalid_key(&replace_line("linger_secs", MAX_DURATION_SECS + 1)).as_deref(),
+		Some("playback.linger_secs")
+	);
+	// この項目より前に作った config.toml も読める
+	let omitted: String = example_text()
+		.lines()
+		.filter(|line| !line.starts_with("linger_secs = "))
+		.map(|line| format!("{line}\n"))
+		.collect();
+	let config = load_text(&omitted).unwrap();
+	assert_eq!(config.playback.linger_secs, DEFAULT_LINGER_SECS);
+	assert_eq!(DEFAULT_LINGER_SECS, 30);
+}
+
+#[test]
+fn track_days_must_cover_search_days() {
+	assert_eq!(invalid_key(&replace_line("track_days", 30)), None);
+	assert_eq!(
+		invalid_key(&replace_line("track_days", 29)).as_deref(),
+		Some("cache.track_days")
+	);
+	assert_eq!(
+		invalid_key(&replace_line("track_days", 0)).as_deref(),
+		Some("cache.track_days")
+	);
 }
 
 #[test]

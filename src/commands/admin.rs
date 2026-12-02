@@ -218,6 +218,7 @@ fn mention(id: u64) -> String {
 ///
 /// - 権限 (サーバー管理者か Bot 管理者) の確認を済ませてから呼ぶ
 /// - 書き込みは DbWriter を通す。書き込めたら、動いているアクターへ `SettingsChanged` を送る
+///   (管理者と言語はアクターの設定に含まれないため送らない)
 /// - アクターが動いていなければ送らない (キャッシュが無いため)
 /// - メールボックスが満杯なら、空くのを別タスクで待って送る (`send_settings_changed`)。
 ///   設定は書き込み済みなので、待たずに成功として返す
@@ -258,7 +259,8 @@ pub async fn apply_setting(
 			} else {
 				"setting.admin_already"
 			};
-			notice(key, vec![("user", mention(user.get()))])
+			// 管理者はアクターの設定に含まれないため SettingsChanged は送らない (再生中の設定の読み直しを起こさない)
+			return Ok(notice(key, vec![("user", mention(user.get()))]));
 		}
 		SettingCommand::AdminRemove(user) => {
 			let user = *user;
@@ -271,7 +273,7 @@ pub async fn apply_setting(
 			} else {
 				"setting.admin_missing"
 			};
-			notice(key, vec![("user", mention(user.get()))])
+			return Ok(notice(key, vec![("user", mention(user.get()))]));
 		}
 		SettingCommand::QueueLimit(value) => {
 			let value = *value;

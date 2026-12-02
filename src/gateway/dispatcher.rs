@@ -255,7 +255,7 @@ impl Dispatcher {
 	/// 門が開いたら、復元を待ってからコマンドの受付を始める。
 	///
 	/// - 門は 1 回しか開かないので、復元も 1 回だけ行う
-	/// - 終了の処理に入っていたら受付を始めない
+	/// - 終了の処理に入っていたら、復元も受付もしない (門が開いた後に終了が始まったときは、受付を開いた直後に閉じる)
 	///
 	/// # 呼び出し例
 	/// ```ignore
@@ -264,6 +264,12 @@ impl Dispatcher {
 	async fn check_ready(&self) {
 		let opened = self.lock_ready().poll(Instant::now());
 		if !opened {
+			return;
+		}
+		// 起動の直後に終了が始まると、終了の最後の段で Shard を閉じるまでに GuildCreate が届いて門が開きうる。
+		// 終了中に復元すると、聴者の居ないギルドでキューへの戻しの書き込みが走るため、復元しない
+		if self.stopped.load(Ordering::SeqCst) {
+			tracing::debug!("終了の処理に入っているため、復元とコマンドの受付をしません");
 			return;
 		}
 		tracing::info!(
