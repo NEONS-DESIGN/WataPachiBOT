@@ -648,6 +648,101 @@ async fn disconnect_without_gateway_change_is_disconnect_after_wait() {
 	assert!(started.elapsed() >= MOVE_SETTLE.wait);
 }
 
+/// 試験の中で出したログを溜める書き込み先 (`tracing_subscriber` の `MakeWriter`)。
+#[derive(Clone, Default)]
+struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLog {
+	fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+		self.0
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.extend_from_slice(buf);
+		Ok(buf.len())
+	}
+
+	fn flush(&mut self) -> std::io::Result<()> {
+		Ok(())
+	}
+}
+
+impl CapturedLog {
+	/// 溜めたログの文字列。
+	fn text(&self) -> String {
+		String::from_utf8_lossy(
+			&self
+				.0
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner),
+		)
+		.into_owned()
+	}
+}
+
+/// `settle_call_channel` を、info 以上のログを溜めながら動かし、決めたチャンネルとログを返す。
+async fn settle_with_log(call: &ScriptedCall) -> (CallChannel, String) {
+	let log = CapturedLog::default();
+	let writer = log.clone();
+	let subscriber = tracing_subscriber::fmt()
+		.with_max_level(tracing::Level::INFO)
+		.with_ansi(false)
+		.with_writer(move || writer.clone())
+		.finish();
+	let _guard = tracing::subscriber::set_default(subscriber);
+	let settled = settle_call_channel(OLD_CHANNEL, MOVE_SETTLE, || call.observe()).await;
+	(settled, log.text())
+}
+
+/// 待ったときは、待った時間と結果 (移動・追い出し・上限まで変わらず) を info のログに出すこと
+/// (本番で待ちの長さの分布を集めるため)。
+#[tokio::test(start_paused = true)]
+async fn settle_logs_waited_time_and_outcome() {
+	let gateway_delay = MOVE_SETTLE.wait / 3;
+	// Call の見え方の時計は作った時から数えるため、場合ごとに作る
+	let cases = [
+		(
+			gateway_delay,
+			CallChannel::In(NEW_CHANNEL),
+			"outcome=Moved",
+			gateway_delay,
+		),
+		(
+			gateway_delay,
+			CallChannel::Left,
+			"outcome=Kicked",
+			gateway_delay,
+		),
+		(
+			Duration::MAX,
+			CallChannel::In(NEW_CHANNEL),
+			"outcome=Unchanged",
+			MOVE_SETTLE.wait,
+		),
+	];
+	for (changes_after, after, outcome, waited) in cases {
+		let call = ScriptedCall::new(changes_after, CallChannel::In(OLD_CHANNEL), after);
+		let (_, log) = settle_with_log(&call).await;
+		let line = log
+			.lines()
+			.find(|line| line.contains(outcome))
+			.unwrap_or_else(|| panic!("{outcome} のログがありません: {log}"));
+		assert!(line.contains(" INFO "), "{line}");
+		assert!(
+			line.contains(&format!("waited_ms={}", waited.as_millis())),
+			"{line}"
+		);
+	}
+
+	// 待たずに決めたときは出さない (切断のログに Call のチャンネルが出るため)
+	let call = ScriptedCall::new(
+		Duration::MAX,
+		CallChannel::In(NEW_CHANNEL),
+		CallChannel::In(NEW_CHANNEL),
+	);
+	let (_, log) = settle_with_log(&call).await;
+	assert!(!log.contains("outcome="), "{log}");
+}
+
 /// Call がもう別のチャンネルに居る、どこにも居ない、確かめられないときは、待たずに 1 回で決めること。
 #[tokio::test(start_paused = true)]
 async fn disconnect_settles_at_once_unless_call_is_in_reported_channel() {

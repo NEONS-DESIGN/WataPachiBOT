@@ -102,11 +102,58 @@ pub fn disconnect_is_left(sink: u64, call: CallChannel, disconnected: u64) -> bo
 	}
 }
 
+/// 切断の報告の後に Call のチャンネルの変化を待った結果 (ログ用)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettleOutcome {
+	/// Call が別のチャンネルへ移った (外からの移動)
+	Moved,
+	/// Call がどこにも居なくなった (追い出し)
+	Kicked,
+	/// 上限まで報告と同じチャンネルのまま
+	Unchanged,
+	/// 途中で Call を確かめられなくなった
+	Unknown,
+}
+
+/// 待った後に見た Call のチャンネルから、待った結果を決める。
+///
+/// # 引数
+/// - `call`: 最後に見た Call のチャンネル (報告と別の値)
+///
+/// # 例
+/// `let outcome = settle_outcome(CallChannel::Left);`
+fn settle_outcome(call: CallChannel) -> SettleOutcome {
+	match call {
+		CallChannel::In(_) => SettleOutcome::Moved,
+		CallChannel::Left => SettleOutcome::Kicked,
+		CallChannel::Unknown => SettleOutcome::Unknown,
+	}
+}
+
+/// 待った時間と結果を info のログに出す。本番で待ちの長さの分布を集めるため。
+///
+/// # 引数
+/// - `disconnected`: 切断の報告に付いたチャンネル
+/// - `waited`: 最初に確かめてから決めるまでの時間
+/// - `outcome`: 待った結果
+///
+/// # 例
+/// `log_settled(channel, waited, SettleOutcome::Moved);`
+fn log_settled(disconnected: u64, waited: Duration, outcome: SettleOutcome) {
+	tracing::info!(
+		channel = disconnected,
+		waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+		?outcome,
+		"切断の報告の後に Call のチャンネルの変化を待ちました"
+	);
+}
+
 /// 切断の報告の後に、Call のチャンネルを決める。
 ///
 /// - Call が切断の報告と同じチャンネルに居れば、`limits.wait` まで `limits.poll` ごとに確かめ直し、
 ///   Call が別のチャンネルへ移る (外からの移動の Gateway の知らせが遅れて届いた) か、どこにも居なくなる
 ///   (追い出された) のを待つ。待つ間に変わらなければ、最後に見たチャンネル (報告と同じ) を返す
+/// - 待ったときは、待った時間と結果 (移動・追い出し・上限まで変わらず) を info のログに出す
 /// - それ以外 (別のチャンネル、どこにも居ない、確かめられない) は待たずに返す
 /// - 返した値は `disconnect_is_left` に渡す
 ///
@@ -129,16 +176,23 @@ where
 	F: FnMut() -> Fut,
 	Fut: Future<Output = CallChannel>,
 {
-	let deadline = tokio::time::Instant::now() + limits.wait;
+	let started = tokio::time::Instant::now();
+	let deadline = started + limits.wait;
+	let mut waiting = false;
 	loop {
 		let call = observe().await;
-		if call != CallChannel::In(disconnected) {
-			return call;
-		}
 		let now = tokio::time::Instant::now();
-		if now >= deadline {
+		if call != CallChannel::In(disconnected) {
+			if waiting {
+				log_settled(disconnected, now - started, settle_outcome(call));
+			}
 			return call;
 		}
+		if now >= deadline {
+			log_settled(disconnected, now - started, SettleOutcome::Unchanged);
+			return call;
+		}
+		waiting = true;
 		tokio::time::sleep(limits.poll.min(deadline - now)).await;
 	}
 }
