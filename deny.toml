@@ -1,0 +1,37 @@
+# cargo-deny の設定
+# - 実行: cargo deny check advisories sources bans
+# - 本番の実行機は Windows だけなので、依存のグラフは x86_64-pc-windows-msvc に絞る
+
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+# 無視する勧告
+# - 直せる版が出たら外す。勧告が取り下げられた、または依存から消えたときも外す
+ignore = [
+	{ id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5。openmls を経て davey が使う。openmls の正式版を待つ" },
+	{ id = "RUSTSEC-2026-0330", reason = "libcrux-kem 0.0.9。Cargo.lock に載るだけで、ビルドには入らない" },
+	{ id = "RUSTSEC-2026-0331", reason = "libcrux-kem 0.0.9。Cargo.lock に載るだけで、ビルドには入らない" },
+	{ id = "RUSTSEC-2026-0173", reason = "proc-macro-error2 2.0.1 の保守終了。Cargo.lock に載るだけで、ビルドには入らない" },
+	{ id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3・5.0.0。openmls を経て davey が使う。AVX-512 の実装だけの不具合で、安定版の rustc と x86-64-v3 (AVX-512 を含まない) のビルドでは使われない" },
+]
+
+[bans]
+multiple-versions = "warn"
+# 暗号は rustls と ring にそろえる。ほかの TLS・暗号の実装が入ったら落とす
+deny = [
+	{ name = "aws-lc-rs" },
+	{ name = "aws-lc-sys" },
+	{ name = "openssl" },
+	{ name = "openssl-sys" },
+	{ name = "native-tls" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+# Songbird と davey はフォークのブランチを使う
+allow-git = [
+	"https://github.com/NEONS-DESIGN/songbird",
+	"https://github.com/NEONS-DESIGN/davey",
+]

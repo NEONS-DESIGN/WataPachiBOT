@@ -1,0 +1,7 @@
+# GitHub Actions の action の版を毎月確かめ、更新の PR を作る
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
