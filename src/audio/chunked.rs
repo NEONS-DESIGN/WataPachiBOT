@@ -28,11 +28,11 @@
 //!   トラックの終端と区別しないため、音声バックエンドがトラックの終了時にこれを見て失敗か終端かを判別し、
 //!   失敗ならアクターへ `AudioEvent::TrackFailed` を送る (アクターは `ChunkFailure` を見ない)
 //! - URL には署名とクライアントの IP が入るため、ログにもエラーにも URL を出さない
+//! - 読み取り・先読み・再試行・取り消し・失敗の記録は `ranged::RangeStream` が行い、HLS の入力と共有する。
+//!   ここに置くのは、この取得先に固有の部分 (`ChunkedBackend`) だけ
 //! - 設定・エラー・取り消し・失敗の記録の型は `ranged` に置き、HLS の入力と共有する。外からはここから使う
 //!
 //! 注意:
-//! - 取得中のタスクは 1 つだけ持つ。別のチャンクを要求するときは前のタスクを中断する。
-//!   中断されたタスクの結果は読まないため、シーク前の取得が新しい位置のバッファを上書きしない
 //! - ロックは持たない。URL の差し替えは `ArcSwap` で行う
 //!
 //! 呼び出し方:
@@ -44,32 +44,20 @@
 //! let input: Input = request.into();
 //! ```
 
-use std::future::Future;
-use std::io::{Error as IoError, ErrorKind, Result as IoResult, SeekFrom};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
-use async_trait::async_trait;
 use bytes::Bytes;
 use reqwest::header::{HeaderMap, CONTENT_RANGE, RANGE};
 use reqwest::{Client, StatusCode};
-use songbird::input::{
-	AsyncAdapterStream, AsyncMediaSource, AudioStream, AudioStreamError, Compose, Input,
-};
-use symphonia::core::io::MediaSource;
-use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
-use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
 use crate::audio::ranged::{
-	header_map, parse_content_range, read_exact_body, ExpiryGate, ADAPTER_BUFFER,
-	PREFETCH_DENOMINATOR, PREFETCH_NUMERATOR, RETRY_DELAY,
+	header_map, parse_content_range, read_exact_body, ExpiryGate, RangeBackend, RangeRequest,
+	RangeStream, RangeTexts,
 };
-use crate::audio::watch::{ReadActivity, WatchedSource};
 use crate::db::now_secs;
 use crate::domain::{ResolveError, ResolvedStream, TrackKey};
 
@@ -77,6 +65,23 @@ pub use crate::audio::ranged::{
 	ChunkCancel, ChunkConfig, ChunkError, ChunkFailure, InFlight, SourceError, UrlRefresher,
 	EXPIRY_RECHECK_INTERVAL,
 };
+
+/// チャンク単位で読むストリーム。`AsyncRead + AsyncSeek + AsyncMediaSource`。
+///
+/// 通常は `ChunkedRequest` を `Input` に変換して使う。試験では `ChunkedRequest::into_stream` で直接得る。
+///
+/// - 破棄すると取得中のタスクを中断する
+pub type ChunkedStream = RangeStream<ChunkedBackend>;
+
+/// `Input` へ変換できる遅延入力。`create_async` のたびに同じ URL 領域を共有するストリームを作る。
+///
+/// 呼び出し方:
+/// ```ignore
+/// let request = ChunkedRequest::new(client, stream, resolver, ChunkConfig::from_config(&cfg));
+/// let failure = request.failure();
+/// let input: Input = request.into();
+/// ```
+pub type ChunkedRequest = RangeRequest<ChunkedBackend>;
 
 /// 現在時刻 (UNIX ミリ秒)。時計が UNIX 時刻より前なら 0。
 fn now_millis() -> i64 {
@@ -136,8 +141,12 @@ struct PendingSource {
 	ready_at_ms: i64,
 }
 
-/// 取得の共有部分。ストリームと取得タスクが `Arc` で共有する。
-struct Fetcher {
+/// 1 つの URL のファイルを Range で読む取得先。`ChunkedStream` の中で使う。
+///
+/// - 仮想のファイルは URL のファイルそのもの (見出しは無い)。全長は解決結果の `filesize`
+/// - 1 回の取得の範囲は、開始から取得量の分 (全長で切る)。読み手が待つ取得は取得量の境界に揃える
+/// - `available_at` の待ち、期限前の取り直しで得た URL を時刻まで預けること、全長の変化の検知はここで行う
+pub struct ChunkedBackend {
 	client: Client,
 	source: ArcSwap<Source>,
 	key: TrackKey,
@@ -151,36 +160,9 @@ struct Fetcher {
 	ready_at_ms: AtomicI64,
 	/// 期限前の取り直しで得た、まだ使えない取得先
 	pending_source: ArcSwapOption<PendingSource>,
-	failure: ChunkFailure,
-	cancel: ChunkCancel,
 }
 
-impl Fetcher {
-	/// 1 チャンクの大きさを返す。
-	///
-	/// # 戻り値
-	/// `chunk_size`。0 の設定でも止まらないよう 1 以上にする
-	///
-	/// # 例
-	/// `let end = start + fetcher.chunk_size();`
-	fn chunk_size(&self) -> u64 {
-		self.config.chunk_size.max(1)
-	}
-
-	/// 読み手が待つ取得の大きさを返す。
-	///
-	/// # 戻り値
-	/// `initial_chunk_size`。0 または `chunk_size` 以上なら `chunk_size`
-	///
-	/// # 例
-	/// `let start = pos / fetcher.blocking_size() * fetcher.blocking_size();`
-	fn blocking_size(&self) -> u64 {
-		match self.config.initial_chunk_size {
-			0 => self.chunk_size(),
-			size => size.min(self.chunk_size()),
-		}
-	}
-
+impl ChunkedBackend {
 	/// 期限前の取り直しが要るかを判定する。要るときは次の確認を `expiry_recheck_interval` 後に延ばす。
 	///
 	/// # 戻り値
@@ -217,8 +199,8 @@ impl Fetcher {
 	/// - `FilesizeChanged`: 全長が最初と違う。URL は差し替えない
 	///
 	/// # 例
-	/// `self.refresh(false).await?;`
-	async fn refresh(&self, early: bool) -> Result<(), ChunkError> {
+	/// `self.refresh_url(false).await?;`
+	async fn refresh_url(&self, early: bool) -> Result<(), ChunkError> {
 		let fresh = timeout(
 			self.config.refresh_timeout,
 			self.refresher.refresh(&self.key, &self.format_id),
@@ -318,7 +300,10 @@ impl Fetcher {
 	///
 	/// # エラー
 	/// `Forbidden`、`Status`、`Request`、`Timeout`、`Length`、`ContentRange`
-	async fn fetch_once(&self, start: u64, end: u64) -> Result<Bytes, ChunkError> {
+	///
+	/// # 例
+	/// `let data = self.fetch_range(0, 1024).await?;`
+	async fn fetch_range(&self, start: u64, end: u64) -> Result<Bytes, ChunkError> {
 		let source = self.source.load_full();
 		let request = self
 			.client
@@ -343,105 +328,129 @@ impl Fetcher {
 		.await
 		.map_err(|_| ChunkError::Timeout)?
 	}
+}
 
-	/// 範囲を取得する。再試行と URL の取り直しを含み、取り消しと競わせる。
-	///
-	/// - 取り消されたら、取得・待ち・取り直しのどこにいても `Cancelled` で終わる
-	///
-	/// # 引数
-	/// - `start`: 開始バイト
-	/// - `end`: 終了バイト (終端を含まない)。`start < end` であること
-	/// - `prefetch`: 先読みか。期限前の取り直しは先読みだけが行う
-	///
-	/// # 戻り値
-	/// 取得したバイト列 (長さは `end - start`)
-	///
-	/// # エラー
-	/// `fetch_with_retry` のエラー、取り消しは `Cancelled`
+impl RangeBackend for ChunkedBackend {
+	/// (開始バイト, 終了バイト (含まない))。URL のファイルの位置は仮想のファイルの位置と同じ
+	type Target = (u64, u64);
+
+	const TEXTS: RangeTexts = RangeTexts {
+		early_refresh_failed: "期限前の URL の取り直しに失敗しました。今の URL を使い続けます",
+		read_cancelled: "取り消したチャンク入力の読み取りを終えます",
+		read_failed: "チャンク入力の読み取りに失敗しました",
+		empty: "全長 0 のストリームは再生できません",
+	};
+
+	/// 曲の識別子を返す。
 	///
 	/// # 例
-	/// `let data = Arc::clone(&fetcher).fetch(0, 1024, false).await?;`
-	async fn fetch(
-		self: Arc<Self>,
-		start: u64,
-		end: u64,
-		prefetch: bool,
-	) -> Result<Bytes, ChunkError> {
-		tokio::select! {
-			biased;
-			() = self.cancel.cancelled() => Err(ChunkError::Cancelled),
-			result = self.fetch_with_retry(start, end, prefetch) => result,
-		}
+	/// `let key = backend.key();`
+	fn key(&self) -> &TrackKey {
+		&self.key
 	}
 
-	/// 範囲を取得する。再試行と URL の取り直しを含む。
+	/// チャンク取得の設定を返す。
 	///
-	/// - 先読みでは、試行の前に期限を確認し、近ければ先に取り直す。期限前に取り直しが失敗したら警告して
-	///   今の URL を使い続ける (まだ使えるため)。期限を過ぎていれば失敗を返す
+	/// # 例
+	/// `let config = backend.config();`
+	fn config(&self) -> &ChunkConfig {
+		&self.config
+	}
+
+	/// 全長 (解決結果の `filesize`) を返す。
+	///
+	/// # 例
+	/// `let total = backend.total_len();`
+	fn total_len(&self) -> u64 {
+		self.filesize
+	}
+
+	/// 開始から取得量の分を取る。全長で切る。
+	///
+	/// # 戻り値
+	/// `min(start + size, filesize)`。失敗しない
+	///
+	/// # 例
+	/// `let end = backend.chunk_end(start, size)?;`
+	fn chunk_end(&self, start: u64, size: u64) -> Result<u64, ChunkError> {
+		Ok(start.saturating_add(size).min(self.filesize))
+	}
+
+	/// 位置を含む、取得量の境界の開始バイトを返す。
+	///
+	/// # 戻り値
+	/// `pos / size * size`。失敗しない
+	///
+	/// # 例
+	/// `let start = backend.blocking_start(pos, size)?;`
+	fn blocking_start(&self, pos: u64, size: u64) -> Result<u64, ChunkError> {
+		Ok(pos / size * size)
+	}
+
+	/// 範囲をそのまま要求の範囲にする。
+	///
+	/// # 例
+	/// `let target = backend.locate(start, end)?;`
+	fn locate(&self, start: u64, end: u64) -> Result<Self::Target, ChunkError> {
+		Ok((start, end))
+	}
+
+	/// 預けた取得先の時刻が来ていれば先に差し替え、先読みだけ期限前の取り直しを判定する。
+	///
+	/// - 差し替えを先に行うのは、差し替えた後の URL の期限で取り直しを判定するため
 	/// - 読み手が待つ取得 (再生の開始、シーク、先読みに追いついたとき) では期限前の取り直しをしない。
 	///   まだ使える URL で先に取り、取り直し (ワーカーの解決) の分だけ音を遅らせないため。
 	///   続く先読みが取り直す。期限を過ぎた URL は 403 の経路で取り直す
-	/// - 期限前の取り直しは `expiry_recheck_interval` に 1 回まで
-	/// - 403 なら取り直して同じ範囲を待たずに要求する。一時的な失敗 (`is_transient`) は `RETRY_DELAY` 待つ
-	/// - 恒久的な失敗 (404 などの 4xx、長さの不一致)、取り直しの失敗、全長の変化は再試行せずに返す
-	///
-	/// # 引数
-	/// - `start`: 開始バイト
-	/// - `end`: 終了バイト (終端を含まない)。`start < end` であること
-	/// - `prefetch`: 先読みか
-	///
-	/// # 戻り値
-	/// 取得したバイト列 (長さは `end - start`)
-	///
-	/// # エラー
-	/// 試行回数を使い切ったときは最後の失敗。恒久的な失敗と取り直しの失敗はその場で返す
 	///
 	/// # 例
-	/// `let data = self.fetch_with_retry(0, 1024, true).await?;`
-	async fn fetch_with_retry(
-		&self,
-		start: u64,
-		end: u64,
-		prefetch: bool,
-	) -> Result<Bytes, ChunkError> {
-		let attempts = self.config.attempts.max(1);
-		let mut last_error = ChunkError::Timeout;
-		for attempt in 0..attempts {
-			let is_last = attempt + 1 == attempts;
-			if attempt > 0 && !matches!(last_error, ChunkError::Forbidden) {
-				sleep(RETRY_DELAY).await;
-			}
-			// 預けた取得先の時刻が来ていれば先に差し替える (差し替えた後の URL の期限で取り直しを判定するため)
-			self.promote_pending_source();
-			if let Some(expires_at) = prefetch.then(|| self.early_refresh_due()).flatten() {
-				if let Err(error) = self.refresh(true).await {
-					if now_secs() >= expires_at {
-						return Err(error);
-					}
-					tracing::warn!(key = %self.key.log_label(), %error, "期限前の URL の取り直しに失敗しました。今の URL を使い続けます");
-				}
-			}
-			self.promote_pending_source();
-			self.wait_until_available().await;
-			match self.fetch_once(start, end).await {
-				Ok(data) => return Ok(data),
-				Err(ChunkError::Forbidden) => {
-					tracing::warn!(key = %self.key.log_label(), start, "403 を受けました");
-					if !is_last {
-						self.refresh(false).await?;
-					}
-					last_error = ChunkError::Forbidden;
-				}
-				Err(error) => {
-					tracing::warn!(key = %self.key.log_label(), start, attempt, %error, "チャンクの取得に失敗しました");
-					if !error.is_transient() {
-						return Err(error);
-					}
-					last_error = error;
-				}
-			}
-		}
-		Err(last_error)
+	/// `if let Some(expires_at) = backend.refresh_due(true) { ... }`
+	fn refresh_due(&self, prefetch: bool) -> Option<i64> {
+		self.promote_pending_source();
+		prefetch.then(|| self.early_refresh_due()).flatten()
+	}
+
+	/// URL を取り直す (`refresh_url`)。
+	///
+	/// # 例
+	/// `backend.refresh(false).await?;`
+	async fn refresh(&self, early: bool) -> Result<(), ChunkError> {
+		self.refresh_url(early).await
+	}
+
+	/// 預けた取得先の時刻が来ていれば差し替え、`available_at` まで待つ。
+	///
+	/// # 例
+	/// `backend.before_fetch().await;`
+	async fn before_fetch(&self) {
+		self.promote_pending_source();
+		self.wait_until_available().await;
+	}
+
+	/// 範囲を 1 回だけ要求する (`fetch_range`)。
+	///
+	/// # 例
+	/// `let data = backend.fetch_once(&(0, 1024)).await?;`
+	async fn fetch_once(&self, target: &Self::Target) -> Result<Bytes, ChunkError> {
+		let (start, end) = *target;
+		self.fetch_range(start, end).await
+	}
+
+	/// 403 を受けたことを開始バイトとともに警告する。
+	///
+	/// # 例
+	/// `backend.log_forbidden(&(0, 1024));`
+	fn log_forbidden(&self, target: &Self::Target) {
+		let (start, _) = *target;
+		tracing::warn!(key = %self.key.log_label(), start, "403 を受けました");
+	}
+
+	/// 試行の失敗を開始バイトとともに警告する。
+	///
+	/// # 例
+	/// `backend.log_attempt_failed(&(0, 1024), 0, &error);`
+	fn log_attempt_failed(&self, target: &Self::Target, attempt: u32, error: &ChunkError) {
+		let (start, _) = *target;
+		tracing::warn!(key = %self.key.log_label(), start, attempt, %error, "チャンクの取得に失敗しました");
 	}
 }
 
@@ -480,268 +489,7 @@ fn check_content_range(
 	Ok(())
 }
 
-/// 取得中のチャンク。
-///
-/// - `prefetch` は先読みで始めた取得か。先読みの失敗は読み手が達したときに取り直す
-/// - `end` は取得する範囲の終わり (含まない)
-struct Pending {
-	start: u64,
-	end: u64,
-	prefetch: bool,
-	task: JoinHandle<Result<Bytes, ChunkError>>,
-}
-
-/// チャンク単位で読むストリーム。`AsyncRead + AsyncSeek + AsyncMediaSource`。
-///
-/// 通常は `ChunkedRequest` を `Input` に変換して使う。試験では `ChunkedRequest::into_stream` で直接得る。
-///
-/// - 破棄すると取得中のタスクを中断する
-pub struct ChunkedStream {
-	fetcher: Arc<Fetcher>,
-	pos: u64,
-	buffer: Bytes,
-	buffer_start: u64,
-	pending: Option<Pending>,
-}
-
-impl ChunkedStream {
-	/// `start` から始まるチャンクの取得を開始する。
-	///
-	/// - 同じ位置を取得中なら何もしない (先読みかどうかも始めたときのまま)
-	/// - 別の位置を取得中なら中断する。中断した結果は読まない
-	/// - 先読みは `chunk_size`、読み手が待つ取得は `blocking_size` だけ取得する
-	///
-	/// # 引数
-	/// - `start`: 開始バイト。全長より小さいこと
-	/// - `prefetch`: 先読みとして始めるか
-	///
-	/// # 例
-	/// `self.request_chunk(1024, false);`
-	fn request_chunk(&mut self, start: u64, prefetch: bool) {
-		if self
-			.pending
-			.as_ref()
-			.is_some_and(|pending| pending.start == start)
-		{
-			return;
-		}
-		if let Some(previous) = self.pending.take() {
-			previous.task.abort();
-		}
-		let size = if prefetch {
-			self.fetcher.chunk_size()
-		} else {
-			self.fetcher.blocking_size()
-		};
-		let end = start.saturating_add(size).min(self.fetcher.filesize);
-		let task = tokio::spawn(Arc::clone(&self.fetcher).fetch(start, end, prefetch));
-		self.pending = Some(Pending {
-			start,
-			end,
-			prefetch,
-			task,
-		});
-	}
-
-	/// 位置を読むために待つ取得の開始バイトを返す。
-	///
-	/// - 取得中の範囲 (先読みを含む) が位置を含むなら、その開始バイト (取得をやり直さない)
-	/// - それ以外は、位置を含む `blocking_size` の境界の開始バイト
-	///
-	/// # 例
-	/// `let start = self.chunk_start(self.pos);`
-	fn chunk_start(&self, pos: u64) -> u64 {
-		if let Some(pending) = &self.pending {
-			if pending.start <= pos && pos < pending.end {
-				return pending.start;
-			}
-		}
-		let size = self.fetcher.blocking_size();
-		pos / size * size
-	}
-}
-
-impl ChunkedStream {
-	/// 失敗の記録を返す。`ChunkedRequest::failure` と同じものを共有する。
-	///
-	/// # 例
-	/// `let failure = stream.failure();`
-	pub fn failure(&self) -> ChunkFailure {
-		self.fetcher.failure.clone()
-	}
-
-	/// 取得中のチャンクを返す。試験と診断のためのもので、再生の処理からは使わない。
-	///
-	/// - 取得は読み取りの中でだけ始まるため、読み取りの直後に呼べば、その読み取りが始めた取得が分かる
-	/// - 読み手が結果を受け取った取得は含まない
-	///
-	/// # 戻り値
-	/// 取得中のチャンクの範囲。無ければ `None`
-	///
-	/// # 例
-	/// `assert_eq!(stream.in_flight(), None);`
-	#[doc(hidden)]
-	pub fn in_flight(&self) -> Option<InFlight> {
-		self.pending.as_ref().map(|pending| InFlight {
-			start: pending.start,
-			end: pending.end,
-			prefetch: pending.prefetch,
-		})
-	}
-
-	/// 読み取りの失敗を error ログに出し、記録して `io::Error` に包む。
-	///
-	/// - 取り消し (`Cancelled`) は失敗ではないため記録せず、debug ログだけにする
-	///   (止めた曲を `TrackFailed` にしないため)
-	///
-	/// # 例
-	/// `return Poll::Ready(Err(this.fail(error)));`
-	fn fail(&self, error: ChunkError) -> IoError {
-		if matches!(error, ChunkError::Cancelled) {
-			tracing::debug!(key = %self.fetcher.key.log_label(), pos = self.pos, "取り消したチャンク入力の読み取りを終えます");
-		} else {
-			tracing::error!(key = %self.fetcher.key.log_label(), pos = self.pos, %error, "チャンク入力の読み取りに失敗しました");
-			self.fetcher.failure.record(error.clone());
-		}
-		IoError::other(error)
-	}
-}
-
-impl Drop for ChunkedStream {
-	fn drop(&mut self) {
-		if let Some(pending) = self.pending.take() {
-			pending.task.abort();
-		}
-	}
-}
-
-impl AsyncRead for ChunkedStream {
-	/// バッファから返す。無ければ現在位置のチャンクを取得して待つ。
-	///
-	/// - 終端以降は 0 バイト (EOF)
-	/// - 取得の失敗は `ChunkError` を包んだ `io::Error`。同時に error ログを出し、`ChunkFailure` に記録する
-	/// - `AsyncAdapterStream` 経由では、このエラーで非同期側が止まり、トラックは終端として終わる。
-	///   失敗か終端かは `ChunkFailure` で判別する
-	/// - 直接使う場合は、エラーの後の読み取りで同じチャンクの取得をやり直す
-	/// - 先読みが失敗していたチャンクは、読み手が達したときに 1 回だけ取り直す。
-	///   先読みは読み手より数十秒早く走るため、その間の一時的な回線断で入力を失敗させない。
-	///   取り直すのは、やり直せば直りうる失敗 (`ChunkError::is_recoverable`) だけ
-	/// - 取り消した後は新しい取得を始めず `Cancelled` を返す (記録しない)
-	fn poll_read(
-		self: Pin<&mut Self>,
-		cx: &mut Context<'_>,
-		buf: &mut ReadBuf<'_>,
-	) -> Poll<IoResult<()>> {
-		let this = self.get_mut();
-		loop {
-			if this.pos >= this.fetcher.filesize || buf.remaining() == 0 {
-				return Poll::Ready(Ok(()));
-			}
-			let buffer_end = this.buffer_start + this.buffer.len() as u64;
-			if this.pos >= this.buffer_start && this.pos < buffer_end {
-				// 位置は buffer 内にあるため usize に収まる
-				let offset = (this.pos - this.buffer_start) as usize;
-				let count = buf.remaining().min(this.buffer.len() - offset);
-				buf.put_slice(&this.buffer[offset..offset + count]);
-				this.pos += count as u64;
-				let threshold =
-					this.buffer.len() as u64 * PREFETCH_NUMERATOR / PREFETCH_DENOMINATOR;
-				if this.pos - this.buffer_start >= threshold
-					&& buffer_end < this.fetcher.filesize
-					&& !this.fetcher.cancel.is_cancelled()
-				{
-					this.request_chunk(buffer_end, true);
-				}
-				return Poll::Ready(Ok(()));
-			}
-			if this.fetcher.cancel.is_cancelled() {
-				return Poll::Ready(Err(this.fail(ChunkError::Cancelled)));
-			}
-			let start = this.chunk_start(this.pos);
-			this.request_chunk(start, false);
-			let Some(pending) = this.pending.as_mut() else {
-				return Poll::Ready(Err(
-					this.fail(ChunkError::Task("取得タスクがありません".to_owned()))
-				));
-			};
-			match Pin::new(&mut pending.task).poll(cx) {
-				Poll::Pending => return Poll::Pending,
-				Poll::Ready(joined) => {
-					let prefetch = pending.prefetch;
-					this.pending = None;
-					let result =
-						joined.unwrap_or_else(|error| Err(ChunkError::Task(error.to_string())));
-					match result {
-						Ok(data) => {
-							this.buffer = data;
-							this.buffer_start = start;
-						}
-						Err(error) if prefetch && error.is_recoverable() => {
-							// pending を空にしたため、次の周回で先読みでない取得を始める
-							tracing::warn!(key = %this.fetcher.key.log_label(), start, %error, "先読みが失敗していたため取り直します");
-						}
-						Err(error) => return Poll::Ready(Err(this.fail(error))),
-					}
-				}
-			}
-		}
-	}
-}
-
-impl AsyncSeek for ChunkedStream {
-	/// 読み取り位置を変える。取得は次の読み取りで行う。
-	///
-	/// # エラー
-	/// 先頭より前への移動は `InvalidInput`
-	fn start_seek(self: Pin<&mut Self>, position: SeekFrom) -> IoResult<()> {
-		let this = self.get_mut();
-		let target = match position {
-			SeekFrom::Start(offset) => i128::from(offset),
-			SeekFrom::Current(offset) => i128::from(this.pos) + i128::from(offset),
-			SeekFrom::End(offset) => i128::from(this.fetcher.filesize) + i128::from(offset),
-		};
-		this.pos = u64::try_from(target)
-			.map_err(|_| IoError::new(ErrorKind::InvalidInput, "先頭より前へのシーク"))?;
-		Ok(())
-	}
-
-	/// シークを完了する。`start_seek` で位置が決まっているため常にすぐ終わる。
-	///
-	/// # 戻り値
-	/// 新しい位置
-	fn poll_complete(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<IoResult<u64>> {
-		Poll::Ready(Ok(self.pos))
-	}
-}
-
-#[async_trait]
-impl AsyncMediaSource for ChunkedStream {
-	/// 任意の位置へシークできる。常に true。
-	fn is_seekable(&self) -> bool {
-		true
-	}
-
-	/// 全長 (解決結果の `filesize`) を返す。通信はしない。
-	async fn byte_len(&self) -> Option<u64> {
-		Some(self.fetcher.filesize)
-	}
-}
-
-/// `Input` へ変換できる遅延入力。`create_async` のたびに同じ URL 領域を共有するストリームを作る。
-///
-/// 呼び出し方:
-/// ```ignore
-/// let request = ChunkedRequest::new(client, stream, resolver, ChunkConfig::from_config(&cfg));
-/// let failure = request.failure();
-/// let input: Input = request.into();
-/// ```
-pub struct ChunkedRequest {
-	fetcher: Arc<Fetcher>,
-	/// ミキサーの読み取りの見張り。`create_async` が作るストリームを包む
-	activity: ReadActivity,
-}
-
-impl ChunkedRequest {
+impl RangeRequest<ChunkedBackend> {
 	/// 入力を作る。通信はまだ行わない。
 	///
 	/// # 引数
@@ -758,9 +506,8 @@ impl ChunkedRequest {
 		refresher: Arc<dyn UrlRefresher>,
 		config: ChunkConfig,
 	) -> Self {
-		let config_wait_max = config.available_wait_max;
-		let activity = ReadActivity::labeled(stream.key.log_label());
-		let fetcher = Fetcher {
+		let ready = ready_at_ms(stream.available_at, config.available_wait_max);
+		Self::from_backend(ChunkedBackend {
 			client,
 			source: ArcSwap::from_pointee(Source::from_stream(&stream)),
 			key: stream.key,
@@ -769,110 +516,8 @@ impl ChunkedRequest {
 			refresher,
 			config,
 			expiry: ExpiryGate::new(),
-			ready_at_ms: AtomicI64::new(ready_at_ms(stream.available_at, config_wait_max)),
+			ready_at_ms: AtomicI64::new(ready),
 			pending_source: ArcSwapOption::empty(),
-			failure: ChunkFailure::default(),
-			cancel: ChunkCancel::new(),
-		};
-		Self {
-			fetcher: Arc::new(fetcher),
-			activity,
-		}
-	}
-
-	/// 読み取りの見張りを返す。`Input` に変換する前に取っておき、位置の問い合わせで
-	/// ミキサーが取得の待ちで止まっているかを見る。
-	///
-	/// # 例
-	/// `let activity = request.read_activity(); let input: Input = request.into();`
-	pub fn read_activity(&self) -> ReadActivity {
-		self.activity.clone()
-	}
-
-	/// 失敗の記録を返す。`Input` に変換する前に取っておき、トラックの終了時に見る。
-	///
-	/// # 例
-	/// `let failure = request.failure(); let input: Input = request.into();`
-	pub fn failure(&self) -> ChunkFailure {
-		self.fetcher.failure.clone()
-	}
-
-	/// 取り消しの口を返す。`Input` に変換する前に取っておき、曲を止めるときに `cancel` を呼ぶ。
-	///
-	/// - この入力から作ったすべてのストリームの取得を取り消す
-	///
-	/// # 例
-	/// `let cancel = request.cancel_handle(); let input: Input = request.into();`
-	pub fn cancel_handle(&self) -> ChunkCancel {
-		self.fetcher.cancel.clone()
-	}
-
-	/// 先頭位置のストリームを作る。通信はしない。
-	///
-	/// # 例
-	/// `let stream = self.make_stream();`
-	fn make_stream(&self) -> ChunkedStream {
-		ChunkedStream {
-			fetcher: Arc::clone(&self.fetcher),
-			pos: 0,
-			buffer: Bytes::new(),
-			buffer_start: 0,
-			pending: None,
-		}
-	}
-
-	/// アダプターを通さずにストリームを得る。試験用。
-	///
-	/// # 例
-	/// `let mut stream = request.into_stream(); stream.read_to_end(&mut out).await?;`
-	pub fn into_stream(self) -> ChunkedStream {
-		self.make_stream()
-	}
-}
-
-#[async_trait]
-impl Compose for ChunkedRequest {
-	/// 同期での作成は扱わない。`should_create_async` が true のため呼ばれない。
-	///
-	/// # エラー
-	/// 常に `AudioStreamError::Unsupported`
-	fn create(&mut self) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
-		Err(AudioStreamError::Unsupported)
-	}
-
-	/// ストリームを `AsyncAdapterStream` で包んで返す。通信は最初の読み取りで行う。
-	///
-	/// - ミキサーが読むのはアダプターのため、その外側を読み取りの見張り (`WatchedSource`) で包む
-	///
-	/// # エラー
-	/// 全長が 0 なら `AudioStreamError::Fail(ChunkError::Empty)`。`ChunkFailure` にも記録する
-	async fn create_async(
-		&mut self,
-	) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
-		if self.fetcher.filesize == 0 {
-			tracing::error!(key = %self.fetcher.key.log_label(), "全長 0 のストリームは再生できません");
-			self.fetcher.failure.record(ChunkError::Empty);
-			return Err(AudioStreamError::Fail(Box::new(ChunkError::Empty)));
-		}
-		let adapter = AsyncAdapterStream::new(Box::new(self.make_stream()), ADAPTER_BUFFER);
-		Ok(AudioStream {
-			input: Box::new(WatchedSource::new(adapter, self.activity.clone()))
-				as Box<dyn MediaSource>,
 		})
-	}
-
-	/// 作成は非同期で行う。常に true。
-	fn should_create_async(&self) -> bool {
-		true
-	}
-}
-
-impl From<ChunkedRequest> for Input {
-	/// 遅延入力 (`Input::Lazy`) に変換する。
-	///
-	/// # 例
-	/// `let input: Input = request.into();`
-	fn from(request: ChunkedRequest) -> Self {
-		Input::Lazy(Box::new(request))
 	}
 }

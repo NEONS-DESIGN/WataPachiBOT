@@ -1,9 +1,12 @@
-//! Range 要求で読む入力 (`chunked`・`hls`) と予備の入力 (`pipe`) が共有する型と小さな部品。
+//! Range 要求で読む入力 (`chunked`・`hls`) と予備の入力 (`pipe`) が共有する型と部品。
 //!
 //! - 取得の設定 (`ChunkConfig`)、エラー (`ChunkError`)、取り消し (`ChunkCancel`)、失敗の記録 (`ChunkFailure`)、
 //!   URL の取り直しの口 (`UrlRefresher`) を持つ
 //! - 期限の前の取り直しの判定 (`ExpiryGate`)、本文の読み取り (`read_exact_body`)、
 //!   `Content-Range` の読み取り (`parse_content_range`) を持つ
+//! - Range 要求で読む入力の本体 (`RangeStream`・`RangeRequest`) を持つ。読み取り位置とバッファ、先読み、
+//!   取得中のタスクの入れ替え、再試行、403 での取り直し、取り消し、失敗の記録はここで 1 か所にまとめる。
+//!   取得先に固有の部分 (仮想のファイルの形、1 回の要求、URL の取り直し) は `RangeBackend` の実装に置く
 //! - 取得先に固有の失敗は `SourceError` に包む。この層は取得先の型 (HLS など) を知らない
 //! - 外からは `chunked` の再輸出 (`crate::audio::chunked::ChunkError` など) で使う
 //!
@@ -16,16 +19,28 @@
 
 use std::error::Error as StdError;
 use std::fmt;
+use std::future::Future;
+use std::io::{Error as IoError, ErrorKind, Result as IoResult, SeekFrom};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use reqwest::StatusCode;
+use songbird::input::{
+	AsyncAdapterStream, AsyncMediaSource, AudioStream, AudioStreamError, Compose, Input,
+};
+use symphonia::core::io::MediaSource;
+use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio::time::sleep;
 
+use crate::audio::watch::{ReadActivity, WatchedSource};
 use crate::config::Config;
 use crate::db::now_secs;
 use crate::domain::{ResolveError, ResolvedStream, TrackKey};
@@ -688,4 +703,771 @@ pub(crate) fn header_map(
 		}
 	}
 	map
+}
+
+/// 入力の種類ごとのログの文言。`RangeBackend::TEXTS` に置く。
+///
+/// - 文言に URL を入れないこと
+///
+/// 呼び出し方:
+/// ```ignore
+/// const TEXTS: RangeTexts = RangeTexts {
+///     early_refresh_failed: "期限前の URL の取り直しに失敗しました。今の URL を使い続けます",
+///     read_cancelled: "取り消したチャンク入力の読み取りを終えます",
+///     read_failed: "チャンク入力の読み取りに失敗しました",
+///     empty: "全長 0 のストリームは再生できません",
+/// };
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct RangeTexts {
+	/// 期限前の取り直しに失敗し、今の URL を使い続けるときの警告
+	pub early_refresh_failed: &'static str,
+	/// 取り消した後の読み取りを終えるときの debug ログ
+	pub read_cancelled: &'static str,
+	/// 読み取りが失敗で終わるときの error ログ
+	pub read_failed: &'static str,
+	/// 中身が無く再生できないときの error ログ
+	pub empty: &'static str,
+}
+
+/// Range 要求で読む入力 (`RangeStream`) の、取得先に固有の部分。
+///
+/// - 共通の側 (`RangeStream`・`RangeRequest`) が持つもの: 読み取り位置とバッファ、取得中のタスク 1 つ、先読み、
+///   再試行の回数と待ち、403 での取り直しの順序、期限前の取り直しの失敗の扱い、取り消し、失敗の記録
+/// - 取得先が持つもの: 仮想のファイルの形 (全長・メモリから返す見出し)、1 回の取得の範囲の決め方、
+///   範囲から要求の相手への直し方、1 回の要求、URL の取り直し、期限の判定、取得の前の待ち
+/// - 返す future は `Send` であること (取得は `tokio::spawn` したタスクで走らせるため)
+/// - `RangeRequest::from_backend` は crate の中だけで使える。外からは `ChunkedRequest::new`・`HlsRequest::new` で作る
+///
+/// 呼び出し方 (crate の中):
+/// ```ignore
+/// impl RangeBackend for MyBackend { /* ... */ }
+/// let request = RangeRequest::from_backend(MyBackend::new(...));
+/// let input: Input = request.into();
+/// ```
+pub trait RangeBackend: Send + Sync + 'static {
+	/// 仮想のファイルの範囲を、要求の相手の言葉 (断片の番号とその中の位置など) に直したもの。
+	type Target: Send + Sync + 'static;
+
+	/// ログの文言。
+	const TEXTS: RangeTexts;
+
+	/// 曲の識別子。ログに出す。
+	///
+	/// # 例
+	/// `let label = backend.key().log_label();`
+	fn key(&self) -> &TrackKey;
+
+	/// チャンク取得の設定。1 回の取得量と試行回数を共通の側が読む。
+	///
+	/// # 例
+	/// `let attempts = backend.config().attempts.max(1);`
+	fn config(&self) -> &ChunkConfig;
+
+	/// 仮想のファイルの全長。`byte_len` と `SeekFrom::End` に使う。
+	///
+	/// # 例
+	/// `let total = backend.total_len();`
+	fn total_len(&self) -> u64;
+
+	/// 仮想のファイルの先頭の、メモリから返す範囲 (HLS の組み直した見出しなど)。無ければ空。
+	///
+	/// - この範囲の読み取りは通信せず、取り消した後も読める
+	/// - 全長がこの長さ以下なら中身が無いとみなし、入力を作らない (`ChunkError::Empty`)
+	///
+	/// # 例
+	/// `let head = backend.head();`
+	fn head(&self) -> &[u8] {
+		&[]
+	}
+
+	/// `start` から始める 1 回の取得の終わり (含まない) を決める。
+	///
+	/// # 引数
+	/// - `start`: 仮想のファイルの開始バイト
+	/// - `size`: 共通の側が決めた取得量 (先読みは `chunk_size`、読み手が待つ取得は `initial_chunk_size`)。1 以上
+	///
+	/// # 戻り値
+	/// 終わりのバイト (含まない)。`start` より大きいこと
+	///
+	/// # エラー
+	/// `start` から取得できない (HLS の断片の中身の外など)
+	///
+	/// # 例
+	/// `let end = backend.chunk_end(start, size)?;`
+	fn chunk_end(&self, start: u64, size: u64) -> Result<u64, ChunkError>;
+
+	/// 読み手が位置 `pos` を読むために待つ取得の開始バイトを決める。取得中の範囲が位置を含むときは呼ばれない。
+	///
+	/// # 引数
+	/// - `pos`: 仮想のファイルの読み取り位置。見出しの範囲の外で、全長より前
+	/// - `size`: 読み手が待つ取得の大きさ (`initial_chunk_size`)。1 以上
+	///
+	/// # 戻り値
+	/// 開始バイト (`pos` 以下)
+	///
+	/// # エラー
+	/// 位置から取得できない (HLS の断片の中身の外など)
+	///
+	/// # 例
+	/// `let start = backend.blocking_start(pos, size)?;`
+	fn blocking_start(&self, pos: u64, size: u64) -> Result<u64, ChunkError>;
+
+	/// 仮想のファイルの範囲を、要求の相手の言葉に直す。取得の初めに 1 回だけ呼ぶ。
+	///
+	/// # 引数
+	/// - `start`: 仮想のファイルの開始バイト
+	/// - `end`: 終了バイト (含まない)。`chunk_end` で決めた値
+	///
+	/// # エラー
+	/// 直せない範囲。再試行せずに返す
+	///
+	/// # 例
+	/// `let target = backend.locate(start, end)?;`
+	fn locate(&self, start: u64, end: u64) -> Result<Self::Target, ChunkError>;
+
+	/// 通信せずに返せるなら返す (解いた断片の持ち分など)。取得の初めに 1 回だけ呼ぶ。
+	///
+	/// # 戻り値
+	/// 範囲のバイト列。持っていなければ None
+	///
+	/// # 例
+	/// `if let Some(data) = backend.cached(&target) { return Ok(data); }`
+	fn cached(&self, _target: &Self::Target) -> Option<Bytes> {
+		None
+	}
+
+	/// 試行の前に、期限による取り直しが要るかを判定する。試行のたびに呼ぶ。
+	///
+	/// - 要ると判定したら、次の判定を間隔の後に延ばす (`ExpiryGate`)
+	///
+	/// # 引数
+	/// - `prefetch`: 先読みの取得か
+	///
+	/// # 戻り値
+	/// 取り直すべきなら今の URL の期限 (UNIX 秒)。要らなければ None
+	///
+	/// # 例
+	/// `if let Some(expires_at) = backend.refresh_due(prefetch) { ... }`
+	fn refresh_due(&self, prefetch: bool) -> Option<i64>;
+
+	/// URL を取り直して差し替える。
+	///
+	/// # 引数
+	/// - `early`: 期限前の取り直しか (false は 403 を受けたとき)
+	///
+	/// # エラー
+	/// 取り直しの失敗。403 の後の失敗は再試行せずに入力の失敗になる
+	///
+	/// # 例
+	/// `backend.refresh(false).await?;`
+	fn refresh(&self, early: bool) -> impl Future<Output = Result<(), ChunkError>> + Send;
+
+	/// 期限の判定と取り直しの後、要求の直前に待つ。試行のたびに呼ぶ。既定は何もしない。
+	///
+	/// # 例
+	/// `backend.before_fetch().await;`
+	fn before_fetch(&self) -> impl Future<Output = ()> + Send {
+		async {}
+	}
+
+	/// 範囲を 1 回だけ要求する。
+	///
+	/// # 引数
+	/// - `target`: `locate` で直した範囲
+	///
+	/// # 戻り値
+	/// 範囲のバイト列 (長さは仮想のファイルの範囲の大きさ)
+	///
+	/// # エラー
+	/// 403 は `Forbidden` (取り直してから再試行する)。一時的な失敗 (`ChunkError::is_transient`) は待って再試行し、
+	/// それ以外はその場で返す
+	///
+	/// # 例
+	/// `let data = backend.fetch_once(&target).await?;`
+	fn fetch_once(
+		&self,
+		target: &Self::Target,
+	) -> impl Future<Output = Result<Bytes, ChunkError>> + Send;
+
+	/// 403 を受けたことを警告のログに出す。
+	///
+	/// # 例
+	/// `backend.log_forbidden(&target);`
+	fn log_forbidden(&self, target: &Self::Target);
+
+	/// 試行の失敗 (403 以外) を警告のログに出す。
+	///
+	/// # 引数
+	/// - `target`: 試行の範囲
+	/// - `attempt`: 0 から数えた試行の番号
+	/// - `error`: 失敗
+	///
+	/// # 例
+	/// `backend.log_attempt_failed(&target, attempt, &error);`
+	fn log_attempt_failed(&self, target: &Self::Target, attempt: u32, error: &ChunkError);
+}
+
+/// 取得の共有部分。ストリームと取得タスクが `Arc` で共有する。
+struct RangeCore<B> {
+	backend: B,
+	failure: ChunkFailure,
+	cancel: ChunkCancel,
+}
+
+impl<B: RangeBackend> RangeCore<B> {
+	/// 先読みの 1 回の取得量を返す。
+	///
+	/// # 戻り値
+	/// `chunk_size`。0 の設定でも止まらないよう 1 以上にする
+	///
+	/// # 例
+	/// `let size = core.chunk_size();`
+	fn chunk_size(&self) -> u64 {
+		self.backend.config().chunk_size.max(1)
+	}
+
+	/// 読み手が待つ取得の大きさを返す。
+	///
+	/// # 戻り値
+	/// `initial_chunk_size`。0 または `chunk_size` 以上なら `chunk_size`
+	///
+	/// # 例
+	/// `let size = core.blocking_size();`
+	fn blocking_size(&self) -> u64 {
+		match self.backend.config().initial_chunk_size {
+			0 => self.chunk_size(),
+			size => size.min(self.chunk_size()),
+		}
+	}
+
+	/// 範囲を取得する。再試行と URL の取り直しを含み、取り消しと競わせる。
+	///
+	/// - 取り消されたら、取得・待ち・取り直しのどこにいても `Cancelled` で終わる
+	///
+	/// # 引数
+	/// - `start`: 仮想のファイルの開始バイト
+	/// - `end`: 終了バイト (含まない)。`chunk_end` で決めた値
+	/// - `prefetch`: 先読みか
+	///
+	/// # 戻り値
+	/// 取得したバイト列 (長さは `end - start`)
+	///
+	/// # エラー
+	/// `fetch_with_retry` のエラー、取り消しは `Cancelled`
+	///
+	/// # 例
+	/// `let data = Arc::clone(&core).fetch(0, 1024, false).await?;`
+	async fn fetch(
+		self: Arc<Self>,
+		start: u64,
+		end: u64,
+		prefetch: bool,
+	) -> Result<Bytes, ChunkError> {
+		tokio::select! {
+			biased;
+			() = self.cancel.cancelled() => Err(ChunkError::Cancelled),
+			result = self.fetch_with_retry(start, end, prefetch) => result,
+		}
+	}
+
+	/// 範囲を取得する。再試行と URL の取り直しを含む。
+	///
+	/// - 初めに範囲を取得先の言葉に直し (`locate`)、通信せずに返せれば返す (`cached`)
+	/// - 試行の前に期限を確認し (`refresh_due`)、要れば先に取り直す。取り直しが失敗しても
+	///   期限の前なら警告して今の URL を使い続ける (まだ使えるため)。期限を過ぎていれば失敗を返す
+	/// - 要求の直前に取得先の待ち (`before_fetch`) を行う
+	/// - 403 なら取り直して同じ範囲を待たずに要求する (最後の試行では取り直さない)。
+	///   一時的な失敗 (`is_transient`) は `RETRY_DELAY` 待って再試行する
+	/// - 恒久的な失敗と、403 の後の取り直しの失敗は再試行せずに返す
+	///
+	/// # 引数
+	/// - `start`: 仮想のファイルの開始バイト
+	/// - `end`: 終了バイト (含まない)
+	/// - `prefetch`: 先読みか
+	///
+	/// # 戻り値
+	/// 取得したバイト列 (長さは `end - start`)
+	///
+	/// # エラー
+	/// 試行回数を使い切ったときは最後の失敗。直せない範囲、恒久的な失敗、取り直しの失敗はその場で返す
+	///
+	/// # 例
+	/// `let data = self.fetch_with_retry(0, 1024, true).await?;`
+	async fn fetch_with_retry(
+		&self,
+		start: u64,
+		end: u64,
+		prefetch: bool,
+	) -> Result<Bytes, ChunkError> {
+		let backend = &self.backend;
+		let target = backend.locate(start, end)?;
+		if let Some(data) = backend.cached(&target) {
+			return Ok(data);
+		}
+		let attempts = backend.config().attempts.max(1);
+		let mut last_error = ChunkError::Timeout;
+		for attempt in 0..attempts {
+			let is_last = attempt + 1 == attempts;
+			if attempt > 0 && !matches!(last_error, ChunkError::Forbidden) {
+				sleep(RETRY_DELAY).await;
+			}
+			if let Some(expires_at) = backend.refresh_due(prefetch) {
+				if let Err(error) = backend.refresh(true).await {
+					if now_secs() >= expires_at {
+						return Err(error);
+					}
+					tracing::warn!(key = %backend.key().log_label(), %error, "{}", B::TEXTS.early_refresh_failed);
+				}
+			}
+			backend.before_fetch().await;
+			match backend.fetch_once(&target).await {
+				Ok(data) => return Ok(data),
+				Err(ChunkError::Forbidden) => {
+					backend.log_forbidden(&target);
+					if !is_last {
+						backend.refresh(false).await?;
+					}
+					last_error = ChunkError::Forbidden;
+				}
+				Err(error) => {
+					backend.log_attempt_failed(&target, attempt, &error);
+					if !error.is_transient() {
+						return Err(error);
+					}
+					last_error = error;
+				}
+			}
+		}
+		Err(last_error)
+	}
+}
+
+/// 取得中のチャンク。
+///
+/// - `prefetch` は先読みで始めた取得か。先読みの失敗は読み手が達したときに取り直す
+/// - `end` は取得する範囲の終わり (含まない)
+struct Pending {
+	start: u64,
+	end: u64,
+	prefetch: bool,
+	task: JoinHandle<Result<Bytes, ChunkError>>,
+}
+
+/// Range 要求で読み進めるストリーム。`AsyncRead + AsyncSeek + AsyncMediaSource`。
+///
+/// - 通常は `RangeRequest` を `Input` に変換して使う。試験では `RangeRequest::into_stream` で直接得る
+/// - 取得中のタスクは 1 つだけ持つ。別のチャンクを要求するときは前のタスクを中断し、その結果は読まない
+///   (シーク前の取得が新しい位置のバッファを上書きしない)
+/// - 破棄すると取得中のタスクを中断する
+///
+/// 呼び出し方:
+/// ```ignore
+/// let mut stream = request.into_stream();
+/// stream.read_to_end(&mut out).await?;
+/// ```
+pub struct RangeStream<B: RangeBackend> {
+	core: Arc<RangeCore<B>>,
+	pos: u64,
+	buffer: Bytes,
+	buffer_start: u64,
+	pending: Option<Pending>,
+}
+
+impl<B: RangeBackend> RangeStream<B> {
+	/// 取得先を返す。取得先に固有の診断 (解いた断片の番号など) に使う。
+	///
+	/// # 例
+	/// `let segments = stream.backend().decrypted.segments();`
+	pub(crate) fn backend(&self) -> &B {
+		&self.core.backend
+	}
+
+	/// 失敗の記録を返す。作った `RangeRequest::failure` と同じものを共有する。
+	///
+	/// # 例
+	/// `let failure = stream.failure();`
+	pub fn failure(&self) -> ChunkFailure {
+		self.core.failure.clone()
+	}
+
+	/// 取得中のチャンクを返す。試験と診断のためのもので、再生の処理からは使わない。
+	///
+	/// - 取得は読み取りの中でだけ始まるため、読み取りの直後に呼べば、その読み取りが始めた取得が分かる
+	/// - 読み手が結果を受け取った取得は含まない
+	///
+	/// # 戻り値
+	/// 取得中のチャンクの範囲。無ければ `None`
+	///
+	/// # 例
+	/// `assert_eq!(stream.in_flight(), None);`
+	#[doc(hidden)]
+	pub fn in_flight(&self) -> Option<InFlight> {
+		self.pending.as_ref().map(|pending| InFlight {
+			start: pending.start,
+			end: pending.end,
+			prefetch: pending.prefetch,
+		})
+	}
+
+	/// `start` から始まるチャンクの取得を開始する。
+	///
+	/// - 同じ位置を取得中なら何もしない (先読みかどうかも始めたときのまま)
+	/// - 範囲の終わりは取得先が決める (`chunk_end`)。決められなければ、取得中のタスクを残したまま失敗を返す
+	/// - 別の位置を取得中なら中断する。中断した結果は読まない
+	/// - 先読みは `chunk_size`、読み手が待つ取得は `blocking_size` を取得先に渡す
+	///
+	/// # 引数
+	/// - `start`: 仮想のファイルの開始バイト。全長より小さいこと
+	/// - `prefetch`: 先読みとして始めるか
+	///
+	/// # エラー
+	/// `chunk_end` のエラー
+	///
+	/// # 例
+	/// `self.request_chunk(1024, false)?;`
+	fn request_chunk(&mut self, start: u64, prefetch: bool) -> Result<(), ChunkError> {
+		if self
+			.pending
+			.as_ref()
+			.is_some_and(|pending| pending.start == start)
+		{
+			return Ok(());
+		}
+		let size = if prefetch {
+			self.core.chunk_size()
+		} else {
+			self.core.blocking_size()
+		};
+		let end = self.core.backend.chunk_end(start, size)?;
+		if let Some(previous) = self.pending.take() {
+			previous.task.abort();
+		}
+		let task = tokio::spawn(Arc::clone(&self.core).fetch(start, end, prefetch));
+		self.pending = Some(Pending {
+			start,
+			end,
+			prefetch,
+			task,
+		});
+		Ok(())
+	}
+
+	/// 位置を読むために待つ取得の開始バイトを返す。
+	///
+	/// - 取得中の範囲 (先読みを含む) が位置を含むなら、その開始バイト (取得をやり直さない)
+	/// - それ以外は取得先が決める (`blocking_start`)
+	///
+	/// # エラー
+	/// `blocking_start` のエラー
+	///
+	/// # 例
+	/// `let start = self.chunk_start(self.pos)?;`
+	fn chunk_start(&self, pos: u64) -> Result<u64, ChunkError> {
+		if let Some(pending) = &self.pending {
+			if pending.start <= pos && pos < pending.end {
+				return Ok(pending.start);
+			}
+		}
+		self.core
+			.backend
+			.blocking_start(pos, self.core.blocking_size())
+	}
+
+	/// 読み取りの失敗を error ログに出し、記録して `io::Error` に包む。
+	///
+	/// - 取り消し (`Cancelled`) は失敗ではないため記録せず、debug ログだけにする
+	///   (止めた曲を `TrackFailed` にしないため)
+	///
+	/// # 例
+	/// `return Poll::Ready(Err(this.fail(error)));`
+	fn fail(&self, error: ChunkError) -> IoError {
+		let key = self.core.backend.key().log_label();
+		if matches!(error, ChunkError::Cancelled) {
+			tracing::debug!(key = %key, pos = self.pos, "{}", B::TEXTS.read_cancelled);
+		} else {
+			tracing::error!(key = %key, pos = self.pos, %error, "{}", B::TEXTS.read_failed);
+			self.core.failure.record(error.clone());
+		}
+		IoError::other(error)
+	}
+}
+
+impl<B: RangeBackend> Drop for RangeStream<B> {
+	/// 入力を捨てるときに、取得中のチャンクのタスクを止める。
+	///
+	/// - 止めないと、捨てた入力のための取得が終わるまで通信が続く
+	///
+	/// # 例
+	/// `drop(stream);`
+	fn drop(&mut self) {
+		if let Some(pending) = self.pending.take() {
+			pending.task.abort();
+		}
+	}
+}
+
+impl<B: RangeBackend> AsyncRead for RangeStream<B> {
+	/// 見出しの範囲はメモリから返す。それ以外はバッファから返し、無ければ現在位置のチャンクを取得して待つ。
+	///
+	/// - 終端以降は 0 バイト (EOF)
+	/// - 1 回の読み取りで見出しとその後をまたがない (見出しの終わりで短く返す)
+	/// - 取得の失敗は `ChunkError` を包んだ `io::Error`。同時に error ログを出し、`ChunkFailure` に記録する
+	/// - `AsyncAdapterStream` 経由では、このエラーで非同期側が止まり、トラックは終端として終わる。
+	///   失敗か終端かは `ChunkFailure` で判別する
+	/// - 直接使う場合は、エラーの後の読み取りで同じチャンクの取得をやり直す
+	/// - 先読みが失敗していたチャンクは、読み手が達したときに 1 回だけ取り直す。
+	///   先読みは読み手より数十秒早く走るため、その間の一時的な回線断で入力を失敗させない。
+	///   取り直すのは、やり直せば直りうる失敗 (`ChunkError::is_recoverable`) だけ
+	/// - 取り消した後は新しい取得を始めず `Cancelled` を返す (記録しない)。見出しの範囲は取り消した後も読める
+	fn poll_read(
+		self: Pin<&mut Self>,
+		cx: &mut Context<'_>,
+		buf: &mut ReadBuf<'_>,
+	) -> Poll<IoResult<()>> {
+		let this = self.get_mut();
+		let total = this.core.backend.total_len();
+		let head_len = this.core.backend.head().len() as u64;
+		loop {
+			if this.pos >= total || buf.remaining() == 0 {
+				return Poll::Ready(Ok(()));
+			}
+			if this.pos < head_len {
+				let head = this.core.backend.head();
+				// 位置は見出しの中にあるため usize に収まる
+				let offset = this.pos as usize;
+				let count = buf.remaining().min(head.len() - offset);
+				buf.put_slice(&head[offset..offset + count]);
+				this.pos += count as u64;
+				return Poll::Ready(Ok(()));
+			}
+			let buffer_end = this.buffer_start + this.buffer.len() as u64;
+			if this.pos >= this.buffer_start && this.pos < buffer_end {
+				// 位置は buffer 内にあるため usize に収まる
+				let offset = (this.pos - this.buffer_start) as usize;
+				let count = buf.remaining().min(this.buffer.len() - offset);
+				buf.put_slice(&this.buffer[offset..offset + count]);
+				this.pos += count as u64;
+				let threshold =
+					this.buffer.len() as u64 * PREFETCH_NUMERATOR / PREFETCH_DENOMINATOR;
+				if this.pos - this.buffer_start >= threshold
+					&& buffer_end < total
+					&& !this.core.cancel.is_cancelled()
+				{
+					// 先読みを始められない位置なら何もしない (読み手が達したときに待つ取得で失敗を返す)
+					let _ = this.request_chunk(buffer_end, true);
+				}
+				return Poll::Ready(Ok(()));
+			}
+			if this.core.cancel.is_cancelled() {
+				return Poll::Ready(Err(this.fail(ChunkError::Cancelled)));
+			}
+			let start = match this
+				.chunk_start(this.pos)
+				.and_then(|start| this.request_chunk(start, false).map(|()| start))
+			{
+				Ok(start) => start,
+				Err(error) => return Poll::Ready(Err(this.fail(error))),
+			};
+			let Some(pending) = this.pending.as_mut() else {
+				return Poll::Ready(Err(
+					this.fail(ChunkError::Task("取得タスクがありません".to_owned()))
+				));
+			};
+			match Pin::new(&mut pending.task).poll(cx) {
+				Poll::Pending => return Poll::Pending,
+				Poll::Ready(joined) => {
+					let prefetch = pending.prefetch;
+					this.pending = None;
+					let result =
+						joined.unwrap_or_else(|error| Err(ChunkError::Task(error.to_string())));
+					match result {
+						Ok(data) => {
+							this.buffer = data;
+							this.buffer_start = start;
+						}
+						Err(error) if prefetch && error.is_recoverable() => {
+							// pending を空にしたため、次の周回で先読みでない取得を始める
+							tracing::warn!(key = %this.core.backend.key().log_label(), start, %error, "先読みが失敗していたため取り直します");
+						}
+						Err(error) => return Poll::Ready(Err(this.fail(error))),
+					}
+				}
+			}
+		}
+	}
+}
+
+impl<B: RangeBackend> AsyncSeek for RangeStream<B> {
+	/// 読み取り位置を変える。取得は次の読み取りで行う。
+	///
+	/// # エラー
+	/// 先頭より前への移動は `InvalidInput`
+	fn start_seek(self: Pin<&mut Self>, position: SeekFrom) -> IoResult<()> {
+		let this = self.get_mut();
+		let target = match position {
+			SeekFrom::Start(offset) => i128::from(offset),
+			SeekFrom::Current(offset) => i128::from(this.pos) + i128::from(offset),
+			SeekFrom::End(offset) => i128::from(this.core.backend.total_len()) + i128::from(offset),
+		};
+		this.pos = u64::try_from(target)
+			.map_err(|_| IoError::new(ErrorKind::InvalidInput, "先頭より前へのシーク"))?;
+		Ok(())
+	}
+
+	/// シークを完了する。`start_seek` で位置が決まっているため常にすぐ終わる。
+	///
+	/// # 戻り値
+	/// 新しい位置
+	fn poll_complete(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<IoResult<u64>> {
+		Poll::Ready(Ok(self.pos))
+	}
+}
+
+#[async_trait]
+impl<B: RangeBackend> AsyncMediaSource for RangeStream<B> {
+	/// 任意の位置へシークできる。常に true。
+	fn is_seekable(&self) -> bool {
+		true
+	}
+
+	/// 全長 (`RangeBackend::total_len`) を返す。通信はしない。
+	async fn byte_len(&self) -> Option<u64> {
+		Some(self.core.backend.total_len())
+	}
+}
+
+/// `Input` へ変換できる遅延入力。`create_async` のたびに同じ取得先を共有するストリームを作る。
+///
+/// 呼び出し方:
+/// ```ignore
+/// let request = RangeRequest::from_backend(backend);
+/// let failure = request.failure(); // バックエンドがトラックの終了時に failure.get() を見る
+/// let cancel = request.cancel_handle(); // 曲を止めるときに cancel.cancel()
+/// let input: Input = request.into();
+/// ```
+pub struct RangeRequest<B: RangeBackend> {
+	core: Arc<RangeCore<B>>,
+	/// ミキサーの読み取りの見張り。`create_async` が作るストリームを包む
+	activity: ReadActivity,
+}
+
+impl<B: RangeBackend> RangeRequest<B> {
+	/// 取得先から入力を作る。通信はしない。
+	///
+	/// - 読み取りの見張りには曲の識別子のラベルを付ける
+	///
+	/// # 引数
+	/// - `backend`: 取得先
+	///
+	/// # 例
+	/// `let request = RangeRequest::from_backend(backend);`
+	pub(crate) fn from_backend(backend: B) -> Self {
+		let activity = ReadActivity::labeled(backend.key().log_label());
+		Self {
+			core: Arc::new(RangeCore {
+				backend,
+				failure: ChunkFailure::default(),
+				cancel: ChunkCancel::new(),
+			}),
+			activity,
+		}
+	}
+
+	/// 読み取りの見張りを返す。`Input` に変換する前に取っておき、位置の問い合わせで
+	/// ミキサーが取得の待ちで止まっているかを見る。
+	///
+	/// # 例
+	/// `let activity = request.read_activity(); let input: Input = request.into();`
+	pub fn read_activity(&self) -> ReadActivity {
+		self.activity.clone()
+	}
+
+	/// 失敗の記録を返す。`Input` に変換する前に取っておき、トラックの終了時に見る。
+	///
+	/// # 例
+	/// `let failure = request.failure(); let input: Input = request.into();`
+	pub fn failure(&self) -> ChunkFailure {
+		self.core.failure.clone()
+	}
+
+	/// 取り消しの口を返す。`Input` に変換する前に取っておき、曲を止めるときに `cancel` を呼ぶ。
+	///
+	/// - この入力から作ったすべてのストリームの取得を取り消す
+	///
+	/// # 例
+	/// `let cancel = request.cancel_handle(); let input: Input = request.into();`
+	pub fn cancel_handle(&self) -> ChunkCancel {
+		self.core.cancel.clone()
+	}
+
+	/// 先頭位置のストリームを作る。通信はしない。
+	///
+	/// # 例
+	/// `let stream = self.make_stream();`
+	fn make_stream(&self) -> RangeStream<B> {
+		RangeStream {
+			core: Arc::clone(&self.core),
+			pos: 0,
+			buffer: Bytes::new(),
+			buffer_start: 0,
+			pending: None,
+		}
+	}
+
+	/// アダプターを通さずにストリームを得る。試験用。
+	///
+	/// # 例
+	/// `let mut stream = request.into_stream(); stream.read_to_end(&mut out).await?;`
+	pub fn into_stream(self) -> RangeStream<B> {
+		self.make_stream()
+	}
+}
+
+#[async_trait]
+impl<B: RangeBackend> Compose for RangeRequest<B> {
+	/// 同期での作成は扱わない。`should_create_async` が true のため呼ばれない。
+	///
+	/// # エラー
+	/// 常に `AudioStreamError::Unsupported`
+	fn create(&mut self) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
+		Err(AudioStreamError::Unsupported)
+	}
+
+	/// ストリームを `AsyncAdapterStream` で包んで返す。通信は最初の読み取り (見出しの後) で行う。
+	///
+	/// - ミキサーが読むのはアダプターのため、その外側を読み取りの見張り (`WatchedSource`) で包む
+	///
+	/// # エラー
+	/// 中身が無い (全長が見出しの大きさ以下) なら `AudioStreamError::Fail(ChunkError::Empty)`。`ChunkFailure` にも記録する
+	async fn create_async(
+		&mut self,
+	) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
+		let backend = &self.core.backend;
+		if backend.total_len() <= backend.head().len() as u64 {
+			tracing::error!(key = %backend.key().log_label(), "{}", B::TEXTS.empty);
+			self.core.failure.record(ChunkError::Empty);
+			return Err(AudioStreamError::Fail(Box::new(ChunkError::Empty)));
+		}
+		let adapter = AsyncAdapterStream::new(Box::new(self.make_stream()), ADAPTER_BUFFER);
+		Ok(AudioStream {
+			input: Box::new(WatchedSource::new(adapter, self.activity.clone()))
+				as Box<dyn MediaSource>,
+		})
+	}
+
+	/// 作成は非同期で行う。常に true。
+	fn should_create_async(&self) -> bool {
+		true
+	}
+}
+
+impl<B: RangeBackend> From<RangeRequest<B>> for Input {
+	/// 遅延入力 (`Input::Lazy`) に変換する。
+	///
+	/// # 例
+	/// `let input: Input = request.into();`
+	fn from(request: RangeRequest<B>) -> Self {
+		Input::Lazy(Box::new(request))
+	}
 }

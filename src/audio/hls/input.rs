@@ -24,8 +24,9 @@
 //! - 取り直した一覧の断片の数か `EXTINF` が目録と違えば、バイト位置が使えないため入力を失敗させる (`PlaylistChanged`)。
 //!   応答の `Content-Range` の全長が目録の断片の全長と違うときも失敗させる (`SegmentLengthChanged`)
 //! - 取り直した一覧の URL も `HostPolicy` で確かめる (`fetch_playlist`)。断片の要求の前にも URL を確かめ直す
-//! - 取り消し (`ChunkCancel`)・失敗の記録 (`ChunkFailure`)・読み取りの見張り (`ReadActivity`) は `ChunkedRequest` と同じ型を使い、
-//!   音声のバックエンドからは同じに見える。取り消しは失敗として記録しない
+//! - 読み取り・先読み・再試行・取り消し (`ChunkCancel`)・失敗の記録 (`ChunkFailure`)・読み取りの見張り (`ReadActivity`) は
+//!   `ranged::RangeStream` が行い、`ChunkedRequest` と共有する。音声のバックエンドからは同じに見える。
+//!   取り消しは失敗として記録しない。ここに置くのは、この取得先に固有の部分 (`HlsBackend`) だけ
 //! - 一覧と断片の URL は署名を含むため、ログにもエラーにも URL を出さない
 //!
 //! 注意:
@@ -45,26 +46,15 @@
 //! let input: Input = request.into();
 //! ```
 
-use std::future::Future;
-use std::io::{Error as IoError, ErrorKind, Result as IoResult, SeekFrom};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use async_trait::async_trait;
 use bytes::Bytes;
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use reqwest::{Client, StatusCode};
-use songbird::input::{
-	AsyncAdapterStream, AsyncMediaSource, AudioStream, AudioStreamError, Compose, Input,
-};
-use symphonia::core::io::MediaSource;
-use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
-use tokio::task::JoinHandle;
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use url::Url;
 
 use super::encrypted::{fetch_payload, slice_payload, DecryptedCache, WholeSegment};
@@ -74,12 +64,10 @@ use super::{
 	SegmentCipher,
 };
 use crate::audio::ranged::{
-	read_exact_body, ChunkCancel, ChunkConfig, ChunkError, ChunkFailure, ExpiryGate, InFlight,
-	UrlRefresher, ADAPTER_BUFFER, PREFETCH_DENOMINATOR, PREFETCH_NUMERATOR, RETRY_DELAY,
+	read_exact_body, ChunkConfig, ChunkError, ExpiryGate, RangeBackend, RangeRequest, RangeStream,
+	RangeTexts, UrlRefresher,
 };
-use crate::audio::watch::{ReadActivity, WatchedSource};
 use crate::config::{Config, HlsSourceConfig};
-use crate::db::now_secs;
 use crate::domain::{HlsCookie, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey};
 
 /// 最初の取得先 (目録の URL・鍵・解決結果の Cookie) の世代。
@@ -219,8 +207,12 @@ fn store_if_newer(sources: &ArcSwap<SegmentSources>, fresh: SegmentSources) -> b
 	previous.generation < fresh.generation
 }
 
-/// 取得の共有部分。ストリームと取得タスクが `Arc` で共有する。
-struct HlsFetcher {
+/// 断片の目録の仮想のファイルを読む取得先。`HlsStream` の中で使う。
+///
+/// - 仮想のファイルは「見出し + 断片の中身をつないだもの」。見出しはメモリから返す
+/// - 1 回の取得は 1 つの断片の中身に収め、断片の中身の終わりで切る。暗号化した目録は断片の中身を丸ごと取って解く
+/// - 一覧と鍵の取り直し、断片の全長の変化の検知、解いた断片の持ち分はここで行う
+pub struct HlsBackend {
 	client: Client,
 	key: TrackKey,
 	format_id: String,
@@ -235,45 +227,18 @@ struct HlsFetcher {
 	hls: HlsRefreshConfig,
 	/// 期限前の取り直しを `expiry_recheck_interval` に 1 回ずつ許す門
 	expiry: ExpiryGate,
-	failure: ChunkFailure,
-	cancel: ChunkCancel,
 }
 
-impl HlsFetcher {
+impl HlsBackend {
 	/// 目録が暗号化した断片を指すか。暗号化した目録は断片を丸ごと取って解く読み方にする。
 	///
 	/// # 戻り値
 	/// 目録が鍵を持てば true
 	///
 	/// # 例
-	/// `if self.fetcher.is_encrypted() { ... }`
+	/// `if self.is_encrypted() { ... }`
 	fn is_encrypted(&self) -> bool {
 		self.index.cipher().is_some()
-	}
-
-	/// 先読みの 1 回の取得量を返す。
-	///
-	/// # 戻り値
-	/// `chunk_size`。0 の設定でも止まらないよう 1 以上にする
-	///
-	/// # 例
-	/// `let end = start + fetcher.chunk_size();`
-	fn chunk_size(&self) -> u64 {
-		self.chunk.chunk_size.max(1)
-	}
-
-	/// 読み手が待つ取得の大きさを返す。
-	///
-	/// # 戻り値
-	/// `initial_chunk_size`。0 または `chunk_size` 以上なら `chunk_size`
-	///
-	/// # 例
-	/// `let size = fetcher.blocking_size();`
-	fn blocking_size(&self) -> u64 {
-		match self.chunk.initial_chunk_size {
-			0 => self.chunk_size(),
-			size => size.min(self.chunk_size()),
-		}
 	}
 
 	/// 仮想のファイルの位置を中身に含む断片の番号を返す。
@@ -346,8 +311,8 @@ impl HlsFetcher {
 	/// 取り直すべきなら今の URL の期限 (UNIX 秒)。期限が不明 (None)、余裕がある、前回の試みから間が無いときは None
 	///
 	/// # 例
-	/// `if let Some(expires_at) = self.refresh_due(prefetch) { ... }`
-	fn refresh_due(&self, prefetch: bool) -> Option<i64> {
+	/// `if let Some(expires_at) = self.expiry_due(prefetch) { ... }`
+	fn expiry_due(&self, prefetch: bool) -> Option<i64> {
 		let margin = if prefetch {
 			self.chunk.refresh_margin
 		} else {
@@ -376,8 +341,8 @@ impl HlsFetcher {
 	/// - `PlaylistChanged`: 断片の数か `EXTINF` が目録と違う。URL は差し替えない
 	///
 	/// # 例
-	/// `self.refresh().await?;`
-	async fn refresh(&self) -> Result<(), ChunkError> {
+	/// `self.refresh_playlist().await?;`
+	async fn refresh_playlist(&self) -> Result<(), ChunkError> {
 		let fresh = timeout(
 			self.chunk.refresh_timeout,
 			self.refresher.refresh(&self.key, &self.format_id),
@@ -554,7 +519,7 @@ impl HlsFetcher {
 	/// 取得したバイト列 (長さは `file_end - file_start`)
 	///
 	/// # エラー
-	/// `fetch_decrypted` または `fetch_once` のエラー
+	/// `fetch_decrypted` または `fetch_range` のエラー
 	///
 	/// # 例
 	/// `let data = self.fetch_attempt(3, 1200, 5296).await?;`
@@ -567,7 +532,7 @@ impl HlsFetcher {
 		if self.is_encrypted() {
 			self.fetch_decrypted(segment, file_start, file_end).await
 		} else {
-			self.fetch_once(segment, file_start, file_end).await
+			self.fetch_range(segment, file_start, file_end).await
 		}
 	}
 
@@ -587,8 +552,8 @@ impl HlsFetcher {
 	/// `Source` (`HlsError`。許可の外の URL、転送された、`Content-Range` が読めない・範囲が違う)
 	///
 	/// # 例
-	/// `let data = self.fetch_once(3, 1200, 5296).await?;`
-	async fn fetch_once(&self, segment: usize, start: u64, end: u64) -> Result<Bytes, ChunkError> {
+	/// `let data = self.fetch_range(3, 1200, 5296).await?;`
+	async fn fetch_range(&self, segment: usize, start: u64, end: u64) -> Result<Bytes, ChunkError> {
 		let sources = self.sources.load_full();
 		let (Some(url), Some(indexed)) = (
 			self.url_in(&sources, segment),
@@ -641,108 +606,6 @@ impl HlsFetcher {
 		.map_err(|_| ChunkError::Timeout)?
 	}
 
-	/// 仮想のファイルの範囲を取得する。再試行と URL の取り直しを含み、取り消しと競わせる。
-	///
-	/// - 取り消されたら、取得・取り直しのどこにいても `Cancelled` で終わる
-	///
-	/// # 引数
-	/// - `start`: 仮想のファイルの開始バイト。断片の中身の中にあること
-	/// - `end`: 終了バイト (含まない)。`start` と同じ断片の中身の終わり以下で、`start < end` であること
-	/// - `prefetch`: 先読みか。期限の前の取り直しは先読みだけが行う
-	///
-	/// # 戻り値
-	/// 取得したバイト列 (長さは `end - start`)
-	///
-	/// # エラー
-	/// `fetch_with_retry` のエラー、取り消しは `Cancelled`
-	///
-	/// # 例
-	/// `let data = Arc::clone(&fetcher).fetch(start, end, false).await?;`
-	async fn fetch(
-		self: Arc<Self>,
-		start: u64,
-		end: u64,
-		prefetch: bool,
-	) -> Result<Bytes, ChunkError> {
-		tokio::select! {
-			biased;
-			() = self.cancel.cancelled() => Err(ChunkError::Cancelled),
-			result = self.fetch_with_retry(start, end, prefetch) => result,
-		}
-	}
-
-	/// 仮想のファイルの範囲を取得する。再試行と URL の取り直しを含む。
-	///
-	/// - 暗号化した目録では、今の世代の解いた断片の持ち分にあれば通信せずに返す
-	/// - 試行の前に期限を確認する (`refresh_due`。`expiry_recheck_interval` に 1 回まで)。先読みは期限が近ければ、
-	///   読み手が待つ取得は期限を過ぎていれば、先に一覧を取り直す。
-	///   期限前に取り直しが失敗したら警告して今の URL を使い続ける (まだ使えるため)。期限を過ぎていれば失敗を返す
-	/// - 403 なら取り直して同じ範囲を待たずに要求する。一時的な失敗 (`is_transient`) は `RETRY_DELAY` 待つ
-	/// - 恒久的な失敗 (3xx・404 などの状態、長さの不一致、断片の全長の変化)、取り直しの失敗は再試行せずに返す
-	///
-	/// # 引数
-	/// - `start`: 仮想のファイルの開始バイト
-	/// - `end`: 終了バイト (含まない)
-	/// - `prefetch`: 先読みか
-	///
-	/// # 戻り値
-	/// 取得したバイト列 (長さは `end - start`)
-	///
-	/// # エラー
-	/// 試行回数を使い切ったときは最後の失敗。範囲が 1 つの断片の中身に収まらなければ `Source` (`HlsError::UnexpectedShape`)
-	///
-	/// # 例
-	/// `let data = self.fetch_with_retry(start, end, true).await?;`
-	async fn fetch_with_retry(
-		&self,
-		start: u64,
-		end: u64,
-		prefetch: bool,
-	) -> Result<Bytes, ChunkError> {
-		let (segment, file_start, file_end) = self.file_range(start, end).ok_or_else(|| {
-			ChunkError::from(HlsError::UnexpectedShape("range outside segment payload"))
-		})?;
-		if self.is_encrypted() {
-			if let Some(data) = self.cached_range(segment, file_start, file_end) {
-				return Ok(data);
-			}
-		}
-		let attempts = self.chunk.attempts.max(1);
-		let mut last_error = ChunkError::Timeout;
-		for attempt in 0..attempts {
-			let is_last = attempt + 1 == attempts;
-			if attempt > 0 && !matches!(last_error, ChunkError::Forbidden) {
-				sleep(RETRY_DELAY).await;
-			}
-			if let Some(expires_at) = self.refresh_due(prefetch) {
-				if let Err(error) = self.refresh().await {
-					if now_secs() >= expires_at {
-						return Err(error);
-					}
-					tracing::warn!(key = %self.key.log_label(), %error, "期限前の一覧の取り直しに失敗しました。今の URL を使い続けます");
-				}
-			}
-			match self.fetch_attempt(segment, file_start, file_end).await {
-				Ok(data) => return Ok(data),
-				Err(ChunkError::Forbidden) => {
-					tracing::warn!(key = %self.key.log_label(), segment, offset = file_start, "403 を受けました");
-					if !is_last {
-						self.refresh().await?;
-					}
-					last_error = ChunkError::Forbidden;
-				}
-				Err(error) => {
-					tracing::warn!(key = %self.key.log_label(), segment, offset = file_start, attempt, %error, "断片の取得に失敗しました");
-					if !error.is_transient() {
-						return Err(error);
-					}
-					last_error = error;
-				}
-			}
-		}
-		Err(last_error)
-	}
-
 	/// 仮想のファイルの範囲を、断片の番号とそのファイルの中の範囲に直す。
 	///
 	/// - 位置は `payload_start() + 中身の中の位置`。`moof` + `mdat` の組が複数ある断片 (暗号化した断片だけ) では、
@@ -777,119 +640,185 @@ impl HlsFetcher {
 	}
 }
 
-/// 取得中のチャンク (仮想のファイルの範囲)。
+/// 読み取り位置が断片の中身の外 (目録の隙間) にあるときの失敗。
 ///
-/// - `prefetch` は先読みで始めた取得か。先読みの失敗は読み手が達したときに取り直す
-/// - `end` は取得する範囲の終わり (含まない)
-struct Pending {
-	start: u64,
-	end: u64,
-	prefetch: bool,
-	task: JoinHandle<Result<Bytes, ChunkError>>,
+/// # 例
+/// `return Err(outside_payload());`
+fn outside_payload() -> ChunkError {
+	HlsError::UnexpectedShape("position outside segment payload").into()
+}
+
+impl RangeBackend for HlsBackend {
+	/// (断片の番号, 断片のファイルの中の開始バイト, 終了バイト (含まない))
+	type Target = (usize, u64, u64);
+
+	const TEXTS: RangeTexts = RangeTexts {
+		early_refresh_failed: "期限前の一覧の取り直しに失敗しました。今の URL を使い続けます",
+		read_cancelled: "取り消した HLS の入力の読み取りを終えます",
+		read_failed: "HLS の入力の読み取りに失敗しました",
+		empty: "中身の無い HLS の目録は再生できません",
+	};
+
+	/// 曲の識別子を返す。
+	///
+	/// # 例
+	/// `let key = backend.key();`
+	fn key(&self) -> &TrackKey {
+		&self.key
+	}
+
+	/// チャンク取得の設定 (`available_at` の待ちを外したもの) を返す。
+	///
+	/// # 例
+	/// `let config = backend.config();`
+	fn config(&self) -> &ChunkConfig {
+		&self.chunk
+	}
+
+	/// 全長 (`HlsIndex::total_len`) を返す。
+	///
+	/// # 例
+	/// `let total = backend.total_len();`
+	fn total_len(&self) -> u64 {
+		self.index.total_len()
+	}
+
+	/// 組み直した見出し (`HlsIndex::head`) を返す。読み取りはメモリから返す。
+	///
+	/// # 例
+	/// `let head = backend.head();`
+	fn head(&self) -> &[u8] {
+		self.index.head()
+	}
+
+	/// 取得量の分を取り、断片の中身の終わりで切る。
+	///
+	/// - 暗号化した目録では、取得量によらず断片の中身の終わりまで取る (断片を丸ごと解くため)
+	/// - 断片の終わりに届いたバッファの次は、次の断片の中身の先頭 (仮想のファイルでは続きの位置)
+	///
+	/// # エラー
+	/// `start` が断片の中身の外なら `Source` (`HlsError::UnexpectedShape`)
+	///
+	/// # 例
+	/// `let end = backend.chunk_end(start, size)?;`
+	fn chunk_end(&self, start: u64, size: u64) -> Result<u64, ChunkError> {
+		let segment_end = self.segment_end(start).ok_or_else(outside_payload)?;
+		if self.is_encrypted() {
+			return Ok(segment_end);
+		}
+		Ok(start.saturating_add(size).min(segment_end))
+	}
+
+	/// 位置を読むために待つ取得の開始バイトを返す。
+	///
+	/// - 暗号化した目録では、位置を含む断片の中身の先頭 (断片を丸ごと解くため)
+	/// - それ以外は、位置を含む断片の中身の先頭から数えた取得量の境界の開始バイト
+	///
+	/// # エラー
+	/// 位置が断片の中身の外なら `Source` (`HlsError::UnexpectedShape`)
+	///
+	/// # 例
+	/// `let start = backend.blocking_start(pos, size)?;`
+	fn blocking_start(&self, pos: u64, size: u64) -> Result<u64, ChunkError> {
+		let segment = self
+			.segment_at(pos)
+			.and_then(|segment| self.index.segments().get(segment))
+			.ok_or_else(outside_payload)?;
+		if self.is_encrypted() {
+			return Ok(segment.virtual_offset());
+		}
+		let offset = pos - segment.virtual_offset();
+		Ok(segment.virtual_offset() + offset / size * size)
+	}
+
+	/// 仮想のファイルの範囲を、断片の番号とそのファイルの中の範囲に直す (`file_range`)。
+	///
+	/// # エラー
+	/// 範囲が 1 つの断片の中身に収まらなければ `Source` (`HlsError::UnexpectedShape`)
+	///
+	/// # 例
+	/// `let target = backend.locate(start, end)?;`
+	fn locate(&self, start: u64, end: u64) -> Result<Self::Target, ChunkError> {
+		self.file_range(start, end).ok_or_else(|| {
+			ChunkError::from(HlsError::UnexpectedShape("range outside segment payload"))
+		})
+	}
+
+	/// 暗号化した目録では、今の世代の解いた断片の持ち分にあれば通信せずに返す。
+	///
+	/// # 例
+	/// `if let Some(data) = backend.cached(&target) { return Ok(data); }`
+	fn cached(&self, target: &Self::Target) -> Option<Bytes> {
+		if !self.is_encrypted() {
+			return None;
+		}
+		let (segment, file_start, file_end) = *target;
+		self.cached_range(segment, file_start, file_end)
+	}
+
+	/// 先読みは期限が近ければ、読み手が待つ取得は期限を過ぎていれば、取り直しが要ると判定する (`expiry_due`)。
+	///
+	/// # 例
+	/// `if let Some(expires_at) = backend.refresh_due(prefetch) { ... }`
+	fn refresh_due(&self, prefetch: bool) -> Option<i64> {
+		self.expiry_due(prefetch)
+	}
+
+	/// 一覧を取り直す (`refresh_playlist`)。期限前か 403 の後かで扱いを変えない。
+	///
+	/// # 例
+	/// `backend.refresh(false).await?;`
+	async fn refresh(&self, _early: bool) -> Result<(), ChunkError> {
+		self.refresh_playlist().await
+	}
+
+	/// 断片のファイルの範囲を 1 回だけ取る (`fetch_attempt`)。
+	///
+	/// # 例
+	/// `let data = backend.fetch_once(&(3, 1200, 5296)).await?;`
+	async fn fetch_once(&self, target: &Self::Target) -> Result<Bytes, ChunkError> {
+		let (segment, file_start, file_end) = *target;
+		self.fetch_attempt(segment, file_start, file_end).await
+	}
+
+	/// 403 を受けたことを断片の番号と位置とともに警告する。
+	///
+	/// # 例
+	/// `backend.log_forbidden(&(3, 1200, 5296));`
+	fn log_forbidden(&self, target: &Self::Target) {
+		let (segment, file_start, _) = *target;
+		tracing::warn!(key = %self.key.log_label(), segment, offset = file_start, "403 を受けました");
+	}
+
+	/// 試行の失敗を断片の番号と位置とともに警告する。
+	///
+	/// # 例
+	/// `backend.log_attempt_failed(&(3, 1200, 5296), 0, &error);`
+	fn log_attempt_failed(&self, target: &Self::Target, attempt: u32, error: &ChunkError) {
+		let (segment, file_start, _) = *target;
+		tracing::warn!(key = %self.key.log_label(), segment, offset = file_start, attempt, %error, "断片の取得に失敗しました");
+	}
 }
 
 /// 目録の仮想のファイルを読むストリーム。`AsyncRead + AsyncSeek + AsyncMediaSource`。
 ///
 /// 通常は `HlsRequest` を `Input` に変換して使う。試験では `HlsRequest::into_stream` で直接得る。
 ///
+/// - 見出しの範囲はメモリから返し、取り消した後も読める
 /// - 破棄すると取得中のタスクを中断する
-pub struct HlsStream {
-	fetcher: Arc<HlsFetcher>,
-	pos: u64,
-	buffer: Bytes,
-	buffer_start: u64,
-	pending: Option<Pending>,
-}
+pub type HlsStream = RangeStream<HlsBackend>;
 
-impl HlsStream {
-	/// 仮想のファイルの `start` から始まるチャンクの取得を開始する。
-	///
-	/// - 同じ位置を取得中なら何もしない (先読みかどうかも始めたときのまま)
-	/// - 別の位置を取得中なら中断する。中断した結果は読まない
-	/// - 先読みは `chunk_size`、読み手が待つ取得は `blocking_size` だけ取得し、断片の中身の終わりで切る
-	/// - 暗号化した目録では、大きさによらず断片の中身の終わりまで取得する (断片を丸ごと解くため)
-	///
-	/// # 引数
-	/// - `start`: 仮想のファイルの開始バイト。断片の中身の中にあること
-	/// - `prefetch`: 先読みとして始めるか
-	///
-	/// # 戻り値
-	/// 取得中なら true。`start` が断片の中身の外なら false (何もしない)
-	///
-	/// # 例
-	/// `self.request_chunk(start, false);`
-	fn request_chunk(&mut self, start: u64, prefetch: bool) -> bool {
-		if self
-			.pending
-			.as_ref()
-			.is_some_and(|pending| pending.start == start)
-		{
-			return true;
-		}
-		let Some(segment_end) = self.fetcher.segment_end(start) else {
-			return false;
-		};
-		if let Some(previous) = self.pending.take() {
-			previous.task.abort();
-		}
-		let end = if self.fetcher.is_encrypted() {
-			segment_end
-		} else {
-			let size = if prefetch {
-				self.fetcher.chunk_size()
-			} else {
-				self.fetcher.blocking_size()
-			};
-			start.saturating_add(size).min(segment_end)
-		};
-		let task = tokio::spawn(Arc::clone(&self.fetcher).fetch(start, end, prefetch));
-		self.pending = Some(Pending {
-			start,
-			end,
-			prefetch,
-			task,
-		});
-		true
-	}
+/// `Input` へ変換できる遅延入力。`create_async` のたびに同じ URL 領域を共有するストリームを作る。
+///
+/// 呼び出し方:
+/// ```ignore
+/// let request = HlsRequest::new(client, stream, index, resolver, chunk, hls);
+/// let failure = request.failure();
+/// let input: Input = request.into();
+/// ```
+pub type HlsRequest = RangeRequest<HlsBackend>;
 
-	/// 位置を読むために待つ取得の開始バイトを返す。
-	///
-	/// - 取得中の範囲 (先読みを含む) が位置を含むなら、その開始バイト (取得をやり直さない)
-	/// - 暗号化した目録では、位置を含む断片の中身の先頭 (断片を丸ごと解くため)
-	/// - それ以外は、位置を含む断片の中身の先頭から数えた `blocking_size` の境界の開始バイト
-	///
-	/// # 戻り値
-	/// 開始バイト。位置が断片の中身の外なら None
-	///
-	/// # 例
-	/// `let start = self.chunk_start(self.pos)?;`
-	fn chunk_start(&self, pos: u64) -> Option<u64> {
-		if let Some(pending) = &self.pending {
-			if pending.start <= pos && pos < pending.end {
-				return Some(pending.start);
-			}
-		}
-		let segment = self
-			.fetcher
-			.index
-			.segments()
-			.get(self.fetcher.segment_at(pos)?)?;
-		if self.fetcher.is_encrypted() {
-			return Some(segment.virtual_offset());
-		}
-		let size = self.fetcher.blocking_size();
-		let offset = pos - segment.virtual_offset();
-		Some(segment.virtual_offset() + offset / size * size)
-	}
-
-	/// 失敗の記録を返す。`HlsRequest::failure` と同じものを共有する。
-	///
-	/// # 例
-	/// `let failure = stream.failure();`
-	pub fn failure(&self) -> ChunkFailure {
-		self.fetcher.failure.clone()
-	}
-
+impl RangeStream<HlsBackend> {
 	/// 解いて持っている断片の番号を返す。試験と診断のためのもので、再生の処理からは使わない。
 	///
 	/// - 暗号化しない目録では常に空
@@ -901,207 +830,11 @@ impl HlsStream {
 	/// `assert!(stream.decrypted_segments().len() <= 2);`
 	#[doc(hidden)]
 	pub fn decrypted_segments(&self) -> Vec<usize> {
-		self.fetcher.decrypted.segments()
-	}
-
-	/// 取得中のチャンク (仮想のファイルの範囲) を返す。試験と診断のためのもので、再生の処理からは使わない。
-	///
-	/// - 取得は読み取りの中でだけ始まるため、読み取りの直後に呼べば、その読み取りが始めた取得が分かる
-	/// - 読み手が結果を受け取った取得は含まない
-	///
-	/// # 戻り値
-	/// 取得中のチャンクの範囲。無ければ `None`
-	///
-	/// # 例
-	/// `assert_eq!(stream.in_flight(), None);`
-	#[doc(hidden)]
-	pub fn in_flight(&self) -> Option<InFlight> {
-		self.pending.as_ref().map(|pending| InFlight {
-			start: pending.start,
-			end: pending.end,
-			prefetch: pending.prefetch,
-		})
-	}
-
-	/// 読み取りの失敗を error ログに出し、記録して `io::Error` に包む。
-	///
-	/// - 取り消し (`Cancelled`) は失敗ではないため記録せず、debug ログだけにする
-	///   (止めた曲を `TrackFailed` にしないため)
-	///
-	/// # 例
-	/// `return Poll::Ready(Err(this.fail(error)));`
-	fn fail(&self, error: ChunkError) -> IoError {
-		if matches!(error, ChunkError::Cancelled) {
-			tracing::debug!(key = %self.fetcher.key.log_label(), pos = self.pos, "取り消した HLS の入力の読み取りを終えます");
-		} else {
-			tracing::error!(key = %self.fetcher.key.log_label(), pos = self.pos, %error, "HLS の入力の読み取りに失敗しました");
-			self.fetcher.failure.record(error.clone());
-		}
-		IoError::other(error)
+		self.backend().decrypted.segments()
 	}
 }
 
-impl Drop for HlsStream {
-	/// 入力を捨てるときに、取得中のチャンクのタスクを止める。
-	///
-	/// - 止めないと、捨てた入力のための取得が終わるまで通信が続く
-	///
-	/// # 例
-	/// `drop(stream);`
-	fn drop(&mut self) {
-		if let Some(pending) = self.pending.take() {
-			pending.task.abort();
-		}
-	}
-}
-
-impl AsyncRead for HlsStream {
-	/// 見出しの範囲はメモリから返す。中身はバッファから返し、無ければ現在位置のチャンクを取得して待つ。
-	///
-	/// - 終端以降は 0 バイト (EOF)
-	/// - 1 回の読み取りで見出しと中身をまたがない (見出しの終わりで短く返す)
-	/// - 取得の失敗は `ChunkError` を包んだ `io::Error`。同時に error ログを出し、`ChunkFailure` に記録する。
-	///   `AsyncAdapterStream` 経由ではトラックの終端に見えるため、失敗か終端かは `ChunkFailure` で判別する
-	/// - 先読みが失敗していたチャンクは、読み手が達したときに 1 回だけ取り直す
-	///   (やり直せば直りうる失敗 `ChunkError::is_recoverable` だけ)
-	/// - 取り消した後は新しい取得を始めず `Cancelled` を返す (記録しない)。見出しの範囲は取り消した後も読める
-	fn poll_read(
-		self: Pin<&mut Self>,
-		cx: &mut Context<'_>,
-		buf: &mut ReadBuf<'_>,
-	) -> Poll<IoResult<()>> {
-		let this = self.get_mut();
-		let index = Arc::clone(&this.fetcher.index);
-		let total = index.total_len();
-		let head = index.head();
-		loop {
-			if this.pos >= total || buf.remaining() == 0 {
-				return Poll::Ready(Ok(()));
-			}
-			if this.pos < head.len() as u64 {
-				// 位置は見出しの中にあるため usize に収まる
-				let offset = this.pos as usize;
-				let count = buf.remaining().min(head.len() - offset);
-				buf.put_slice(&head[offset..offset + count]);
-				this.pos += count as u64;
-				return Poll::Ready(Ok(()));
-			}
-			let buffer_end = this.buffer_start + this.buffer.len() as u64;
-			if this.pos >= this.buffer_start && this.pos < buffer_end {
-				// 位置は buffer 内にあるため usize に収まる
-				let offset = (this.pos - this.buffer_start) as usize;
-				let count = buf.remaining().min(this.buffer.len() - offset);
-				buf.put_slice(&this.buffer[offset..offset + count]);
-				this.pos += count as u64;
-				let threshold =
-					this.buffer.len() as u64 * PREFETCH_NUMERATOR / PREFETCH_DENOMINATOR;
-				if this.pos - this.buffer_start >= threshold
-					&& buffer_end < total
-					&& !this.fetcher.cancel.is_cancelled()
-				{
-					// 断片の終わりに届いたバッファの次は、次の断片の中身の先頭 (仮想のファイルでは続きの位置)
-					this.request_chunk(buffer_end, true);
-				}
-				return Poll::Ready(Ok(()));
-			}
-			if this.fetcher.cancel.is_cancelled() {
-				return Poll::Ready(Err(this.fail(ChunkError::Cancelled)));
-			}
-			let Some(start) = this.chunk_start(this.pos) else {
-				return Poll::Ready(Err(this.fail(ChunkError::from(HlsError::UnexpectedShape(
-					"position outside segment payload",
-				)))));
-			};
-			if !this.request_chunk(start, false) {
-				return Poll::Ready(Err(this.fail(ChunkError::from(HlsError::UnexpectedShape(
-					"position outside segment payload",
-				)))));
-			}
-			let Some(pending) = this.pending.as_mut() else {
-				return Poll::Ready(Err(
-					this.fail(ChunkError::Task("取得タスクがありません".to_owned()))
-				));
-			};
-			match Pin::new(&mut pending.task).poll(cx) {
-				Poll::Pending => return Poll::Pending,
-				Poll::Ready(joined) => {
-					let prefetch = pending.prefetch;
-					this.pending = None;
-					let result =
-						joined.unwrap_or_else(|error| Err(ChunkError::Task(error.to_string())));
-					match result {
-						Ok(data) => {
-							this.buffer = data;
-							this.buffer_start = start;
-						}
-						Err(error) if prefetch && error.is_recoverable() => {
-							// pending を空にしたため、次の周回で先読みでない取得を始める
-							tracing::warn!(key = %this.fetcher.key.log_label(), start, %error, "先読みが失敗していたため取り直します");
-						}
-						Err(error) => return Poll::Ready(Err(this.fail(error))),
-					}
-				}
-			}
-		}
-	}
-}
-
-impl AsyncSeek for HlsStream {
-	/// 読み取り位置を変える。取得は次の読み取りで行う。
-	///
-	/// # エラー
-	/// 先頭より前への移動は `InvalidInput`
-	fn start_seek(self: Pin<&mut Self>, position: SeekFrom) -> IoResult<()> {
-		let this = self.get_mut();
-		let target = match position {
-			SeekFrom::Start(offset) => i128::from(offset),
-			SeekFrom::Current(offset) => i128::from(this.pos) + i128::from(offset),
-			SeekFrom::End(offset) => {
-				i128::from(this.fetcher.index.total_len()) + i128::from(offset)
-			}
-		};
-		this.pos = u64::try_from(target)
-			.map_err(|_| IoError::new(ErrorKind::InvalidInput, "先頭より前へのシーク"))?;
-		Ok(())
-	}
-
-	/// シークを完了する。`start_seek` で位置が決まっているため常にすぐ終わる。
-	///
-	/// # 戻り値
-	/// 新しい位置
-	fn poll_complete(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<IoResult<u64>> {
-		Poll::Ready(Ok(self.pos))
-	}
-}
-
-#[async_trait]
-impl AsyncMediaSource for HlsStream {
-	/// 任意の位置へシークできる。常に true。
-	fn is_seekable(&self) -> bool {
-		true
-	}
-
-	/// 全長 (`HlsIndex::total_len`) を返す。通信はしない。
-	async fn byte_len(&self) -> Option<u64> {
-		Some(self.fetcher.index.total_len())
-	}
-}
-
-/// `Input` へ変換できる遅延入力。`create_async` のたびに同じ URL 領域を共有するストリームを作る。
-///
-/// 呼び出し方:
-/// ```ignore
-/// let request = HlsRequest::new(client, stream, index, resolver, chunk, hls);
-/// let failure = request.failure();
-/// let input: Input = request.into();
-/// ```
-pub struct HlsRequest {
-	fetcher: Arc<HlsFetcher>,
-	/// ミキサーの読み取りの見張り。`create_async` が作るストリームを包む
-	activity: ReadActivity,
-}
-
-impl HlsRequest {
+impl RangeRequest<HlsBackend> {
 	/// 入力を作る。通信はまだ行わない。
 	///
 	/// # 引数
@@ -1131,8 +864,7 @@ impl HlsRequest {
 			cookie: stream.hls_cookie,
 			generation: FIRST_GENERATION,
 		};
-		let activity = ReadActivity::labeled(stream.key.log_label());
-		let fetcher = HlsFetcher {
+		Self::from_backend(HlsBackend {
 			client,
 			key: stream.key,
 			format_id: stream.format_id,
@@ -1144,109 +876,7 @@ impl HlsRequest {
 			chunk: chunk.without_available_wait(),
 			hls,
 			expiry: ExpiryGate::new(),
-			failure: ChunkFailure::default(),
-			cancel: ChunkCancel::new(),
-		};
-		Self {
-			fetcher: Arc::new(fetcher),
-			activity,
-		}
-	}
-
-	/// 読み取りの見張りを返す。`Input` に変換する前に取っておく。
-	///
-	/// # 例
-	/// `let activity = request.read_activity(); let input: Input = request.into();`
-	pub fn read_activity(&self) -> ReadActivity {
-		self.activity.clone()
-	}
-
-	/// 失敗の記録を返す。`Input` に変換する前に取っておき、トラックの終了時に見る。
-	///
-	/// # 例
-	/// `let failure = request.failure(); let input: Input = request.into();`
-	pub fn failure(&self) -> ChunkFailure {
-		self.fetcher.failure.clone()
-	}
-
-	/// 取り消しの口を返す。`Input` に変換する前に取っておき、曲を止めるときに `cancel` を呼ぶ。
-	///
-	/// - この入力から作ったすべてのストリームの取得を取り消す
-	///
-	/// # 例
-	/// `let cancel = request.cancel_handle(); let input: Input = request.into();`
-	pub fn cancel_handle(&self) -> ChunkCancel {
-		self.fetcher.cancel.clone()
-	}
-
-	/// 先頭位置のストリームを作る。通信はしない。
-	///
-	/// # 例
-	/// `let stream = self.make_stream();`
-	fn make_stream(&self) -> HlsStream {
-		HlsStream {
-			fetcher: Arc::clone(&self.fetcher),
-			pos: 0,
-			buffer: Bytes::new(),
-			buffer_start: 0,
-			pending: None,
-		}
-	}
-
-	/// アダプターを通さずにストリームを得る。試験用。
-	///
-	/// # 例
-	/// `let mut stream = request.into_stream(); stream.read_to_end(&mut out).await?;`
-	pub fn into_stream(self) -> HlsStream {
-		self.make_stream()
-	}
-}
-
-#[async_trait]
-impl Compose for HlsRequest {
-	/// 同期での作成は扱わない。`should_create_async` が true のため呼ばれない。
-	///
-	/// # エラー
-	/// 常に `AudioStreamError::Unsupported`
-	fn create(&mut self) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
-		Err(AudioStreamError::Unsupported)
-	}
-
-	/// ストリームを `AsyncAdapterStream` で包んで返す。通信は最初の中身の読み取りで行う。
-	///
-	/// - ミキサーが読むのはアダプターのため、その外側を読み取りの見張り (`WatchedSource`) で包む
-	///
-	/// # エラー
-	/// 中身が無い (全長が見出しの大きさ以下) なら `AudioStreamError::Fail(ChunkError::Empty)`。`ChunkFailure` にも記録する
-	async fn create_async(
-		&mut self,
-	) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
-		let index = &self.fetcher.index;
-		if index.total_len() <= index.head().len() as u64 {
-			tracing::error!(key = %self.fetcher.key.log_label(), "中身の無い HLS の目録は再生できません");
-			self.fetcher.failure.record(ChunkError::Empty);
-			return Err(AudioStreamError::Fail(Box::new(ChunkError::Empty)));
-		}
-		let adapter = AsyncAdapterStream::new(Box::new(self.make_stream()), ADAPTER_BUFFER);
-		Ok(AudioStream {
-			input: Box::new(WatchedSource::new(adapter, self.activity.clone()))
-				as Box<dyn MediaSource>,
 		})
-	}
-
-	/// 作成は非同期で行う。常に true。
-	fn should_create_async(&self) -> bool {
-		true
-	}
-}
-
-impl From<HlsRequest> for Input {
-	/// 遅延入力 (`Input::Lazy`) に変換する。
-	///
-	/// # 例
-	/// `let input: Input = request.into();`
-	fn from(request: HlsRequest) -> Self {
-		Input::Lazy(Box::new(request))
 	}
 }
 
