@@ -96,6 +96,11 @@ harness = false
 lto = "fat"
 codegen-units = 1
 
+# ベンチは変化の比べを見るもので、完全な LTO は配る実行ファイル (release) だけにする
+[profile.bench]
+lto = "thin"
+codegen-units = 16
+
 # tls_codec は debug assertion が有効だと、切り詰められた入力で誤りを返さずに panic する
 # - 壊れた MLS のメッセージが届いたときも、debug ビルドで release と同じく誤りを返させる
 [profile.dev.package.tls_codec]

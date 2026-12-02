@@ -112,10 +112,10 @@ jobs:
           python-version: "3.13"
 
       - name: pytest
-        run: uv run --no-project --with pytest pytest tests
+        run: uv run --no-project --with pytest==9.2.0 pytest tests
 
       - name: ruff
-        run: uvx ruff check --select E9,F .
+        run: uvx ruff@0.17.6 check --select E9,F .
 
   deny:
     name: cargo-deny

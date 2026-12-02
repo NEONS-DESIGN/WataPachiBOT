@@ -49,7 +49,7 @@ fn bench_parse_fragment(c: &mut Criterion) {
 	let init = parse_init(&fmp4::init(&fmp4::InitSpec::audio(TIMESCALE))).unwrap();
 	let bytes = fmp4::fragment(&fmp4::FragmentSpec::new(sizes(PARSE_SAMPLES), None));
 	c.bench_function("parse_fragment_430_samples", |b| {
-		b.iter(|| parse_fragment(black_box(&bytes), &init).unwrap())
+		b.iter(|| parse_fragment(black_box(&bytes), black_box(&init)).unwrap())
 	});
 }
 
@@ -60,7 +60,7 @@ fn bench_remux_head(c: &mut Criterion) {
 	let one = parse_fragment(&bytes, &init).unwrap();
 	let fragments = vec![one; REMUX_FRAGMENTS];
 	c.bench_function("remux_head_2000_fragments", |b| {
-		b.iter(|| remux_head(&init, black_box(&fragments)).unwrap())
+		b.iter(|| remux_head(black_box(&init), black_box(&fragments)).unwrap())
 	});
 }
 
@@ -73,7 +73,11 @@ fn bench_decrypt(c: &mut Criterion) {
 	let mut group = c.benchmark_group("decrypt");
 	group.throughput(Throughput::Bytes(cipher_text.len() as u64));
 	group.bench_function("decrypt_whole_100kb", |b| {
-		b.iter(|| cipher.decrypt_whole(0, black_box(&cipher_text)).unwrap())
+		b.iter(|| {
+			cipher
+				.decrypt_whole(black_box(0), black_box(&cipher_text))
+				.unwrap()
+		})
 	});
 	group.finish();
 }
@@ -94,8 +98,8 @@ fn bench_parse_playlist(c: &mut Criterion) {
 		b.iter(|| {
 			parse_playlist(
 				black_box(&text),
-				&base,
-				&policy,
+				black_box(&base),
+				black_box(&policy),
 				PLAYLIST_MAX_SEGMENTS,
 				Encryption::Reject,
 			)

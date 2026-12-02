@@ -40,10 +40,24 @@ fn bench_parse(c: &mut Criterion) {
 	let long = format!("?p {}", "あ".repeat(LONG_QUERY_CHARS));
 	let mut group = c.benchmark_group("parse");
 	group.bench_function("short_command", |b| {
-		b.iter(|| parse(PREFIX, black_box("?skip"), &limits, &none))
+		b.iter(|| {
+			parse(
+				PREFIX,
+				black_box("?skip"),
+				black_box(&limits),
+				black_box(&none),
+			)
+		})
 	});
 	group.bench_function("search_2000_chars", |b| {
-		b.iter(|| parse(PREFIX, black_box(&long), &limits, &none))
+		b.iter(|| {
+			parse(
+				PREFIX,
+				black_box(&long),
+				black_box(&limits),
+				black_box(&none),
+			)
+		})
 	});
 	group.finish();
 }
@@ -53,7 +67,7 @@ fn bench_render(c: &mut Criterion) {
 	let messages = Messages::load(Path::new(MESSAGES_PATH)).unwrap();
 	let args = [("prefix", "?"), ("vol_min", "0"), ("vol_max", "200")];
 	c.bench_function("render_3_args", |b| {
-		b.iter(|| messages.render(black_box("help.usage_vol"), &args))
+		b.iter(|| messages.render(black_box("help.usage_vol"), black_box(&args)))
 	});
 }
 
@@ -70,7 +84,14 @@ fn bench_track_page(c: &mut Criterion) {
 		.collect();
 	let guild = GuildId::new(1);
 	c.bench_function("track_page_10_lines", |b| {
-		b.iter(|| track_page("キュー".to_owned(), black_box(&lines), &ui, guild))
+		b.iter(|| {
+			track_page(
+				"キュー".to_owned(),
+				black_box(&lines),
+				black_box(&ui),
+				black_box(guild),
+			)
+		})
 	});
 }
 
