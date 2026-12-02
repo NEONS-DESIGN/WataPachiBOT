@@ -105,6 +105,7 @@ fn playback() -> PlaybackConfig {
 		slow_notice_secs: 20,
 		position_save_interval_secs: 5,
 		skip_streak_limit: 3,
+		skip_streak_reset_secs: 30,
 		pipe_format: "bestaudio".to_owned(),
 	}
 }

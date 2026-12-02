@@ -1073,8 +1073,9 @@ async fn dead_pool_stops_after_skip_streak_limit() {
 	assert_eq!(env.resolver.resolve_count(&ids[limit]), 0);
 }
 
+/// 曲が最後まで流れる (`TrackEnded`) と、曲に固有でない飛ばしの連続を数え直すこと。
 #[tokio::test(start_paused = true)]
-async fn skip_streak_resets_when_a_track_plays() {
+async fn skip_streak_resets_when_a_track_ends() {
 	let env = Env::new();
 	let limit = env.config.playback.skip_streak_limit as usize;
 	// 上限の 1 つ手前まで失敗し、1 曲再生し、また上限の 1 つ手前まで失敗する
@@ -1103,7 +1104,7 @@ async fn skip_streak_resets_when_a_track_plays() {
 	.await;
 	env.barrier().await;
 
-	// 再生が始まると数え直すため、後半の失敗では止めずに飛ばし切る
+	// 曲が最後まで流れると数え直すため、後半の失敗では止めずに飛ばし切る
 	assert!(!env.has_notice("error.fetch_stopped"));
 	let skipped: Vec<String> = failing_before
 		.iter()
@@ -1112,6 +1113,214 @@ async fn skip_streak_resets_when_a_track_plays() {
 		.collect();
 	assert_eq!(titles_of(&env, "error.track_skipped"), skipped);
 	assert!(env.queue_ids().is_empty());
+}
+
+/// 再生を始めた回数 (`play` と、準備済みの曲の `start_preloaded`) を返す。
+///
+/// # 例
+/// `let before = starts(&env.audio);`
+fn starts(audio: &FakeAudio) -> usize {
+	count_calls(audio, |c| {
+		matches!(c, AudioCall::Play(_) | AudioCall::StartPreloaded(_))
+	})
+}
+
+/// 今の曲を、開始 (`TrackStarted`) を知らせてから 3 回失敗させる (取り直し、PipeInput、飛ばし)。
+/// - 1 回目だけ、開始から `played` だけ仮想時間を進めてから失敗させる。健全性の確認が走るよう 1 秒ずつ進めて毎回譲る
+/// - 1 回目と 2 回目の後は、作り直した曲の再生まで待つ。3 回目の後は待たない (次の曲か停止かは呼び出し側が見る)
+/// - 引数: `id` は今の曲、`played` は 1 回目の失敗の前に流す時間 (秒の単位で進める)
+///
+/// # 例
+/// `fail_three_times(&env, &a, Duration::ZERO).await;`
+async fn fail_three_times(env: &Env, id: &TrackKey, played: Duration) {
+	const STEP: Duration = Duration::from_secs(1);
+	for attempt in 1..=3 {
+		let before = starts(&env.audio);
+		start_track(env, id).await;
+		if attempt == 1 {
+			for _ in 0..played.as_secs() {
+				tokio::time::advance(STEP).await;
+				settle().await;
+			}
+			env.barrier().await;
+		}
+		fail_track(env, id).await;
+		if attempt < 3 {
+			wait_until("作り直した曲の再生", || {
+				starts(&env.audio) > before
+			})
+			.await;
+			env.barrier().await;
+		}
+	}
+}
+
+/// 最後に再生を始めた曲 (`play`、または準備済みの曲の `start_preloaded`)。
+/// - 偽実装は `TrackId` を `play` と `preload` の順に 1 から払い出す
+/// - 戻り値: 曲のキー。まだ何も始めていなければ None
+///
+/// # 例
+/// `assert_eq!(last_started(&env.audio), Some(vid('a')));`
+fn last_started(audio: &FakeAudio) -> Option<TrackKey> {
+	let mut issued: Vec<TrackKey> = Vec::new();
+	let mut last = None;
+	for call in audio.calls() {
+		match call {
+			AudioCall::Play(request) => {
+				issued.push(request.key.clone());
+				last = Some(request.key);
+			}
+			AudioCall::Preload(request) => issued.push(request.key),
+			AudioCall::StartPreloaded(track) => {
+				last = usize::try_from(track.0)
+					.ok()
+					.and_then(|n| n.checked_sub(1))
+					.and_then(|index| issued.get(index).cloned());
+			}
+			_ => {}
+		}
+	}
+	last
+}
+
+/// 次の曲の再生か、再生の停止の案内まで待つ。
+/// - 引数: `before` は待つ前の再生を始めた回数 (`starts`)。これを超えたら次の曲が始まったとみなす
+///
+/// # 例
+/// `wait_next_or_halt(&env, starts(&env.audio)).await;`
+async fn wait_next_or_halt(env: &Env, before: usize) {
+	wait_until("次の曲の再生か再生の停止", || {
+		starts(&env.audio) > before || env.has_notice("error.fetch_stopped")
+	})
+	.await;
+	env.barrier().await;
+}
+
+/// 再生が始まった直後に失敗する曲 (取得の不調) が続いたら、`skip_streak_limit` で再生を止めること。
+/// - 各曲は `play` に成功し、開始 (`TrackStarted`) の直後に 3 回失敗する (取り直し、PipeInput、飛ばし)
+/// - 再生が始まっただけでは連続を数え直さない。上限の曲は飛ばさずにキューの先頭へ戻す
+#[tokio::test(start_paused = true)]
+async fn playback_failures_right_after_start_stop_at_streak_limit() {
+	const LIMIT: u32 = 3;
+	let env = Env::with_config(|c| c.playback.skip_streak_limit = LIMIT);
+	let ids: Vec<TrackKey> = "abc".chars().map(vid).collect();
+	assert_eq!(ids.len(), LIMIT as usize);
+	env.set_playlist(&ids.iter().collect::<Vec<_>>());
+	env.play(PLAYLIST_URL);
+	wait_until("1 曲目の再生", || started(&env.audio, &ids[0])).await;
+	env.barrier().await;
+
+	for (n, id) in ids.iter().enumerate() {
+		fail_three_times(&env, id, Duration::ZERO).await;
+		if let Some(next) = ids.get(n + 1) {
+			wait_until("次の曲の再生", || started(&env.audio, next)).await;
+			env.barrier().await;
+		}
+	}
+	wait_until("再生の停止の案内", || {
+		env.has_notice("error.fetch_stopped")
+	})
+	.await;
+	env.barrier().await;
+
+	let skipped: Vec<String> = ids[..ids.len() - 1].iter().map(title).collect();
+	assert_eq!(titles_of(&env, "error.track_skipped"), skipped);
+	assert_eq!(env.queue_ids(), vec![ids[ids.len() - 1].clone()]);
+	assert!(env.playback().is_empty());
+	assert!(disconnected(&env.audio));
+	assert_eq!(env.count_notice("error.fetch_stopped"), 1);
+}
+
+/// 曲が開始から `skip_streak_reset_secs` 秒流れると、曲に固有でない飛ばしの連続を数え直すこと。
+/// - 解決の失敗で上限の 1 つ手前まで飛ばし、次の曲を流してから 3 回失敗させる
+/// - 流した時間が数え直す秒数に届かなければ止まり (上限の曲をキューの先頭へ戻す)、届けば飛ばして次の曲へ進む
+#[tokio::test(start_paused = true)]
+async fn track_that_played_long_enough_resets_streak() {
+	const LIMIT: u32 = 3;
+	let reset = Env::new().config.playback.skip_streak_reset_secs;
+	// (流す秒数, 止まるか)
+	let cases = [(reset - 1, true), (reset + 1, false)];
+	for (played, halts) in cases {
+		let env = Env::with_config(|c| c.playback.skip_streak_limit = LIMIT);
+		let failing = [vid('x'), vid('y')];
+		assert_eq!(failing.len(), LIMIT as usize - 1);
+		let (long, next) = (vid('p'), vid('q'));
+		env.set_playlist(&[&failing[0], &failing[1], &long, &next]);
+		for id in &failing {
+			env.resolver.set_result(id, Err(ResolveError::WorkerDied));
+		}
+
+		env.play(PLAYLIST_URL);
+		advance_until("流す曲の再生", || started(&env.audio, &long)).await;
+		env.barrier().await;
+		let before = starts(&env.audio);
+		fail_three_times(&env, &long, Duration::from_secs(played)).await;
+		wait_next_or_halt(&env, before + 2).await;
+
+		assert_eq!(env.has_notice("error.fetch_stopped"), halts, "{played} 秒");
+		if halts {
+			assert_eq!(
+				env.queue_ids(),
+				vec![long.clone(), next.clone()],
+				"{played} 秒"
+			);
+			assert!(!started(&env.audio, &next), "{played} 秒");
+		} else {
+			assert!(started(&env.audio, &next), "{played} 秒");
+			let skipped: Vec<String> = failing.iter().chain([&long]).map(title).collect();
+			assert_eq!(
+				titles_of(&env, "error.track_skipped"),
+				skipped,
+				"{played} 秒"
+			);
+		}
+	}
+}
+
+/// 利用者が今の曲を替える (`?skip`、`?pnow`) と、曲に固有でない飛ばしの連続を数え直すこと。
+/// - 解決の失敗で上限の 1 つ手前まで飛ばし、次の曲の再生中にコマンドを送る
+/// - 替えた先の曲が開始の直後に 3 回失敗しても止めずに飛ばし、その次の曲を始める
+///   (`?skip` は残りのキューの次の曲、`?pnow` は次に回した元の曲)
+#[tokio::test(start_paused = true)]
+async fn user_skip_resets_streak() {
+	const LIMIT: u32 = 3;
+	let (playing, chosen, rest) = (vid('p'), vid('q'), vid('r'));
+	// (コマンド, 替えた先の曲の次に始まる曲)
+	let cases = [
+		(GuildCommand::Skip, rest.clone()),
+		(GuildCommand::PlayNow { index: 1 }, playing.clone()),
+	];
+	for (command, after) in cases {
+		let label = format!("{command:?}");
+		let env = Env::with_config(|c| c.playback.skip_streak_limit = LIMIT);
+		let failing = [vid('x'), vid('y')];
+		assert_eq!(failing.len(), LIMIT as usize - 1);
+		env.set_playlist(&[&failing[0], &failing[1], &playing, &chosen, &rest]);
+		for id in &failing {
+			env.resolver.set_result(id, Err(ResolveError::WorkerDied));
+		}
+
+		env.play(PLAYLIST_URL);
+		advance_until("替える前の曲の再生", || {
+			started(&env.audio, &playing)
+		})
+		.await;
+		env.barrier().await;
+		start_track(&env, &playing).await;
+		let before = starts(&env.audio);
+		env.send(command);
+		wait_until("替えた先の曲の再生", || {
+			started(&env.audio, &chosen)
+		})
+		.await;
+		env.barrier().await;
+		assert_eq!(starts(&env.audio), before + 1, "{label}");
+		fail_three_times(&env, &chosen, Duration::ZERO).await;
+		wait_next_or_halt(&env, before + 3).await;
+
+		assert!(!env.has_notice("error.fetch_stopped"), "{label}");
+		assert_eq!(last_started(&env.audio), Some(after), "{label}");
+	}
 }
 
 /// 再接続の失敗の後の状態を確かめる。キューを残し、今の曲を先頭へ戻し、再生状態を消して退出している。

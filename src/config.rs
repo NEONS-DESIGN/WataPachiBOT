@@ -39,6 +39,15 @@ fn default_initial_chunk_size() -> u64 {
 	DEFAULT_INITIAL_CHUNK_SIZE_BYTES
 }
 
+/// `playback.skip_streak_reset_secs` の省略時の値 (秒)。
+/// 取得の不調の間も曲は始まってすぐ失敗するため、それより十分に長く、ふつうの曲より短い長さにする
+pub const DEFAULT_SKIP_STREAK_RESET_SECS: u64 = 30;
+
+/// `playback.skip_streak_reset_secs` の省略時の値を返す (serde の既定値)。
+fn default_skip_streak_reset() -> u64 {
+	DEFAULT_SKIP_STREAK_RESET_SECS
+}
+
 /// `voice.access_check_timeout_secs` の省略時の値 (秒)。
 pub const DEFAULT_ACCESS_CHECK_TIMEOUT_SECS: u64 = 3;
 
@@ -621,8 +630,13 @@ pub struct PlaybackConfig {
 	pub slow_notice_secs: u64,
 	pub position_save_interval_secs: u64,
 	/// 曲に固有でない理由 (取得の不調) で曲を飛ばすのがこの回数続いたら、飛ばさずに再生を止める。
-	/// 曲の再生が始まると数え直す。
+	/// 曲が `skip_streak_reset_secs` 秒流れる、曲が最後まで流れる、利用者が曲を替える (`?skip`・`?pnow`) と数え直す。
+	/// 再生が始まっただけでは数え直さない (取得の不調では始まった直後に失敗するため)
 	pub skip_streak_limit: u32,
+	/// 曲がこの秒数流れたら、`skip_streak_limit` の連続を数え直す。曲の開始 (`TrackStarted`) から数え、一時停止の間も含む。
+	/// 省略時は `DEFAULT_SKIP_STREAK_RESET_SECS` (この項目より前に作った `config.toml` を読めるようにする)
+	#[serde(default = "default_skip_streak_reset")]
+	pub skip_streak_reset_secs: u64,
 	/// PipeInput が yt-dlp の `-f` に渡す形式の指定。
 	pub pipe_format: String,
 }
@@ -940,6 +954,11 @@ impl Config {
 			p.skip_streak_limit >= 1,
 			"playback.skip_streak_limit",
 			"1 以上",
+		)?;
+		check_secs(
+			p.skip_streak_reset_secs,
+			1,
+			"playback.skip_streak_reset_secs",
 		)?;
 
 		let h = &self.health;

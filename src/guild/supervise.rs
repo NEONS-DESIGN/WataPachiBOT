@@ -3,7 +3,8 @@
 //! - 解決の失敗: エラーコードごとに飛ばす、すぐやり直す、待ってからやり直す (`recovery::TrackAttempts`)。
 //!   待ちはアクターの `select!` のタイマー (`retry_at`) で、アクターを止めない
 //! - 曲に固有でない理由 (取得の不調) の飛ばしが `playback.skip_streak_limit` 回続いたら、飛ばさずに再生を止める。
-//!   今の曲をキューの先頭へ戻し、キューを残して退出し、1 回だけ案内する (取得できない間にキューを使い切らないため)
+//!   今の曲をキューの先頭へ戻し、キューを残して退出し、1 回だけ案内する (取得できない間にキューを使い切らないため)。
+//!   連続は、曲が開始から `playback.skip_streak_reset_secs` 秒流れたとき (健全性の確認で見る) に数え直す
 //! - `rate_limited` で解決のやり直しを使い切ったときも、同じ手順で飛ばさずに止める (案内の文言だけが違う)。
 //!   プールの一時停止 (`Paused`) は回数を使わずに待つ
 //! - 曲の失敗 (`TrackFailed`): 1 回目は同じ形式で取り直して今の位置から、2 回目は PipeInput で先頭から、3 回目は飛ばす
@@ -73,10 +74,14 @@ pub(super) struct Supervision {
 	/// 自動の回復の上限で回復を諦めたセッションを、応答しないものとして扱っているか。
 	/// 立っている間は位置を音声に問い合わせず見積もりを使う。音声の呼び出しが成功するか、接続し直すと消す
 	pub(super) broken: bool,
-	/// 曲に固有でない理由で曲を飛ばした連続の回数。曲の再生が始まるか、セッションが終わると 0 に戻す。
+	/// 曲に固有でない理由で曲を飛ばした連続の回数。
+	/// 曲が `skip_streak_reset` だけ流れる、曲が最後まで流れる、利用者が今の曲を替える (`?skip`・`?pnow`)、
+	/// セッションが終わると 0 に戻す。再生が始まっただけでは戻さない (取得の不調では始まった直後に失敗するため)
 	pub(super) skip_streak: u32,
 	/// `skip_streak` がこの回数に達したら再生を止める (`playback.skip_streak_limit`)。
 	pub(super) skip_streak_limit: u32,
+	/// 今の曲が開始 (`started_at`) からこの時間流れたら `skip_streak` を 0 に戻す (`playback.skip_streak_reset_secs`)。
+	pub(super) skip_streak_reset: Duration,
 }
 
 impl Supervision {
@@ -106,6 +111,7 @@ impl Supervision {
 			broken: false,
 			skip_streak: 0,
 			skip_streak_limit: config.playback.skip_streak_limit,
+			skip_streak_reset: Duration::from_secs(config.playback.skip_streak_reset_secs),
 		}
 	}
 
@@ -271,7 +277,8 @@ impl GuildActor {
 	/// - `track_specific` が true の飛ばしは数えない (連続も途切れさせない)
 	/// - 数えた回数が `playback.skip_streak_limit` に達したら、今の曲は飛ばさない。キューの先頭へ戻し、
 	///   キューを残して退出し、`?p` での再開を 1 回だけ案内する (`halt_keeping_queue`)
-	/// - 連続の回数は曲の再生が始まると 0 に戻す (`on_started`)
+	/// - 連続の回数は、曲が `playback.skip_streak_reset_secs` 秒流れる (`check_health`)、曲が最後まで流れる、
+	///   利用者が今の曲を替える (`?skip`・`?pnow`) と 0 に戻す。再生が始まっただけでは戻さない
 	/// - 曲に固有でない理由で飛ばした曲は、終えた曲と同じく記録する (`record_finished`。
 	///   再生を始めていれば履歴へ、ループ中はキューの末尾へ戻す)。曲が悪いとは限らないため、ループから消さない。
 	///   曲に固有の理由 (非公開、削除済み、ライブ配信など) で飛ばした曲は記録せず、ループからも消す
@@ -532,6 +539,9 @@ impl GuildActor {
 	/// - 再生中 (Playing) だけ標本を取る。それ以外では基準と回数を捨てる (一時停止や曲の切替の間は送信が無いため)
 	/// - 猶予は今の曲の開始 (`TrackStarted`) を受けた時刻から数える。まだ受けていなければ判定せず、
 	///   基準と回数を捨てる (入力の準備中は送信が無いため)
+	/// - 開始からの時間が `playback.skip_streak_reset_secs` 以上なら、判定の前に `skip_streak` を 0 に戻す。
+	///   起点は猶予と同じで、`?move` や聞き手が戻ったときに取り直した時刻から数える。
+	///   一時停止の間は確かめないが、時間には含める (再開の後の最初の確認で数え直す)
 	///
 	/// # 呼び出し例
 	/// ```ignore
@@ -550,6 +560,14 @@ impl GuildActor {
 			return;
 		};
 		let since = Instant::now().saturating_duration_since(started_at);
+		if since >= self.sup.skip_streak_reset && self.sup.skip_streak > 0 {
+			tracing::debug!(
+				guild = self.guild.get(),
+				streak = self.sup.skip_streak,
+				"曲が流れたため飛ばしの連続を数え直します"
+			);
+			self.sup.skip_streak = 0;
+		}
 		// 送信の状態を追うための記録 (毎秒出るため debug)。無音の原因を調べるときに使う
 		tracing::debug!(
 			guild = self.guild.get(),

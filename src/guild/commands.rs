@@ -288,6 +288,7 @@ impl GuildActor {
 	/// - 再生を始めていた曲は止める。世代を進めるので、解決中の結果が後から届いても再生しない
 	/// - 飛ばした曲は終わった曲と同じく記録し、次の曲の取り出しと 1 回の書き込みで行う
 	///   (再生を始めていれば履歴へ、ループ中はキューの末尾へ)
+	/// - 利用者が曲を替えたため、取得の不調による飛ばしの連続 (`skip_streak`) を数え直す
 	///
 	/// # 引数
 	/// - `reply`: 応答先
@@ -302,6 +303,7 @@ impl GuildActor {
 			return;
 		};
 		self.notify(reply, titled(keys::SKIPPED, &skipped.item.title));
+		self.sup.skip_streak = 0;
 		if !skipped.is_preparing() {
 			self.stop_playback().await;
 		}
@@ -314,6 +316,7 @@ impl GuildActor {
 	/// - 今の曲が無ければエラーを通知する。キューが空、番号が範囲外ならエラーを通知して何も変えない
 	/// - 曲の入れ替えと `playback_state` の書き込みは 1 トランザクション
 	/// - 次の曲に回した曲は、再び回ってきたときに先頭から再生する
+	/// - 曲を入れ替えたら、取得の不調による飛ばしの連続 (`skip_streak`) を数え直す (断ったときは変えない)
 	///
 	/// # 引数
 	/// - `index`: キューの番号 (1 始まり)
@@ -346,6 +349,7 @@ impl GuildActor {
 				return;
 			}
 		};
+		self.sup.skip_streak = 0;
 		if started {
 			self.stop_playback().await;
 		}

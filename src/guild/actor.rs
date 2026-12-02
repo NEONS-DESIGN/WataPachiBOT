@@ -1369,7 +1369,8 @@ impl GuildActor {
 	///   準備済みの曲 (`start_preloaded`) は、キューから取り出したばかりで予定を持たないため一時停止にならない
 	/// - 作り直した曲 (2 回目以降の再生) は、始めた位置と一時停止の状態をすぐ保存する
 	///   (`?rejoin` の前に一時停止中として保存した状態を、再開した状態に直すため)
-	/// - 取得の不調による飛ばしの連続 (`skip_streak`) を数え直す
+	/// - 取得の不調による飛ばしの連続 (`skip_streak`) は数え直さない (取得の不調では始まった直後に失敗するため。
+	///   曲が流れた時間、曲の終わり、利用者の操作で数え直す)
 	/// - 長さの分からない (None か 0 の) 曲 (Bandcamp のアルバムの曲など) は、解決で分かった長さを当てる
 	/// - SoundCloud の曲は、題名をいつも解決で分かった題名に替える (プレイリストの要素の仮の題名を直すため)。
 	///   解決の題名が空なら替えない。YouTube と Bandcamp の曲の題名は替えない
@@ -1412,7 +1413,6 @@ impl GuildActor {
 		let resume_at = current.restored.then_some(start_at);
 		self.state = PlayerState::Playing;
 		self.slow = None;
-		self.sup.skip_streak = 0;
 		// 健全性の猶予は、この曲の開始 (`TrackStarted`) が届いてから数える
 		self.sup.started_at = None;
 		if loaded_paused {
@@ -1877,6 +1877,7 @@ impl GuildActor {
 	/// 曲の終了を受ける。
 	///
 	/// - 今の曲でなければ無視する
+	/// - 曲が最後まで流れたため、取得の不調による飛ばしの連続 (`skip_streak`) を数え直す
 	/// - 履歴に記録し、ループ中ならキューの末尾へ戻してから、次の曲を始める (`finish_and_start_next`)
 	///
 	/// # 引数
@@ -1895,6 +1896,7 @@ impl GuildActor {
 			);
 			return;
 		};
+		self.sup.skip_streak = 0;
 		self.set_current(None);
 		self.finish_and_start_next(finished).await;
 	}

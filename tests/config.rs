@@ -9,8 +9,8 @@ use watapachi_bot::audio::limits::VoiceLimits;
 use watapachi_bot::config::{
 	ActivityKind, Config, ConfigError, HlsSourceConfig, DEFAULT_ACCESS_CHECK_TIMEOUT_SECS,
 	DEFAULT_ACTIVITY_KIND, DEFAULT_LEAVE_CONFIRM_TIMEOUT_MS, DEFAULT_PING_TIMEOUT_SECS,
-	MAX_DURATION_SECS, MAX_LEAVE_CONFIRM_TIMEOUT_MS, MAX_RESTORE_STAGGER_MS,
-	MAX_SHUTDOWN_TIMEOUT_SECS, MAX_WORKER_COUNT,
+	DEFAULT_SKIP_STREAK_RESET_SECS, MAX_DURATION_SECS, MAX_LEAVE_CONFIRM_TIMEOUT_MS,
+	MAX_RESTORE_STAGGER_MS, MAX_SHUTDOWN_TIMEOUT_SECS, MAX_WORKER_COUNT,
 };
 use watapachi_bot::lang::Lang;
 use watapachi_bot::messages::{Messages, NoticeColor, NOTICE_KEYS};
@@ -220,6 +220,28 @@ fn skip_streak_limit_must_be_positive() {
 		Err(ConfigError::Invalid { key, .. }) => assert_eq!(key, "playback.skip_streak_limit"),
 		other => panic!("unexpected: {other:?}"),
 	}
+}
+
+#[test]
+fn skip_streak_reset_is_checked_and_defaults_when_omitted() {
+	let config = Config::load(&root("config.example.toml")).unwrap();
+	assert_eq!(config.playback.skip_streak_reset_secs, 30);
+	assert_eq!(
+		invalid_key(&replace_line("skip_streak_reset_secs", 0)).as_deref(),
+		Some("playback.skip_streak_reset_secs")
+	);
+	// この項目より前に作った config.toml も読める
+	let omitted: String = example_text()
+		.lines()
+		.filter(|line| !line.starts_with("skip_streak_reset_secs = "))
+		.map(|line| format!("{line}\n"))
+		.collect();
+	let config = load_text(&omitted).unwrap();
+	assert_eq!(
+		config.playback.skip_streak_reset_secs,
+		DEFAULT_SKIP_STREAK_RESET_SECS
+	);
+	assert_eq!(DEFAULT_SKIP_STREAK_RESET_SECS, 30);
 }
 
 #[test]
@@ -433,6 +455,7 @@ fn durations_are_bounded() {
 			"playback.available_wait_max_secs",
 		),
 		("slow_notice_secs", "playback.slow_notice_secs"),
+		("skip_streak_reset_secs", "playback.skip_streak_reset_secs"),
 		(
 			"position_save_interval_secs",
 			"playback.position_save_interval_secs",
