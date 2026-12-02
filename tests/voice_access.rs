@@ -19,59 +19,60 @@ const ALL: Permissions = Permissions::VIEW_CHANNEL
 	.union(Permissions::CONNECT)
 	.union(Permissions::SPEAK);
 
+/// 権限・人数の上限・今の人数の組ごとの判定。
+/// - 3 つの権限がすべて要り、足りない権限は表示の順にすべて挙げる
+/// - 満員は拒むが、MOVE_MEMBERS は上限を越えられ、上限 0 は無制限
+/// - 権限の不足は満員より先に判定する
 #[test]
-fn allows_with_all_three() {
-	assert_eq!(judge(ALL, None, 0), AccessVerdict::Allowed);
-}
-
-#[test]
-fn lists_every_missing_permission_in_order() {
-	assert_eq!(
-		judge(Permissions::SPEAK, None, 0),
-		AccessVerdict::Denied(Denial::Missing(vec![
-			VoicePermission::ViewChannel,
-			VoicePermission::Connect,
-		]))
-	);
-}
-
-#[test]
-fn missing_speak_alone_is_denied() {
-	assert_eq!(
-		judge(Permissions::VIEW_CHANNEL | Permissions::CONNECT, None, 0),
-		AccessVerdict::Denied(Denial::Missing(vec![VoicePermission::Speak]))
-	);
-}
-
-#[test]
-fn full_channel_is_denied() {
-	assert_eq!(judge(ALL, Some(2), 2), AccessVerdict::Denied(Denial::Full));
-}
-
-#[test]
-fn move_members_bypasses_the_limit() {
-	assert_eq!(
-		judge(ALL | Permissions::MOVE_MEMBERS, Some(2), 2),
-		AccessVerdict::Allowed
-	);
-}
-
-#[test]
-fn zero_limit_means_unlimited() {
-	assert_eq!(judge(ALL, Some(0), 99), AccessVerdict::Allowed);
-}
-
-#[test]
-fn below_limit_is_allowed() {
-	assert_eq!(judge(ALL, Some(2), 1), AccessVerdict::Allowed);
-}
-
-#[test]
-fn missing_permission_wins_over_full() {
-	assert_eq!(
-		judge(Permissions::VIEW_CHANNEL | Permissions::SPEAK, Some(1), 1),
-		AccessVerdict::Denied(Denial::Missing(vec![VoicePermission::Connect]))
-	);
+fn judge_table() {
+	let cases = [
+		// すべて持つ
+		(ALL, None, 0, AccessVerdict::Allowed),
+		// 足りない権限をすべて順に挙げる
+		(
+			Permissions::SPEAK,
+			None,
+			0,
+			AccessVerdict::Denied(Denial::Missing(vec![
+				VoicePermission::ViewChannel,
+				VoicePermission::Connect,
+			])),
+		),
+		// SPEAK だけが無くても拒む
+		(
+			Permissions::VIEW_CHANNEL | Permissions::CONNECT,
+			None,
+			0,
+			AccessVerdict::Denied(Denial::Missing(vec![VoicePermission::Speak])),
+		),
+		// 満員
+		(ALL, Some(2), 2, AccessVerdict::Denied(Denial::Full)),
+		// MOVE_MEMBERS は上限を越えられる
+		(
+			ALL | Permissions::MOVE_MEMBERS,
+			Some(2),
+			2,
+			AccessVerdict::Allowed,
+		),
+		// 上限 0 は無制限
+		(ALL, Some(0), 99, AccessVerdict::Allowed),
+		// 上限の手前
+		(ALL, Some(2), 1, AccessVerdict::Allowed),
+		// 権限の不足は満員より先
+		(
+			Permissions::VIEW_CHANNEL | Permissions::SPEAK,
+			Some(1),
+			1,
+			AccessVerdict::Denied(Denial::Missing(vec![VoicePermission::Connect])),
+		),
+	];
+	for (permissions, limit, occupants, expected) in cases {
+		assert_eq!(
+			judge(permissions, limit, occupants),
+			expected,
+			"{permissions:?} {limit:?} {occupants}"
+		);
+	}
 }
 
 #[test]

@@ -34,27 +34,24 @@ fn has(input: &PermissionInput<'_>, overwrites: &[PermissionOverwrite], perm: Pe
 	channel_permissions(input, ChannelType::GuildText, overwrites).contains(perm)
 }
 
+/// 所有者・役職の組ごとの、サーバーの管理者の判定と、テキストチャンネルの権限。
+/// - 所有者と ADMINISTRATOR の役職は管理者で、すべての権限を持つ
+/// - ただのメンバーは管理者でなく、@everyone の権限だけを持つ
 #[test]
-fn owner_is_admin() {
-	let i = input(USER, &[]);
-	assert!(is_server_admin(&i));
-	assert!(has(&i, &[], Permissions::MANAGE_ROLES));
-}
-
-#[test]
-fn plain_member_is_not_admin() {
-	let i = input(OWNER, &[]);
-	assert!(!is_server_admin(&i));
-	assert!(!has(&i, &[], Permissions::MANAGE_ROLES));
-	assert!(has(&i, &[], Permissions::SEND_MESSAGES));
-}
-
-#[test]
-fn administrator_role_is_admin_and_has_all() {
-	let roles = [(role(), Permissions::ADMINISTRATOR)];
-	let i = input(OWNER, &roles);
-	assert!(is_server_admin(&i));
-	assert!(has(&i, &[], Permissions::MANAGE_ROLES));
+fn server_admin_table() {
+	let no_roles: &[(Id<RoleMarker>, Permissions)] = &[];
+	let admin_roles = [(role(), Permissions::ADMINISTRATOR)];
+	let cases = [
+		("所有者", USER, no_roles, true),
+		("ただのメンバー", OWNER, no_roles, false),
+		("ADMINISTRATOR の役職", OWNER, &admin_roles[..], true),
+	];
+	for (what, owner, roles, admin) in cases {
+		let i = input(owner, roles);
+		assert_eq!(is_server_admin(&i), admin, "{what}");
+		assert_eq!(has(&i, &[], Permissions::MANAGE_ROLES), admin, "{what}");
+		assert!(has(&i, &[], Permissions::SEND_MESSAGES), "{what}");
+	}
 }
 
 #[test]
