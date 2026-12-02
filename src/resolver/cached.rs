@@ -14,6 +14,7 @@
 //!   (今から `playback.available_wait_max_secs` までに抑える) まで待ってから取る。それまで URL は 403 で拒まれるため
 //! - ミスのときのキャッシュの保存は切り離して行い、結果を待たずに返す。保存の失敗は警告ログだけにする
 //! - `resolve_cache` を使う曲 (YouTube など) の同時の解決は 1 つにまとめる (`SingleFlight`。結果を使い回せるため)。
+//!   ワーカーで実行中かの印 (`DispatchMark`) を要求に添え、実行中の先読みには利用者の要求も合流させる。
 //!   SoundCloud とニコニコ動画の曲はまとめない (ニコニコ動画の鍵は解決ごとに 1 回しか取れないため)
 //! - SoundCloud とニコニコ動画の曲は `resolve_cache` を読まず、書かない (一覧の URL が短い時間で切れ、目録も毎回作るため)。
 //!   題名・長さ・画像の `track_meta` だけを書く。進んだ取得の MP3 (`https`) の結果も同じに扱う
@@ -47,7 +48,7 @@ use crate::guild::query::{
 };
 use crate::resolver::pool::WorkerClient;
 use crate::resolver::protocol::WorkerRequest;
-use crate::resolver::single_flight::SingleFlight;
+use crate::resolver::single_flight::{DispatchMark, SingleFlight};
 use crate::resolver::Resolver;
 
 /// 動画 ID からワーカーへ渡す URL を作る接頭辞。YouTube 専用のため固定値にする。
@@ -851,6 +852,7 @@ impl CachedResolver {
 	/// - `key`: 曲の識別子
 	/// - `format_id`: Some なら同じ形式に固定する
 	/// - `priority`: 待ち行列の段
+	/// - `dispatched`: Some なら、要求がワーカーで実行中かの印をプールに立てさせる (同時の解決をまとめるときに渡す)
 	///
 	/// # 戻り値
 	/// 解決結果。`filesize` は常に埋まっている (長さの無いものは 0)
@@ -859,12 +861,13 @@ impl CachedResolver {
 	/// ワーカーの失敗、応答の不正、全長の取得失敗。キャッシュの書き込みは待たず、失敗は警告のみ
 	///
 	/// # 例
-	/// `let stream = self.fetch_stream(&key, None, Priority::Interactive).await?;`
+	/// `let stream = self.fetch_stream(&key, None, Priority::Interactive, None).await?;`
 	async fn fetch_stream(
 		&self,
 		key: &TrackKey,
 		format_id: Option<&str>,
 		priority: Priority,
+		dispatched: Option<DispatchMark>,
 	) -> Result<ResolvedStream, ResolveError> {
 		let is_youtube = key.kind() == TrackKind::YouTube;
 		// YouTube 以外 (Bandcamp・SoundCloud) の鍵は URL そのもの
@@ -877,7 +880,11 @@ impl CachedResolver {
 			url,
 			format_id: format_id.map(str::to_string),
 		};
-		let value = match self.client.submit(request, priority).await {
+		let submitted = match dispatched {
+			Some(mark) => self.client.submit_tracked(request, priority, mark).await,
+			None => self.client.submit(request, priority).await,
+		};
+		let value = match submitted {
 			Ok(value) => value,
 			Err(error) => {
 				if is_youtube && is_unavailable(&error) {
@@ -966,7 +973,7 @@ impl Resolver for CachedResolver {
 	) -> Result<ResolvedStream, ResolveError> {
 		// SoundCloud とニコニコ動画の曲は resolve_cache を使わない (書かないので読んでも当たらず、読み取りの分だけ遅れる)
 		if !uses_resolve_cache(key.kind()) {
-			return self.fetch_stream(key, None, priority).await;
+			return self.fetch_stream(key, None, priority, None).await;
 		}
 		let id = key.clone();
 		let margin = i64::try_from(self.playback.url_refresh_margin_secs).unwrap_or(i64::MAX);
@@ -981,8 +988,8 @@ impl Resolver for CachedResolver {
 			Err(e) => tracing::warn!("ストリームのキャッシュ読み取りに失敗: {e}"),
 		}
 		self.flights
-			.run(key.clone(), priority, || {
-				self.fetch_stream(key, None, priority)
+			.run(key.clone(), priority, |mark| {
+				self.fetch_stream(key, None, priority, Some(mark))
 			})
 			.await
 	}
@@ -992,7 +999,7 @@ impl Resolver for CachedResolver {
 		key: &TrackKey,
 		format_id: Option<&str>,
 	) -> Result<ResolvedStream, ResolveError> {
-		self.fetch_stream(key, format_id, Priority::Interactive)
+		self.fetch_stream(key, format_id, Priority::Interactive, None)
 			.await
 	}
 
@@ -1076,5 +1083,13 @@ impl Resolver for CachedResolver {
 			cache::put_playlist(c, &key, &to_store, fetch_limit, now_secs())
 		});
 		Ok(meta)
+	}
+
+	/// 待機中のワーカーを温める。ワーカーの窓口 (`WorkerClient::warm_idle`) へ渡す。
+	///
+	/// # 例
+	/// `cached.warm_idle();`
+	fn warm_idle(&self) {
+		self.client.warm_idle();
 	}
 }

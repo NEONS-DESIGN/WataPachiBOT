@@ -43,6 +43,28 @@ class FallbackFailedError(Exception):
 		self.first_unreliable = first_unreliable
 
 
+class UnreliableNotFoundError(Exception):
+	"""
+	当てにならない not_found (Cookie ありの主経路の not_found) を、予備設定で確かめられなかった。応答では internal になる。
+	- 予備設定が使えない、持ち時間の残りが足りずに取り直さなかったときに送出する
+	- 文言は主経路の理由のまま (記録に使う)。分類だけを internal にし、Rust 側が検索のキャッシュを消したり
+		「見つからない」と伝えたりしないようにする
+
+	Example:
+		raise UnreliableNotFoundError(first_error) from first_error
+	"""
+
+	def __init__(self, first: Exception) -> None:
+		"""
+		Args:
+			first: 主経路の例外 (not_found に分類されるもの)
+		Example:
+			UnreliableNotFoundError(error)
+		"""
+		super().__init__(str(first))
+		self.first = first
+
+
 class FallbackMemory:
 	"""
 	予備設定でしか解決できなかった動画の ID を、上限と期限付きで新しい順に覚える (LRU)。

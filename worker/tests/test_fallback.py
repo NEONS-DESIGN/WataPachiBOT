@@ -740,9 +740,13 @@ def test_remembered_video_expires_and_retries_main_path(monkeypatch, deno_on_pat
 		("firefox", NOT_FOUND_MESSAGE, "Sign in to confirm your age", "age_restricted"),
 		("firefox", NOT_FOUND_MESSAGE, "Sign in to confirm you're not a bot", "rate_limited"),
 		("firefox", NOT_FOUND_MESSAGE, "The uploader has not made this video available in your country", "geo_blocked"),
-		# 予備設定の理由が具体的でなければ not_found のまま
-		("firefox", NOT_FOUND_MESSAGE, "HTTP Error 403: Forbidden", "not_found"),
+		# メンバー限定と公開前も、web_music では Video unavailable になり、既定のクライアントで分かる
+		("firefox", NOT_FOUND_MESSAGE, "Join this channel to get access to members-only content like this video", "paid"),
+		("firefox", NOT_FOUND_MESSAGE, "This live event will begin in 3 hours", "upcoming"),
+		# 予備設定も not_found なら確かめられたとして not_found
 		("firefox", NOT_FOUND_MESSAGE, "Video unavailable", "not_found"),
+		# 予備設定の理由が具体的でない (internal) なら、当てにならない not_found を返さず internal にする
+		("firefox", NOT_FOUND_MESSAGE, "HTTP Error 403: Forbidden", "internal"),
 		# not_found 以外の主経路の理由 (ボット判定) は今までどおり優先する
 		("firefox", "Sign in to confirm you're not a bot", "Private video", "rate_limited"),
 		(None, "Sign in to confirm you're not a bot", "Private video", "rate_limited"),
@@ -767,6 +771,103 @@ def test_unreliable_not_found_prefers_specific_fallback_reason(monkeypatch, deno
 	assert response["error"]["code"] == code
 	# 文言は主経路の理由を先頭に置いたまま
 	assert response["error"]["message"].startswith(first)
+
+
+def test_unreliable_not_found_without_fallback_is_internal(monkeypatch, deno_on_path):
+	"""Cookie ありの not_found を予備設定で確かめられない (予備設定が無い) なら、not_found でなく internal を返す"""
+	fake = install_first_fails(monkeypatch, NOT_FOUND_MESSAGE)
+	from worker import UnreliableNotFoundError, Worker, build_options, error_response
+
+	worker = Worker(build_options("cache", "firefox", None))
+	worker._fallback_base = None
+	with pytest.raises(UnreliableNotFoundError) as caught:
+		worker.resolve(NOT_FOUND_VIDEO_URL, None)
+	assert len(fake.calls) == 1
+	response = error_response(1, caught.value)
+	assert response["error"]["code"] == "internal"
+	# 文言は主経路の理由のまま
+	assert response["error"]["message"].startswith(NOT_FOUND_MESSAGE)
+
+
+def test_unreliable_not_found_skipped_for_budget_is_internal(monkeypatch, deno_on_path, capsys):
+	"""Cookie ありの not_found で、持ち時間が足りず予備設定を飛ばしたら internal を返す"""
+	fake = install_first_fails(monkeypatch, NOT_FOUND_MESSAGE)
+	import worker as worker_module
+
+	worker = worker_module.Worker(worker_module.build_options("cache", "firefox", None))
+	request_budget.begin(worker_module.FALLBACK_MIN_SECONDS / 2)
+	try:
+		with pytest.raises(worker_module.UnreliableNotFoundError) as caught:
+			worker.resolve(NOT_FOUND_VIDEO_URL, None)
+	finally:
+		request_budget.end()
+	assert len(fake.calls) == 1
+	assert "fallback skipped" in capsys.readouterr().err
+	assert worker_module.error_response(1, caught.value)["error"]["code"] == "internal"
+
+
+def test_reliable_not_found_skipped_for_budget_stays_not_found(monkeypatch, deno_on_path):
+	"""Cookie なしの not_found は確定した失敗のため、そのまま not_found を返す"""
+	install_first_fails(monkeypatch, NOT_FOUND_MESSAGE)
+	import worker as worker_module
+
+	worker = worker_module.Worker(worker_module.build_options("cache", None, None))
+	with pytest.raises(FakeDownloadError) as caught:
+		worker.resolve(NOT_FOUND_VIDEO_URL, None)
+	assert worker_module.error_response(1, caught.value)["error"]["code"] == "not_found"
+
+
+@pytest.mark.parametrize(
+	"budget,cookieless_error,code",
+	[
+		# Cookie なしの取り直しも具体的でない理由で失敗したら internal
+		(None, FakeDownloadError("HTTP Error 403: Forbidden"), "internal"),
+		# Cookie なしの取り直しの理由が具体的ならそれを使う
+		(None, FakeDownloadError("Private video"), "private"),
+		# 持ち時間が足りず取り直さなかったら internal
+		(1.0, None, "internal"),
+	],
+)
+def test_unreliable_not_found_on_the_cookieless_path(monkeypatch, deno_on_path, budget, cookieless_error, code):
+	"""Cookie の失効と not_found が重なったとき、Cookie なしで確かめられなければ not_found を返さない"""
+	install_cookie_failure(monkeypatch, COOKIES_INVALID_WARNING, FakeDownloadError(NOT_FOUND_MESSAGE), cookieless_error)
+	import worker as worker_module
+
+	worker = worker_module.Worker(worker_module.build_options("cache", "firefox", None))
+	request_budget.begin(budget)
+	try:
+		with pytest.raises(Exception) as caught:
+			worker.resolve(NOT_FOUND_VIDEO_URL, None)
+	finally:
+		request_budget.end()
+	assert worker_module.error_response(1, caught.value)["error"]["code"] == code
+
+
+@pytest.mark.parametrize(
+	"message,forgets",
+	[
+		# 版が原因かもしれない失敗 (internal) は捨てて、次の解決で iframe_api から読み直す
+		(FORMAT_UNAVAILABLE, True),
+		("HTTP Error 403: Forbidden", True),
+		# 版と関係の無い失敗は捨てない
+		("Private video", False),
+		("Sign in to confirm your age", False),
+		(NOT_FOUND_MESSAGE, False),
+	],
+)
+def test_player_url_is_forgotten_only_after_internal_failures(monkeypatch, deno_on_path, message, forgets):
+	"""主経路の失敗でプレイヤーの URL の記憶を捨てるのは、分類が internal のときだけ"""
+	install_first_fails(monkeypatch, message)
+	import worker as worker_module
+
+	forgotten: list[bool] = []
+	monkeypatch.setattr(speedups, "forget_player_url", lambda: forgotten.append(True))
+	worker = worker_module.Worker(worker_module.build_options("cache", "firefox", None))
+	try:
+		worker.resolve(NOT_FOUND_VIDEO_URL, None)
+	except Exception:  # 予備設定へ回らない失敗はそのまま送出される
+		pass
+	assert bool(forgotten) is forgets
 
 
 def test_prepare_fallback_builds_the_instance_in_the_runner_thread(monkeypatch, deno_on_path, capsys):

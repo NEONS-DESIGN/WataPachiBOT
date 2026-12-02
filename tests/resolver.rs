@@ -247,6 +247,34 @@ async fn interactive_does_not_join_running_prefetch() {
 	);
 }
 
+/// ワーカーで実行中の先読みには、利用者が待つ解決も合流すること。まとめる解決は印つきで送ること。
+#[tokio::test]
+async fn interactive_joins_a_prefetch_running_on_a_worker() {
+	let f = fixture(vec![resolve_reply(3600, Some(1000))]);
+	f.client.set_delay(OVERLAP);
+	f.client.set_marks_dispatch(true);
+	let key = vid();
+	let (a, b) = tokio::join!(f.resolver.resolve(&key, Priority::Prefetch), async {
+		tokio::time::sleep(JOIN_AFTER).await;
+		f.resolver.resolve(&key, Priority::Interactive).await
+	});
+	assert_eq!(a.unwrap().url, b.unwrap().url);
+	assert_eq!(f.client.requests().len(), 1, "実行中の先読みを待つ");
+	assert_eq!(f.client.tracked(), 1);
+	// 取り直し (refresh) はまとめないため、印を付けない
+	f.client.set_delay(Duration::ZERO);
+	let _ = f.resolver.refresh(&key, None).await;
+	assert_eq!(f.client.tracked(), 1);
+}
+
+/// 温め (`warm_idle`) は、振り分け役からワーカーの窓口まで届くこと。
+#[tokio::test]
+async fn warm_idle_reaches_the_worker_client() {
+	let f = fixture(vec![]);
+	f.resolver.warm_idle();
+	assert_eq!(f.client.warms(), 1);
+}
+
 #[tokio::test]
 async fn expiring_stream_is_resolved_again() {
 	// 期限まで 100 秒 < 余裕 300 秒 なので 2 回目も取り直す
@@ -1106,6 +1134,11 @@ async fn routing_sends_each_kind_to_its_resolver() {
 	routing.search("q", Priority::Interactive).await.unwrap();
 	assert_eq!(worker.requests().len(), 4);
 	assert_eq!(server.requests().len(), 2);
+
+	// 温めはワーカーの窓口へ届き、要求は増えない
+	routing.warm_idle();
+	assert_eq!(worker.warms(), 1);
+	assert_eq!(worker.requests().len(), 4);
 }
 
 const BANDCAMP_TRACK: &str = "https://jst.bandcamp.com/track/entropy";

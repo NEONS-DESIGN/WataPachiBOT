@@ -10,6 +10,7 @@
 //! - `search` と `flat_playlist` は `CachedResolver` へ渡す。SoundCloud のプレイリストとニコニコ動画のマイリストは、
 //!   それぞれの再生が無効ならワーカーに渡さずに断る
 //! - 短縮リンクの展開 (`expand_short_link`) は `SoundCloudResolver` へ渡す
+//! - 待機中のワーカーの温め (`warm_idle`) は `CachedResolver` へ渡す
 //!
 //! 呼び出し方:
 //! ```ignore
@@ -223,6 +224,16 @@ impl Resolver for RoutingResolver {
 	/// `let query = routing.expand_short_link(&url).await?;`
 	async fn expand_short_link(&self, url: &Url) -> Result<Query, ResolveError> {
 		self.soundcloud.expand_short_link(url).await
+	}
+
+	/// 待機中のワーカーを温める。`CachedResolver` (ワーカーのプール) へ渡す。
+	///
+	/// - 添付・直リンクはワーカーを使わないため、温めるのはワーカーだけ
+	///
+	/// # 例
+	/// `routing.warm_idle();`
+	fn warm_idle(&self) {
+		self.cached.warm_idle();
 	}
 }
 

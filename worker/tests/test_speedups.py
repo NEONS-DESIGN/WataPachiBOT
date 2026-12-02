@@ -18,7 +18,9 @@ def test_missing_internal_api_returns_false_and_does_not_raise(monkeypatch, deno
 	install_fake_yt_dlp(monkeypatch, internals=False)
 	config = speedups.SpeedupConfig(cookies="firefox", premium="yes")
 	applied = speedups.apply(config)
-	assert applied == {"player_cache": False, "premium_pin": False, "player_url_memory": False, "resident_jsc": False}
+	assert applied == {
+		"player_cache": False, "premium_pin": False, "player_url_memory": False, "sts_memory": False, "resident_jsc": False,
+	}
 	# 固定に失敗したら initial_data を省かない (省くと Premium の高音質を選ばなくなる)
 	args = speedups.stream_options(config, applied)["extractor_args"]["youtube"]
 	assert "initial_data" not in args["player_skip"]
@@ -44,7 +46,9 @@ def test_each_speedup_failure_is_independent(monkeypatch, deno_on_path, tmp_path
 	monkeypatch.setattr(sys.modules["yt_dlp.extractor.youtube.jsc._builtin.ejs"], "EJSBaseJCP", BrokenEJSBaseJCP)
 	applied = speedups.apply(speedups.SpeedupConfig(cookies="firefox", premium="yes"))
 	# プレイヤーキャッシュの例外と常駐 Deno の import の失敗が、Premium の固定を止めない
-	assert applied == {"player_cache": False, "premium_pin": True, "player_url_memory": True, "resident_jsc": False}
+	assert applied == {
+		"player_cache": False, "premium_pin": True, "player_url_memory": True, "sts_memory": True, "resident_jsc": False,
+	}
 	assert fake.YoutubeIE(is_authenticated=True)._is_premium_subscriber(None) is True
 
 	# 起動時の準備も個別に失敗する。接続の失敗が古いプレイヤーキャッシュの掃除を止めない
@@ -71,7 +75,9 @@ def test_each_speedup_failure_is_independent(monkeypatch, deno_on_path, tmp_path
 
 	ydl = OfflineYoutubeDL()
 	warmed = speedups.warm_up(ydl, ydl, speedups.SpeedupConfig(cookies="firefox", premium="yes"), applied)
-	assert warmed == {"connection_warmup": False, "player_cache_prune": True, "resident_jsc_warmup": False}
+	assert warmed == {
+		"connection_warmup": False, "player_cache_prune": True, "resident_jsc_warmup": False, "sts_warmup": False,
+	}
 	remaining = sorted(path.name for path in cache_dir.iterdir())
 	assert remaining == ["lib.json", "player,3Ahttps,3A,2F,2Fv0.json", "player,3Ahttps,3A,2F,2Fv1.json"]
 
@@ -129,10 +135,15 @@ def test_connection_targets_warm_searcher_right_after_stream() -> None:
 
 
 def test_player_url_is_remembered_until_ttl_or_forget(monkeypatch, deno_on_path):
-	"""プレイヤーの URL は期限まで覚え、取得の失敗 (None) は覚えない。設定の違いは別に覚え、forget で捨てる"""
+	"""
+	プレイヤーの URL は期限まで覚え、取得の失敗 (None) は覚えない。設定の違いは別に覚え、forget で捨てる。
+	期限切れの URL はそのまま返して取り直しの印を付け、上限 (stale_limit) を過ぎたら捨てて取り直す
+	"""
 	fake = install_fake_yt_dlp(monkeypatch)
 	clock = [0.0]
-	monkeypatch.setattr(speedups, "PLAYER_URLS", speedups.PlayerUrlMemory(10.0, clock=lambda: clock[0]))
+	monkeypatch.setattr(
+		speedups, "PLAYER_URLS", speedups.PlayerUrlMemory(10.0, clock=lambda: clock[0], stale_limit=100.0),
+	)
 	assert speedups.apply(speedups.SpeedupConfig(cookies=None, premium="auto"))["player_url_memory"] is True
 	ie = fake.YoutubeIE(True)
 	first = fake.YoutubeIE._download_player_url(ie, "v1")
@@ -143,11 +154,19 @@ def test_player_url_is_remembered_until_ttl_or_forget(monkeypatch, deno_on_path)
 	other.args = {"player_js_variant": ["tv"]}
 	fake.YoutubeIE._download_player_url(other, "v1")
 	assert other.downloads == 1
+	# 期限を過ぎても、その要求では取らずにそのまま返し、取り直しの印を付ける
+	assert speedups.player_url_refresh_due() is False
 	clock[0] += 10.0
-	fake.YoutubeIE._download_player_url(ie, "v3")
+	assert fake.YoutubeIE._download_player_url(ie, "v3") == first
+	assert ie.downloads == 1
+	assert speedups.player_url_refresh_due() is True
+	# 上限を過ぎた URL は捨て、その要求の中で取り直す
+	clock[0] += 100.0
+	fake.YoutubeIE._download_player_url(ie, "v4")
 	assert ie.downloads == 2
 	speedups.forget_player_url()
-	fake.YoutubeIE._download_player_url(ie, "v4")
+	assert speedups.player_url_refresh_due() is False
+	fake.YoutubeIE._download_player_url(ie, "v5")
 	assert ie.downloads == 3
 	# None (取得の失敗) は覚えない
 	failed = fake.YoutubeIE(True)
@@ -156,3 +175,108 @@ def test_player_url_is_remembered_until_ttl_or_forget(monkeypatch, deno_on_path)
 	assert fake.YoutubeIE._download_player_url(failed, "v1") is None
 	assert fake.YoutubeIE._download_player_url(failed, "v1") is None
 	assert failed.downloads == 2
+
+
+def fake_ydl(ie: Any) -> types.SimpleNamespace:
+	"""
+	get_info_extractor で ie を返す YoutubeDL の代用を作る。
+
+	Args:
+		ie: 返す extractor
+	Returns:
+		get_info_extractor を持つ名前空間
+	"""
+	return types.SimpleNamespace(get_info_extractor=lambda key: ie)
+
+
+def test_stale_player_url_is_refreshed_after_the_response(monkeypatch, deno_on_path):
+	"""期限切れのまま使った URL は refresh_player_url で取り直す。版が替われば STS も求め、印の無いときは通信しない"""
+	fake = install_fake_yt_dlp(monkeypatch)
+	clock = [0.0]
+	monkeypatch.setattr(speedups, "PLAYER_URLS", speedups.PlayerUrlMemory(10.0, clock=lambda: clock[0]))
+	monkeypatch.setattr(speedups, "STS_VALUES", speedups.StsMemory())
+	speedups.apply(speedups.SpeedupConfig(cookies=None, premium="auto"))
+	ie = fake.YoutubeIE(True)
+	ydl = fake_ydl(ie)
+	# 覚えていなければ、温め (include_missing) のときだけ取る。新しく覚えた版の STS も求める
+	assert speedups.refresh_player_url(ydl) == "fresh"
+	assert speedups.refresh_player_url(ydl, include_missing=True) == "changed"
+	assert ie.downloads == 1
+	assert ie.player_js_loads == 1
+	assert speedups.refresh_player_url(ydl, include_missing=True) == "fresh"
+	assert ie.downloads == 1
+	# 期限切れを使うと印が付き、取り直すと印が外れる。版が同じなら STS は求めない
+	clock[0] += 10.0
+	fake.YoutubeIE._download_player_url(ie, "v1")
+	assert speedups.refresh_player_url(ydl) == "kept"
+	assert ie.downloads == 2
+	assert speedups.player_url_refresh_due() is False
+	assert ie.player_js_loads == 1
+	# 版が替わっていたら新しい URL を覚え、STS も求めておく
+	clock[0] += 10.0
+	fake.YoutubeIE._download_player_url(ie, "v2")
+	ie.player_url = "https://www.youtube.com/s/player/ffff0000/base.js"
+	assert speedups.refresh_player_url(ydl) == "changed"
+	assert fake.YoutubeIE._download_player_url(ie, "v3") == ie.player_url
+	assert ie.player_js_loads == 2
+	# 取れなければ覚えた URL を残す
+	clock[0] += 10.0
+	fake.YoutubeIE._download_player_url(ie, "v4")
+	ie.player_url = None
+	assert speedups.refresh_player_url(ydl) == "failed"
+	assert fake.YoutubeIE._download_player_url(ie, "v5") == "https://www.youtube.com/s/player/ffff0000/base.js"
+
+
+def test_signature_timestamp_is_shared_across_instances_and_disk(monkeypatch, deno_on_path):
+	"""STS は一度求めたらプロセス全体とディスクに覚え、別のインスタンスや新しいプロセスでプレイヤーの JS を取らない"""
+	fake = install_fake_yt_dlp(monkeypatch)
+	monkeypatch.setattr(speedups, "STS_VALUES", speedups.StsMemory())
+	assert speedups.apply(speedups.SpeedupConfig(cookies=None, premium="auto"))["sts_memory"] is True
+	player_url = "https://www.youtube.com/s/player/abcd1234/base.js"
+	first = fake.YoutubeIE(True)
+	assert first._extract_signature_timestamp("v1", player_url) == 20419
+	assert first.player_js_loads == 1
+	assert first.cache.data == {(speedups.STS_CACHE_SECTION, "abcd1234-main"): 20419}
+	# 同じプロセスの別のインスタンス (形式の固定、予備設定) は取らない
+	second = fake.YoutubeIE(True)
+	assert second._extract_signature_timestamp("v2", player_url) == 20419
+	assert second.player_js_loads == 0
+	assert second.cache.stores == 0
+	# 新しいプロセス (プロセス全体の記憶が空) でも、ディスクに覚えていれば取らない
+	speedups.STS_VALUES.clear()
+	third = fake.YoutubeIE(True)
+	third.cache = first.cache
+	assert third._extract_signature_timestamp("v3", player_url) == 20419
+	assert third.player_js_loads == 0
+	# ディスクの壊れた値は使わず、プレイヤーの JS から求め直す
+	speedups.STS_VALUES.clear()
+	broken = fake.YoutubeIE(True)
+	broken.cache.data[(speedups.STS_CACHE_SECTION, "abcd1234-main")] = "x"
+	broken.sts = 20420
+	assert broken._extract_signature_timestamp("v4", player_url) == 20420
+	assert broken.player_js_loads == 1
+	# 版の違うプレイヤーは別に求める
+	assert second._extract_signature_timestamp("v5", "https://www.youtube.com/s/player/ffff0000/base.js") == 20419
+	assert second.player_js_loads == 1
+	# STS 以外の記憶は今までどおり (プロセス全体の記憶もディスクも使わない)
+	assert first._load_player_data_from_cache("sig", player_url) is None
+	first._store_player_data_to_cache("x", "sig", player_url)
+	assert (speedups.STS_CACHE_SECTION, "abcd1234-main") in first.cache.data and len(first.cache.data) == 1
+
+
+def test_warm_up_fills_the_signature_timestamp(monkeypatch, deno_on_path):
+	"""起動時の準備で、今のプレイヤーの STS を求めておく (最初の解決でプレイヤーの JS を取らない)"""
+	fake = install_fake_yt_dlp(monkeypatch)
+	monkeypatch.setattr(speedups, "STS_VALUES", speedups.StsMemory())
+	monkeypatch.setattr(speedups, "PLAYER_URLS", speedups.PlayerUrlMemory(600.0))
+	applied = speedups.apply(speedups.SpeedupConfig(cookies=None, premium="auto"))
+	ie = fake.YoutubeIE(True)
+	assert speedups._warm_up_signature_timestamp(fake_ydl(ie), applied) is True
+	assert ie.player_js_loads == 1
+	# 同じプロセスの解決用の別のインスタンスは、プレイヤーの JS を取らずに STS を得る
+	pinned = fake.YoutubeIE(True)
+	player_url = fake.YoutubeIE._download_player_url(pinned, "v1")
+	assert pinned._extract_signature_timestamp("v1", player_url) == 20419
+	assert pinned.player_js_loads == 0
+	# STS の記憶を差し替えていなければ何もしない
+	assert speedups._warm_up_signature_timestamp(fake_ydl(ie), {**applied, "sts_memory": False}) is False

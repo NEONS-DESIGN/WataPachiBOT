@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from urllib.parse import urlparse
 
 # 操作名。protocol.json の ops と同じ順序にする
-OPS: tuple[str, ...] = ("resolve", "flat_playlist", "search", "ping")
+OPS: tuple[str, ...] = ("resolve", "flat_playlist", "search", "ping", "warm")
 
 # エラーコード。protocol.json の error_codes と同じ順序にする
 ERROR_CODES: tuple[str, ...] = ("not_found", "private", "geo_blocked", "age_restricted", "rate_limited", "unsupported_url", "internal", "preview", "drm", "paid", "upcoming")

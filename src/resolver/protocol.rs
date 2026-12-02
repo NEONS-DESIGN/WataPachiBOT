@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::domain::ResolveErrorCode;
 
 /// プロトコルが持つ操作名。protocol.json の `ops` と同じ順序にする。
-pub const OPS: [&str; 4] = ["resolve", "flat_playlist", "search", "ping"];
+pub const OPS: [&str; 5] = ["resolve", "flat_playlist", "search", "ping", "warm"];
 
 /// プロトコルの解釈で起きるエラー。
 ///
@@ -137,6 +137,10 @@ pub enum WorkerRequest {
 	Search { query: String, limit: u32 },
 	/// 生存確認。
 	Ping,
+	/// 待機中のワーカーを温める (放置の後の接続の張り直しと、期限切れのプレイヤーの URL の取り直し)。
+	///
+	/// - 結果は使わない。ワーカーは何もすることが無ければすぐ返す
+	Warm,
 }
 
 impl WorkerRequest {

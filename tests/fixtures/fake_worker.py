@@ -9,8 +9,9 @@ WorkerPool の試験用ワーカー。
   同じ起動方法の 2 台目だけを失敗させる
 - --start-delay <秒> を付けると、start の行を書いた後、その秒数だけ標準入力を読まない (本物の準備の代わり)
 - --request-budget-secs <秒> (プールが足す) を受け取り、記録ファイルへ budget の行を書く
-- ping 以外の要求を受けるたびに、記録ファイルへ "received <PID> <URL>" の行を書く。試験はこれで
+- ping と warm 以外の要求を受けるたびに、記録ファイルへ "received <PID> <URL>" の行を書く。試験はこれで
   ワーカーへ届いた要求を数える
+- warm (温め) を受けたら、記録ファイルへ "warm <PID>" の行を書いて成功を返す
 - URL が URL_PREFIXES のどれかで始まれば、その接頭辞を除いた残りで動作を決め、記録にも残りを書く。
   プールが YouTube の URL かどうかで扱いを変える (一時停止の対象) ため、試験は本物に似た URL を送る
 
@@ -142,6 +143,10 @@ def handle(request: dict[str, Any], log: str | None) -> None:
 	request_id = request["id"]
 	if request["op"] == "ping":
 		success(request_id, {"prefix": sys.prefix})
+		return
+	if request["op"] == "warm":
+		log_line(log, f"warm {os.getpid()}")
+		success(request_id, {"reconnected": False})
 		return
 	url = request["url"]
 	for prefix in URL_PREFIXES:

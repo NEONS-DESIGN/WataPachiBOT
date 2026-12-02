@@ -2,7 +2,7 @@
 //! - 応答は呼び出し順に取り出す。記録した要求で呼び出し回数と内容を確かめる
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,6 +12,7 @@ use watapachi_bot::domain::{Priority, ResolveError};
 use watapachi_bot::resolver::cached::StreamLength;
 use watapachi_bot::resolver::pool::WorkerClient;
 use watapachi_bot::resolver::protocol::WorkerRequest;
+use watapachi_bot::resolver::single_flight::DispatchMark;
 
 /// 用意した応答を順に返す WorkerClient。
 pub struct FakeWorkerClient {
@@ -19,6 +20,12 @@ pub struct FakeWorkerClient {
 	requests: Mutex<Vec<WorkerRequest>>,
 	/// 応答を返すまでの待ち (同時の要求を重ねる試験のため)。既定は 0
 	delay: Mutex<Duration>,
+	/// 印つきの要求 (`submit_tracked`) で、待ちの前に印を立てるか (ワーカーへ渡ったことにする)。既定は立てない
+	marks_dispatch: AtomicBool,
+	/// 印つきで受けた要求の数
+	tracked: AtomicUsize,
+	/// `warm_idle` が呼ばれた回数
+	warms: AtomicUsize,
 }
 
 impl FakeWorkerClient {
@@ -28,7 +35,25 @@ impl FakeWorkerClient {
 			replies: Mutex::new(replies.into()),
 			requests: Mutex::new(Vec::new()),
 			delay: Mutex::new(Duration::ZERO),
+			marks_dispatch: AtomicBool::new(false),
+			tracked: AtomicUsize::new(0),
+			warms: AtomicUsize::new(0),
 		}
+	}
+
+	/// 印つきの要求で、すぐワーカーへ渡ったことにして印を立てるかを決める。
+	pub fn set_marks_dispatch(&self, marks: bool) {
+		self.marks_dispatch.store(marks, Ordering::SeqCst);
+	}
+
+	/// 印つきで受けた要求の数。
+	pub fn tracked(&self) -> usize {
+		self.tracked.load(Ordering::SeqCst)
+	}
+
+	/// `warm_idle` が呼ばれた回数。
+	pub fn warms(&self) -> usize {
+		self.warms.load(Ordering::SeqCst)
 	}
 
 	/// 応答を返すまでの待ちを決める。
@@ -59,6 +84,23 @@ impl WorkerClient for FakeWorkerClient {
 			.unwrap()
 			.pop_front()
 			.unwrap_or(Err(ResolveError::Unavailable))
+	}
+
+	async fn submit_tracked(
+		&self,
+		request: WorkerRequest,
+		priority: Priority,
+		dispatched: DispatchMark,
+	) -> Result<Value, ResolveError> {
+		self.tracked.fetch_add(1, Ordering::SeqCst);
+		if self.marks_dispatch.load(Ordering::SeqCst) {
+			dispatched.set(true);
+		}
+		self.submit(request, priority).await
+	}
+
+	fn warm_idle(&self) {
+		self.warms.fetch_add(1, Ordering::SeqCst);
 	}
 }
 

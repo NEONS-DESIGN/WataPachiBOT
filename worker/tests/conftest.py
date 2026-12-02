@@ -102,11 +102,46 @@ def install_fake_yt_dlp(monkeypatch: pytest.MonkeyPatch, *, internals: bool = Tr
 		return namespace
 
 	class YoutubeIE:
-		"""YoutubeIE の代用。Premium の判定は常に False を返す"""
+		"""
+		YoutubeIE の代用。Premium の判定は常に False を返す。
+		- STS は実物と同じく、インスタンスの記憶 (_load_player_data_from_cache) に無ければプレイヤーの JS を読んで求める。
+			読んだ回数を player_js_loads に数える
+		"""
 
 		def __init__(self, is_authenticated: bool) -> None:
 			"""Args: is_authenticated はログイン済みか"""
 			self.is_authenticated = is_authenticated
+			self.cache = FakeCache()
+			self.player_js_loads = 0
+			self._player_cache: dict[tuple[Any, ...], Any] = {}
+
+		def _player_js_cache_key(self, player_url: str) -> str:
+			"""Returns: URL の /s/player/<版>/ の版に -main を付けた鍵"""
+			return player_url.split("/s/player/")[1].split("/")[0] + "-main"
+
+		def _load_player_data_from_cache(self, name: str, player_url: str, *cache_keys: Any, use_disk_cache: bool = False) -> Any:
+			"""Returns: インスタンスの記憶の値。無ければ None"""
+			return self._player_cache.get((name, self._player_js_cache_key(player_url), *cache_keys))
+
+		def _store_player_data_to_cache(
+			self, data: Any, name: str, player_url: str, *cache_keys: Any, use_disk_cache: bool = False,
+		) -> None:
+			"""インスタンスの記憶に入れる (既にあれば変えない)"""
+			self._player_cache.setdefault((name, self._player_js_cache_key(player_url), *cache_keys), data)
+
+		def _extract_signature_timestamp(
+			self, video_id: Any, player_url: str, ytcfg: Any = None, fatal: bool = False,
+		) -> int | None:
+			"""Returns: 記憶の STS。無ければプレイヤーの JS を読んだことにして属性 sts (既定 20419) を覚えて返す"""
+			if sts := self._load_player_data_from_cache("sts", player_url):
+				return sts
+			self.player_js_loads += 1
+			sts = getattr(self, "sts", 20419)
+			self._store_player_data_to_cache(sts, "sts", player_url)
+			return sts
+
+		def initialize(self) -> None:
+			"""初期化の代用 (何もしない)"""
 
 		def _is_premium_subscriber(self, initial_data: Any) -> bool:
 			"""Returns: 常に False"""
@@ -168,6 +203,24 @@ def wait_for(condition: Any, limit: float) -> None:
 	while not condition():
 		assert time.monotonic() < deadline, "待ち切れません"
 		time.sleep(0.01)
+
+
+class FakeCache:
+	"""yt-dlp の Cache の代用。区分と鍵ごとに値を辞書に持つ。stores に書いた回数を数える"""
+
+	def __init__(self) -> None:
+		"""空のキャッシュを作る"""
+		self.data: dict[tuple[str, str], Any] = {}
+		self.stores = 0
+
+	def load(self, section: str, key: str, default: Any = None, **kwargs: Any) -> Any:
+		"""Returns: 覚えた値。無ければ default"""
+		return self.data.get((section, key), default)
+
+	def store(self, section: str, key: str, data: Any) -> None:
+		"""値を覚える"""
+		self.stores += 1
+		self.data[(section, key)] = data
 
 
 class FakeDirector:

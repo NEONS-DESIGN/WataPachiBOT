@@ -10,6 +10,7 @@ yt-dlp 常駐ワーカー。
 - 一覧 (flat_playlist、search) は要素を 1 件ずつ読み、持ち時間の残りが少なくなったら途中までの一覧を返す
 	(長い再生リストのページの取得で持ち時間を超え、Rust 側にワーカーごと落とされないようにするため)
 - 起動時に高速化 (speedups) を適用し、成否を標準エラーへ記録する。失敗しても標準の動作で続ける
+- 温め (op が warm) は、放置の後の接続の張り直しと、期限切れのプレイヤーの URL の取り直しを、YouTube への要求 2 回までで行う
 - --request-budget-secs で 1 要求の持ち時間を受け取り、要求ごとに request_budget へ期限を置く。
 	予備設定と常駐 Deno の待ちを残りの秒数に収め、Rust 側に打ち切られる前に失敗の応答を返す
 
@@ -34,12 +35,17 @@ import process_priority
 import request_budget
 import speedups
 # 予備設定の記憶と失敗の型は別のモジュールに置く。従来どおり worker からも参照できるようにする
-from fallback import FallbackFailedError, FallbackMemory
+from fallback import FallbackFailedError, FallbackMemory, UnreliableNotFoundError
 from protocol import (
-	ALLOWED_HOSTS, UnsupportedUrlError, classify_error, cookie_failure, is_bot_check, is_drm_protected,
-	classify_niconico_error, is_niconico_url, is_soundcloud_url, mask_soundcloud_text, soundcloud_log_label, validate_url,
+	ALLOWED_HOSTS, UnsupportedUrlError, classify_error, cookie_failure, is_bot_check,
+	is_niconico_url, is_soundcloud_url, mask_soundcloud_text, soundcloud_log_label, validate_url,
 )
 from runner import BoundedRunner
+# SoundCloud とニコニコ動画の共通の部品は別のモジュールに置く。従来どおり worker からも参照できるようにする
+from sites import (  # noqa: F401  NiconicoFailedError と SoundCloudFailedError は worker からも参照される
+	NiconicoFailedError, PreviewOnlyError, SiteFailedError, SiteInstances, SoundCloudFailedError, ensure_single_item,
+	raise_niconico_failure, raise_soundcloud_failure,
+)
 
 # 既定の形式。opus を優先し、無ければ音声のみ、それも無ければ最良
 DEFAULT_FORMAT = "bestaudio[acodec=opus]/bestaudio/best"
@@ -48,6 +54,11 @@ DEFAULT_FORMAT = "bestaudio[acodec=opus]/bestaudio/best"
 # (要求全体の上限ではない。主経路が 1 回止まるとこの秒数を使うため、持ち時間 (28 秒) の半分未満にして、
 #  止まった後でも予備設定で取り直す時間を残す)
 SOCKET_TIMEOUT_SECONDS = 10
+# yt-dlp の extractor の取り直しの回数 (既定は 3)。通信の失敗 (無通信の打ち切りを含む) と 5xx で、同じ取得をこの回数まで繰り返す
+# - 1 回の取得の最悪は SOCKET_TIMEOUT_SECONDS × (この回数 + 1)。既定の 3 では 40 秒になり、持ち時間 (28 秒) を超えて
+#   Rust 側にワーカーごと落とされる。1 なら 20 秒で、残りの 8 秒で予備設定へ回せる (FALLBACK_MIN_SECONDS)
+# - 予備設定がもう 1 回の取り直しの役を持つため、回数を減らしても一時的な失敗で利用者の操作が失敗しにくい
+EXTRACTOR_RETRIES = 1
 # 全要求に付ける言語の希望。YouTube は yt-dlp が言語を英語に固定する (PREF の Cookie と hl) ため、題名や失敗の文言は変わらない。
 # ほかのサイトのページの言語に効く
 ACCEPT_LANGUAGE = "ja,en-US;q=0.9,en;q=0.8"
@@ -79,6 +90,13 @@ IDLE_RESET_SECONDS = 60.0
 #   Rust 側の余裕 (resolve_timeout_secs と持ち時間の差、2 秒) より短くする
 # - 1 URL ごとの上限は speedups.WARMUP_TIMEOUT_SECONDS で、合計の残りで切り詰める
 IDLE_REWARM_LIMIT_SECONDS = 1.5
+
+# 温め (op が warm) で YouTube へ送る要求の上限の回数
+# (人が VC に入っただけで、まだ使われるとは限らない。プレイヤーの URL の取り直しと、解決・検索で使う接続の張り直しに充てる)
+WARM_MAX_REQUESTS = 2
+# 温めの応答の、プレイヤーの URL の取り直しの結果ごとの通信の回数 (speedups.refresh_player_url の戻り値)
+# - changed はプレイヤーの JS の取得 (STS) を含みうるため 2 回と数える
+WARM_PLAYER_REQUESTS = {"fresh": 0, "unsupported": 0, "kept": 1, "failed": 1, "changed": 2}
 
 # Cookie ありの主経路で not_found になり、予備設定で解決できた動画を覚える件数 (古いものから忘れる)
 # 覚えた動画は主経路を飛ばして予備設定へ直接回す (同じ動画で毎回 2 回解決するのを避ける)
@@ -203,8 +221,11 @@ BANDCAMP_EXPIRY_PATTERN = re.compile(r"[?&]ts=(\d+)")
 MAX_ERROR_MESSAGE_CHARS = 500
 
 # 通常の設定の理由が当てにならない (Cookie ありの not_found) とき、予備設定の理由を優先する分類
-# (not_found より具体的な理由。internal と not_found は通常の設定の not_found のままにする)
-SPECIFIC_FALLBACK_CODES: frozenset[str] = frozenset(("private", "age_restricted", "rate_limited", "geo_blocked"))
+# (not_found より具体的な理由。予備設定も not_found ならそのまま not_found、どれでもなければ internal にする)
+# - paid (メンバー限定) と upcoming (公開前) は、web_music では "Video unavailable" になり、既定のクライアントで初めて分かる
+SPECIFIC_FALLBACK_CODES: frozenset[str] = frozenset(
+	("private", "age_restricted", "rate_limited", "geo_blocked", "paid", "upcoming"),
+)
 
 # flat_playlist と search の既定の件数
 DEFAULT_PLAYLIST_LIMIT = 5000
@@ -215,8 +236,9 @@ DEFAULT_SEARCH_LIMIT = 1
 SEARCH_TAB_SKIP = ("webpage",)
 
 # 一覧の次の要素を読む (次のページの取得を含みうる) のに要る、最小の残り秒数。これより短ければ途中までの一覧を返す
-# (ページの取得は 1 回の読み取りが止まると SOCKET_TIMEOUT_SECONDS かかる。応答の直列化と書き出しの分を足す)
-FLAT_LIST_RESERVE_SECONDS = SOCKET_TIMEOUT_SECONDS + 1.0
+# (ページの取得は、読み取りが止まるたびに SOCKET_TIMEOUT_SECONDS かかり、EXTRACTOR_RETRIES 回まで取り直す。
+#  応答の直列化と書き出しの分を足す)
+FLAT_LIST_RESERVE_SECONDS = SOCKET_TIMEOUT_SECONDS * (EXTRACTOR_RETRIES + 1) + 1.0
 # 一覧の取得で、yt-dlp が返す転送 (url、url_transparent) をたどる上限の回数 (循環の防止)
 MAX_LIST_REDIRECTS = 3
 # 転送を表す yt-dlp の結果の種類
@@ -360,6 +382,7 @@ def build_options(cachedir: str, cookies: str | None, user_agent: str | None) ->
 		"default_search": "ytsearch",
 		"noplaylist": True,
 		"socket_timeout": SOCKET_TIMEOUT_SECONDS,
+		"extractor_retries": EXTRACTOR_RETRIES,
 		"allowed_extractors": list(ALLOWED_EXTRACTORS),
 	}
 	if cookies:
@@ -605,6 +628,67 @@ def is_youtube_target(url: str) -> bool:
 	return host is not None and host in ALLOWED_HOSTS
 
 
+def forget_player_url_after(error: Exception) -> None:
+	"""
+	解決の失敗が、覚えたプレイヤーの版によるものかもしれないときだけ、プレイヤーの URL の記憶を捨てる。
+	- 捨てるのは分類が internal のときだけ。JS チャレンジの解読の失敗 (形式の不足) と、版の古さによる失敗
+		("The page needs to be reloaded" など) はここに入る
+	- 非公開、年齢制限、web_music の Video unavailable などは版と関係が無いため捨てない
+		(捨てると次の解決が iframe_api を取り直し、70〜100ms 遅れる)
+
+	Args:
+		error: 解決の失敗
+	Returns:
+		なし
+	Raises:
+		なし
+	Example:
+		forget_player_url_after(FakeDownloadError("Requested format is not available"))  # 捨てる
+	"""
+	if classify_error(str(error)) == "internal":
+		speedups.forget_player_url()
+
+
+def raise_first_error(first_error: Exception, unreliable: bool) -> NoReturn:
+	"""
+	取り直さなかった主経路の失敗を送出する。当てにならない not_found なら UnreliableNotFoundError に包む。
+
+	Args:
+		first_error: 主経路の失敗
+		unreliable: is_unreliable_not_found の結果
+	Returns:
+		なし (必ず送出する)
+	Raises:
+		UnreliableNotFoundError: unreliable が True の場合 (応答では internal)
+		Exception: それ以外は first_error をそのまま
+	Example:
+		raise_first_error(error, is_unreliable_not_found(error, url, True))
+	"""
+	if unreliable:
+		raise UnreliableNotFoundError(first_error) from first_error
+	raise first_error
+
+
+def is_unreliable_not_found(error: Exception, url: str, cookies: bool) -> bool:
+	"""
+	主経路の失敗が、当てにならない not_found (Cookie ありの YouTube の not_found) かを返す。
+	- web_music だけの解決では、実在する動画も Video unavailable になる (YouTube Music に無い動画など)
+	- Bandcamp などの 404 は確定した失敗として扱う
+
+	Args:
+		error: 主経路の失敗
+		url: 検査済みの URL
+		cookies: 主経路が Cookie を使っているか
+	Returns:
+		当てにならない not_found なら True
+	Raises:
+		なし
+	Example:
+		is_unreliable_not_found(FakeDownloadError("Video unavailable"), "https://youtu.be/jNQXAC9IVRw", True) -> True
+	"""
+	return cookies and classify_error(str(error)) == "not_found" and is_youtube_target(url)
+
+
 def expiry_from_url(stream_url: object) -> int | None:
 	"""
 	再生用 URL から期限 (unix 秒) を取り出す。YouTube の expire、無ければ Bandcamp の ts。
@@ -720,95 +804,6 @@ def niconico_hls_cookie(cookies: object) -> str | None:
 	return None
 
 
-class PreviewOnlyError(Exception):
-	"""選ばれた形式が試聴 (preview) だけの曲。応答では preview になる"""
-
-
-class SoundCloudFailedError(Exception):
-	"""
-	SoundCloud の解決・一覧の取得の失敗。応答では code のエラーコードになる。
-	- 文言は限定公開の鍵 (/s-<token>、secret_token=) を伏せたもの
-	- DRM 保護は drm にする。YouTube の DRM の動画には使わない (internal のまま予備設定で取り直す)
-
-	呼び出し例:
-		raise SoundCloudFailedError("ERROR: [soundcloud:set] a/sets/b/s-***: HTTP Error 404", "not_found")
-	"""
-
-	def __init__(self, message: str, code: str) -> None:
-		"""
-		Args:
-			message: 鍵を伏せた失敗の文言
-			code: ERROR_CODES のいずれか
-		Example:
-			SoundCloudFailedError("This video is DRM protected", "drm")
-		"""
-		super().__init__(message)
-		self.code = code
-
-
-def raise_soundcloud_failure(error: Exception) -> NoReturn:
-	"""
-	SoundCloud の取得の失敗を、分類と鍵の伏せを済ませた SoundCloudFailedError にして送出する。
-	- DRM 保護の文言なら drm、それ以外は classify_error の分類
-
-	Args:
-		error: yt-dlp の extract_info などが送出した例外
-	Returns:
-		なし (必ず送出する)
-	Raises:
-		SoundCloudFailedError: 常に
-	Example:
-		try:
-			info = instance.extract_info(url, download=False)
-		except Exception as error:
-			raise_soundcloud_failure(error)
-	"""
-	message = str(error)
-	code = "drm" if is_drm_protected(message) else classify_error(message)
-	raise SoundCloudFailedError(mask_soundcloud_text(message), code) from error
-
-
-class NiconicoFailedError(Exception):
-	"""
-	ニコニコ動画の解決・一覧の取得の失敗。応答では code のエラーコードになる。
-	- 有料・会員限定は paid、センシティブな動画は age_restricted にする (YouTube には使わない)
-
-	呼び出し例:
-		raise NiconicoFailedError("ERROR: [niconico] sm9: Premium members only", "paid")
-	"""
-
-	def __init__(self, message: str, code: str) -> None:
-		"""
-		Args:
-			message: 失敗の文言
-			code: ERROR_CODES のいずれか
-		Example:
-			NiconicoFailedError("Premium members only", "paid")
-		"""
-		super().__init__(message)
-		self.code = code
-
-
-def raise_niconico_failure(error: Exception) -> NoReturn:
-	"""
-	ニコニコ動画の取得の失敗を、分類を済ませた NiconicoFailedError にして送出する。
-
-	Args:
-		error: yt-dlp の extract_info などが送出した例外
-	Returns:
-		なし (必ず送出する)
-	Raises:
-		NiconicoFailedError: 常に
-	Example:
-		try:
-			info = instance.extract_info(url, download=False)
-		except Exception as error:
-			raise_niconico_failure(error)
-	"""
-	message = str(error)
-	raise NiconicoFailedError(message, classify_niconico_error(message)) from error
-
-
 class SoundCloudStderrLogger(StderrLogger):
 	"""
 	SoundCloud の取得に使うロガー。標準エラーへ出す前に限定公開の鍵を伏せる。
@@ -854,17 +849,14 @@ class Worker:
 		# 検索用のインスタンス (Cookie なし、ytcfg の取得を省く)。メインスレッドだけが使う
 		self.searcher = yt_dlp.YoutubeDL(search_options(options))
 		# SoundCloud 用の設定。Cookie を含めない。インスタンスは最初の SoundCloud の要求で作る (メインスレッドだけが使う)
-		self._soundcloud_base = {key: value for key, value in options.items() if key not in COOKIE_OPTION_KEYS}
+		soundcloud_base = {key: value for key, value in options.items() if key not in COOKIE_OPTION_KEYS}
 		# yt-dlp の失敗の文言や警告に限定公開の鍵が入るため、伏せるロガーに替える
-		if isinstance(self._soundcloud_base.get("logger"), StderrLogger):
-			self._soundcloud_base["logger"] = SoundCloudStderrLogger()
-		self._soundcloud_streams: dict[str | None, Any] = {}
-		self._soundcloud_flat: Any | None = None
+		if isinstance(soundcloud_base.get("logger"), StderrLogger):
+			soundcloud_base["logger"] = SoundCloudStderrLogger()
+		self._soundcloud = SiteInstances(yt_dlp.YoutubeDL, soundcloud_base, SOUNDCLOUD_FORMAT)
 		# ニコニコ動画用の設定。YouTube の高速化の設定 (speedups) を足す前の共通の設定を写す。Cookie は残す。
 		# 予備設定での取り直しは使わない。インスタンスは最初のニコニコ動画の要求で作る (メインスレッドだけが使う)
-		self._niconico_base = dict(options)
-		self._niconico_streams: dict[str | None, Any] = {}
-		self._niconico_flat: Any | None = None
+		self._niconico = SiteInstances(yt_dlp.YoutubeDL, dict(options), NICONICO_FORMAT)
 		# format_id ごとの固定用インスタンス。同じ形式の再利用で生成コストを避ける。キーの None は既定の形式
 		self._pinned: dict[str | None, Any] = {None: self.stream}
 		# 最後に通信を伴う要求を処理した、または接続を温めた時刻 (_now の値)。放置の後に接続を張り直す判定に使う
@@ -1033,7 +1025,7 @@ class Worker:
 				try:
 					info = self._run_fallback(base, url, format_id, limit)
 				except Exception as error:
-					speedups.forget_player_url()
+					forget_player_url_after(error)
 					self._fallback_memory.forget(video_id)
 					speedups.log(f"fallback direct failed: {video_id}: {str(error)[:MAX_ERROR_MESSAGE_CHARS]}")
 					raise
@@ -1045,8 +1037,7 @@ class Worker:
 			with recorder as recorded:
 				return self._pinned_instance(format_id).extract_info(url, download=False), False
 		except self._yt_dlp.utils.DownloadError as error:
-			# 覚えたプレイヤーの版が失敗の原因でも、取り直しから iframe_api で読み直す
-			speedups.forget_player_url()
+			forget_player_url_after(error)
 			if self._cookieless_base is not None:
 				cookie_reason = cookie_failure(recorded, str(error))
 			if cookie_reason is None:
@@ -1069,6 +1060,8 @@ class Worker:
 		- 持ち時間の残りが FALLBACK_MIN_SECONDS 未満なら取り直さず、最初の失敗を送出する
 		- 解決できても FallbackMemory には覚えない (次の要求も Cookie ありの主経路から試す)
 		- _cookieless_base があるときだけ呼ぶ (無ければ first_error を送出する)
+		- 主経路の失敗が当てにならない not_found (is_unreliable_not_found) なら、取り直さなかったときは
+			UnreliableNotFoundError にし、取り直しも失敗したときは予備設定の理由を優先させる (error_response)
 
 		Args:
 			url: 検査済みの動画の URL
@@ -1079,22 +1072,24 @@ class Worker:
 			yt-dlp の情報の辞書と True (予備設定で取得した) の組
 		Raises:
 			Exception: 残りの秒数が足りない場合は first_error をそのまま送出する
+			UnreliableNotFoundError: 当てにならない not_found で、取り直さなかった場合
 			FallbackFailedError: Cookie なしでも失敗した、または持ち時間の残りを超えた場合
 		Example:
 			return self._retry_without_cookies(url, None, error, "js_challenge")
 		"""
 		base = self._cookieless_base
+		unreliable = is_unreliable_not_found(first_error, url, True)
 		if base is None:
-			raise first_error
+			raise_first_error(first_error, unreliable)
 		limit = request_budget.remaining()
 		if limit is not None and limit < FALLBACK_MIN_SECONDS:
 			speedups.log(f"cookieless skipped: {url}: {max(limit, 0.0):.1f}s left")
-			raise first_error
+			raise_first_error(first_error, unreliable)
 		speedups.log(f"cookieless: {url}: {cookie_reason}: {str(first_error)[:MAX_ERROR_MESSAGE_CHARS]}")
 		try:
 			info = self._run_fallback(base, url, format_id, limit, self._cookieless_runner)
 		except Exception as fallback_error:
-			raise FallbackFailedError(first_error, fallback_error) from fallback_error
+			raise FallbackFailedError(first_error, fallback_error, first_unreliable=unreliable) from fallback_error
 		speedups.log(f"cookieless succeeded: {url}")
 		return info, True
 
@@ -1114,6 +1109,7 @@ class Worker:
 			yt-dlp の情報の辞書と True (予備設定で取得した) の組
 		Raises:
 			yt_dlp.utils.DownloadError: 取り直す対象でない、予備設定を使えない、または残りの秒数が足りない場合
+			UnreliableNotFoundError: 当てにならない not_found で、予備設定を使えない、または残りの秒数が足りない場合
 			FallbackFailedError: 予備設定でも失敗した、または持ち時間の残りを超えた場合
 		Example:
 			return self._retry_with_fallback(url, None, "jNQXAC9IVRw", error)
@@ -1122,16 +1118,16 @@ class Worker:
 		reason = str(first_error)
 		code = classify_error(reason)
 		# Cookie ありの not_found を疑うのは YouTube だけ (Bandcamp の 404 は確定した失敗で、取り直すと通知が遅れる)
-		not_found_with_cookies = (
-			code == "not_found" and bool(self._stream_base.get("cookiesfrombrowser")) and is_youtube_target(url)
+		not_found_with_cookies = is_unreliable_not_found(
+			first_error, url, bool(self._stream_base.get("cookiesfrombrowser")),
 		)
 		retryable = code == "internal" or is_bot_check(reason) or not_found_with_cookies
 		if base is None or not retryable:
-			raise first_error
+			raise_first_error(first_error, not_found_with_cookies)
 		limit = request_budget.remaining()
 		if limit is not None and limit < FALLBACK_MIN_SECONDS:
 			speedups.log(f"fallback skipped: {url}: {max(limit, 0.0):.1f}s left")
-			raise first_error
+			raise_first_error(first_error, not_found_with_cookies)
 		speedups.log(f"fallback: {url}: {str(first_error)[:MAX_ERROR_MESSAGE_CHARS]}")
 		try:
 			info = self._run_fallback(base, url, format_id, limit)
@@ -1200,40 +1196,8 @@ class Worker:
 		if is_niconico_target(url):
 			return self._resolve_niconico(url, format_id)
 		info, used_fallback = self._extract_stream(url, format_id)
-		if info.get("entries") is not None and not info.get("url"):
-			raise ValueError("resolve に再生リストの URL が渡されました")
+		ensure_single_item(info)
 		return stream_result(info, used_fallback)
-
-	def _soundcloud_stream(self, format_id: str | None) -> Any:
-		"""
-		SoundCloud の解決用インスタンスを返す。無ければ Cookie なしで作る。メインスレッドだけが呼ぶこと。
-
-		Args:
-			format_id: 固定する形式。None なら SOUNDCLOUD_FORMAT
-		Returns:
-			YoutubeDL のインスタンス (形式ごとに 1 つ)
-		Example:
-			self._soundcloud_stream(None).extract_info(url, download=False)
-		"""
-		key = format_id or None
-		if key not in self._soundcloud_streams:
-			self._soundcloud_streams[key] = self._yt_dlp.YoutubeDL({**self._soundcloud_base, "format": key or SOUNDCLOUD_FORMAT})
-		return self._soundcloud_streams[key]
-
-	def _soundcloud_list(self) -> Any:
-		"""
-		SoundCloud の一覧用インスタンスを返す。無ければ Cookie なしで作る。メインスレッドだけが呼ぶこと。
-
-		Returns:
-			YoutubeDL のインスタンス
-		Example:
-			self._soundcloud_list().extract_info(url, download=False, process=False)
-		"""
-		if self._soundcloud_flat is None:
-			self._soundcloud_flat = self._yt_dlp.YoutubeDL(
-				{**self._soundcloud_base, "extract_flat": "in_playlist", "noplaylist": False},
-			)
-		return self._soundcloud_flat
 
 	def _resolve_soundcloud(self, url: str, format_id: str | None) -> dict[str, Any]:
 		"""
@@ -1255,45 +1219,13 @@ class Worker:
 			self._resolve_soundcloud("https://soundcloud.com/forss/flickermood", None)["protocol"] -> "m3u8_native"
 		"""
 		try:
-			info = self._soundcloud_stream(format_id).extract_info(url, download=False)
+			info = self._soundcloud.stream(format_id).extract_info(url, download=False)
 		except Exception as error:
 			raise_soundcloud_failure(error)
-		if info.get("entries") is not None and not info.get("url"):
-			raise ValueError("resolve に再生リストの URL が渡されました")
+		ensure_single_item(info)
 		if SOUNDCLOUD_PREVIEW_MARK in str(info.get("format_id") or "").lower():
 			raise PreviewOnlyError("soundcloud preview only")
 		return stream_result(info, False, length_from_list=True)
-
-	def _niconico_stream(self, format_id: str | None) -> Any:
-		"""
-		ニコニコ動画の解決用インスタンスを返す。無ければ作る。メインスレッドだけが呼ぶこと。
-
-		Args:
-			format_id: 固定する形式。None なら NICONICO_FORMAT
-		Returns:
-			YoutubeDL のインスタンス (形式ごとに 1 つ)
-		Example:
-			self._niconico_stream(None).extract_info(url, download=False)
-		"""
-		key = format_id or None
-		if key not in self._niconico_streams:
-			self._niconico_streams[key] = self._yt_dlp.YoutubeDL({**self._niconico_base, "format": key or NICONICO_FORMAT})
-		return self._niconico_streams[key]
-
-	def _niconico_list(self) -> Any:
-		"""
-		ニコニコ動画の一覧用インスタンスを返す。無ければ作る。メインスレッドだけが呼ぶこと。
-
-		Returns:
-			YoutubeDL のインスタンス
-		Example:
-			self._niconico_list().extract_info(url, download=False, process=False)
-		"""
-		if self._niconico_flat is None:
-			self._niconico_flat = self._yt_dlp.YoutubeDL(
-				{**self._niconico_base, "extract_flat": "in_playlist", "noplaylist": False},
-			)
-		return self._niconico_flat
 
 	def _resolve_niconico(self, url: str, format_id: str | None) -> dict[str, Any]:
 		"""
@@ -1315,11 +1247,10 @@ class Worker:
 			self._resolve_niconico("https://www.nicovideo.jp/watch/sm9", None)["hls_cookie"] -> "domand_bid=..."
 		"""
 		try:
-			info = self._niconico_stream(format_id).extract_info(url, download=False)
+			info = self._niconico.stream(format_id).extract_info(url, download=False)
 		except Exception as error:
 			raise_niconico_failure(error)
-		if info.get("entries") is not None and not info.get("url"):
-			raise ValueError("resolve に再生リストの URL が渡されました")
+		ensure_single_item(info)
 		availability = info.get("availability")
 		if availability is not None and availability != PUBLIC_AVAILABILITY:
 			raise NiconicoFailedError("niconico: paid or members only", "paid")
@@ -1353,12 +1284,12 @@ class Worker:
 		validate_url(url)
 		if is_soundcloud_target(url):
 			try:
-				return self._extract_list(url, limit, self._soundcloud_list())
+				return self._extract_list(url, limit, self._soundcloud.lister())
 			except Exception as error:
 				raise_soundcloud_failure(error)
 		if is_niconico_target(url):
 			try:
-				return self._extract_list(url, limit, self._niconico_list())
+				return self._extract_list(url, limit, self._niconico.lister())
 			except Exception as error:
 				raise_niconico_failure(error)
 		return self._extract_list(self._mix_watch_url(url), limit)
@@ -1498,6 +1429,8 @@ class Worker:
 			if self._idle() and not self._rewarmed:
 				self._rewarm_pending = True
 			return {"pid": os.getpid(), "yt_dlp": self.yt_dlp_version}
+		if op == "warm":
+			return self.warm()
 		if self._idle():
 			reset_connections(self._main_instances())
 		try:
@@ -1526,26 +1459,37 @@ class Worker:
 		Example:
 			reset_connections(self._main_instances())
 		"""
-		soundcloud_flat = [] if self._soundcloud_flat is None else [self._soundcloud_flat]
-		niconico_flat = [] if self._niconico_flat is None else [self._niconico_flat]
-		return [
-			*self._pinned.values(), self.flat, self.searcher, *self._soundcloud_streams.values(), *soundcloud_flat,
-			*self._niconico_streams.values(), *niconico_flat,
-		]
+		return [*self._pinned.values(), self.flat, self.searcher, *self._soundcloud.instances(), *self._niconico.instances()]
 
 	def after_response(self) -> None:
 		"""
-		応答を書き出した後にメインループが呼ぶ。ping で放置を見つけていたら、接続を張り直して温める。
+		応答を書き出した後にメインループが呼ぶ。ping で放置を見つけていたら接続を張り直して温め、
+		期限切れのまま使ったプレイヤーの URL があれば取り直す。
 		- 張り直すのは放置の判定を満たすときだけ。ping のたびに通信しない
 		- 温めるのは前の要求の後に 1 回だけ。次の要求までは温め直さない
 		- 温めは IDLE_REWARM_LIMIT_SECONDS 以内に収める。次の要求はメインループが読むまで待つため、温め終えてから処理する
 		- 張り直しで閉じたインスタンス (形式を固定した分を含む) をすべて温める。固定した分は上限の残りで温める
 		- 温めの成否によらず、終えた時刻を「前の通信」とする (温めた直後の要求で再び張り直さない。
 			失敗しても次の要求は抽出時に接続し直すだけで、ping のたびに温め直さない)
+		- プレイヤーの URL の取り直しは、要求の中で期限切れの URL を使ったときだけ行う (iframe_api の 1 回。
+			版が替わっていれば STS も求める)。解決用の接続だけを使うため「前の通信」は変えない
 		- 例外は送出しない (失敗は標準エラーへ記録し、次の要求は通常どおり処理する)
 
 		Example:
 			out.write(encode_response(response)); out.flush(); worker.after_response()
+		"""
+		self._rewarm_after_idle()
+		if speedups.player_url_refresh_due():
+			started = _now()
+			state = speedups.refresh_player_url(self.stream)
+			speedups.log(f"player_url_refresh: {state} in {_now() - started:.2f}s")
+
+	def _rewarm_after_idle(self) -> None:
+		"""
+		ping で放置を見つけていたら、接続を張り直して温める (after_response の前半)。
+
+		Example:
+			self._rewarm_after_idle()
 		"""
 		if not self._rewarm_pending:
 			return
@@ -1565,6 +1509,54 @@ class Worker:
 		finally:
 			self._last_network_use = _now()
 			self._rewarmed = True
+
+	def warm(self) -> dict[str, Any]:
+		"""
+		待機中のワーカーを温める (op が warm)。Bot が待機中のギルドの VC に人が入ったときに Rust 側が送る。
+		- 放置の判定 (_idle) を満たせば、メインスレッドの接続をすべて閉じ、解決用と検索用の接続を張り直す
+			(Cookie があれば解決用は music.youtube.com の API のホスト)。形式を固定した分と一覧用は閉じるだけで、使うときに張る
+		- プレイヤーの URL が期限切れか、覚えていなければ取り直す (解決用の www の接続も張り直る)
+		- YouTube への要求は WARM_MAX_REQUESTS 回まで。プレイヤーの URL の取り直しを先に数え、残りで接続を張る
+		- 何もすることが無ければ通信せずにすぐ返す
+		- 放置の後に温めたら「前の通信」を今にし、ping の後の温め (after_response) は次の要求まで行わない
+		- 接続の失敗は記録して続ける (使うときに接続し直すだけ)
+
+		Returns:
+			reconnected (接続を閉じて張り直したか)、player_url (refresh_player_url の結果)、requests (送った要求の回数の目安)、
+			elapsed (秒) を含む辞書
+		Raises:
+			なし
+		Example:
+			worker.handle({"op": "warm"})["requests"] -> 2
+		"""
+		started = _now()
+		idle = self._idle()
+		if idle:
+			reset_connections(self._main_instances())
+		player = speedups.refresh_player_url(self.stream, include_missing=True)
+		used = min(WARM_PLAYER_REQUESTS.get(player, 1), WARM_MAX_REQUESTS)
+		if idle:
+			cookies = bool(self._stream_base.get("cookiesfrombrowser"))
+			# 解決は Cookie があれば music の API、無ければ www を使う。www はプレイヤーの URL の取り直しで張れている
+			stream_url = speedups.WARMUP_MUSIC_URL if cookies else speedups.WARMUP_URL
+			candidates: list[tuple[Any, tuple[str, ...]]] = []
+			if cookies or used == 0:
+				candidates.append((self.stream, (stream_url,)))
+			candidates.append((self.searcher, (speedups.WARMUP_URL,)))
+			targets = candidates[:WARM_MAX_REQUESTS - used]
+			if targets:
+				try:
+					speedups.warm_up_connections(targets, IDLE_REWARM_LIMIT_SECONDS)
+				except Exception as error:  # 温めの失敗は使うときに接続し直すだけ
+					speedups.log(f"warm: {type(error).__name__}: {error}")
+			used += len(targets)
+			self._last_network_use = _now()
+			self._rewarm_pending = False
+			self._rewarmed = True
+		elapsed = _now() - started
+		if idle or used:
+			speedups.log(f"warm: reconnected={idle} player_url={player} requests={used} in {elapsed:.2f}s")
+		return {"reconnected": idle, "player_url": player, "requests": used, "elapsed": round(elapsed, 3)}
 
 	def mark_network_use(self) -> None:
 		"""
@@ -1606,7 +1598,9 @@ def error_response(request_id: Any, error: Exception) -> dict[str, Any]:
 	- 予備設定でも失敗した場合は通常の設定の理由で分類し、分類できなければ予備設定の理由で分類する
 		(連結した文言のままだと、予備設定の理由が通常の設定の理由より先に一致することがあるため)
 	- ただし通常の設定の理由が当てにならない (Cookie ありの not_found) ときは、予備設定の理由が
-		SPECIFIC_FALLBACK_CODES のいずれかなら、そちらを使う
+		SPECIFIC_FALLBACK_CODES のいずれかか not_found なら、そちらを使う。それ以外 (internal、持ち時間切れ) なら internal
+		(当てにならない not_found のまま返すと、Rust 側が検索のキャッシュを消し、利用者に「見つからない」と伝えるため)
+	- 当てにならない not_found を確かめられなかった失敗 (UnreliableNotFoundError) は internal
 
 	Args:
 		request_id: 要求の id。読み取れなかった場合は None
@@ -1621,16 +1615,20 @@ def error_response(request_id: Any, error: Exception) -> dict[str, Any]:
 		code = "unsupported_url"
 	elif isinstance(error, PreviewOnlyError):
 		code = "preview"
-	elif isinstance(error, (SoundCloudFailedError, NiconicoFailedError)):
+	elif isinstance(error, SiteFailedError):
 		code = error.code
+	elif isinstance(error, UnreliableNotFoundError):
+		code = "internal"
 	elif isinstance(error, FallbackFailedError):
 		code = classify_error(str(error.first))
 		if code == "internal":
 			code = classify_error(str(error.fallback))
 		elif code == "not_found" and error.first_unreliable:
 			fallback_code = classify_error(str(error.fallback))
-			if fallback_code in SPECIFIC_FALLBACK_CODES:
+			if fallback_code in SPECIFIC_FALLBACK_CODES or fallback_code == "not_found":
 				code = fallback_code
+			else:
+				code = "internal"
 	else:
 		code = classify_error(message)
 	return {

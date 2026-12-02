@@ -37,6 +37,14 @@ def test_ping_returns_pid(worker):
 	assert isinstance(pid, int) and pid > 0 and pid != os.getpid()
 
 
+def test_warm_answers_through_the_protocol(worker):
+	"""温め (warm) は起動した直後でも成功の応答を返し、続く要求も読める"""
+	response = worker.call({"id": 1, "op": "warm"})
+	assert response["id"] == 1 and response["ok"] is True
+	assert response["result"]["reconnected"] is False
+	assert worker.call({"id": 2, "op": "ping"})["ok"] is True
+
+
 def test_stray_stdout_does_not_break_protocol(worker):
 	response = worker.call({"id": 2, "op": "resolve", "url": "https://www.youtube.com/stray"})
 	assert response["ok"] is True
@@ -755,6 +763,144 @@ def test_main_rewarms_after_writing_the_response():
 	assert source.index("out.flush()") < source.index("worker.after_response()")
 
 
+def install_player_refresh(monkeypatch: pytest.MonkeyPatch, state: str) -> list[tuple[Any, bool]]:
+	"""
+	speedups.refresh_player_url を、state を返して呼び出しを記録するものに替える。
+
+	Args:
+		monkeypatch: pytest の monkeypatch
+		state: 返す結果 (fresh、kept など)
+	Returns:
+		(ydl、include_missing) の記録の一覧
+	Example:
+		refreshed = install_player_refresh(monkeypatch, "fresh")
+	"""
+	refreshed: list[tuple[Any, bool]] = []
+
+	def refresh(ydl: Any, include_missing: bool = False) -> str:
+		"""Returns: state。呼び出しを記録する"""
+		refreshed.append((ydl, include_missing))
+		return state
+
+	monkeypatch.setattr(speedups, "refresh_player_url", refresh)
+	return refreshed
+
+
+def record_warmed_instances(monkeypatch: pytest.MonkeyPatch, worker: Any) -> list[tuple[Any, str]]:
+	"""
+	温めの urlopen を受けた YoutubeDL と URL を記録する。install_warmup_recorder の後に呼ぶ。
+
+	Args:
+		monkeypatch: pytest の monkeypatch
+		worker: 対象の Worker
+	Returns:
+		(YoutubeDL、URL) の記録の一覧
+	"""
+	warmed: list[tuple[Any, str]] = []
+	original = type(worker.stream).urlopen
+
+	def recording_urlopen(self: Any, request: Any) -> Any:
+		"""温めた YoutubeDL を記録してから元の urlopen を呼ぶ"""
+		warmed.append((self, request.url))
+		return original(self, request)
+
+	monkeypatch.setattr(type(worker.stream), "urlopen", recording_urlopen)
+	return warmed
+
+
+def test_warm_without_idle_and_fresh_player_returns_at_once(monkeypatch, deno_on_path):
+	"""放置の閾値に届かず、プレイヤーの URL も期限内なら、温めは通信せずに返す"""
+	worker, clock, opened = rewarm_worker(monkeypatch, "firefox")
+	refreshed = install_player_refresh(monkeypatch, "fresh")
+	director = FakeDirector()
+	worker.stream.__dict__["_request_director"] = director
+	result = worker.handle({"op": "warm"})
+	assert result["reconnected"] is False
+	assert result["requests"] == 0
+	assert opened == [] and director.closed == 0
+	# プレイヤーの URL は覚えていなければ取る (温め)
+	assert refreshed == [(worker.stream, True)]
+
+
+@pytest.mark.parametrize(
+	"cookies,player,expected",
+	[
+		# Cookie ありは解決用の music の API と検索用の www。プレイヤーの URL を取り直したら、その分を引く
+		("firefox", "fresh", ["stream:music", "searcher:www"]),
+		("firefox", "kept", ["stream:music"]),
+		("firefox", "changed", []),
+		# Cookie なしの解決用の www は、プレイヤーの URL の取り直しで張れている
+		(None, "fresh", ["stream:www", "searcher:www"]),
+		(None, "kept", ["searcher:www"]),
+	],
+)
+def test_warm_after_idle_reconnects_within_two_requests(monkeypatch, deno_on_path, cookies, player, expected):
+	"""放置の後の温めは、接続をすべて閉じ、YouTube への要求を合わせて 2 回までに収める"""
+	import worker as worker_module
+
+	worker, clock, opened = rewarm_worker(monkeypatch, cookies)
+	install_player_refresh(monkeypatch, player)
+	warmed = record_warmed_instances(monkeypatch, worker)
+	director = FakeDirector()
+	worker.flat.__dict__["_request_director"] = director
+	clock[0] += worker_module.IDLE_RESET_SECONDS + 1
+	result = worker.handle({"op": "warm"})
+	assert result["reconnected"] is True
+	assert result["requests"] <= worker_module.WARM_MAX_REQUESTS
+	# 一覧用も閉じる (温めない分は使うときに張る)
+	assert director.closed == 1
+	names = {id(worker.stream): "stream", id(worker.searcher): "searcher"}
+	hosts = {speedups.WARMUP_URL: "www", speedups.WARMUP_MUSIC_URL: "music"}
+	assert [f"{names[id(ydl)]}:{hosts[url]}" for ydl, url in warmed] == expected
+
+
+def test_warm_after_idle_counts_as_the_rewarm(monkeypatch, deno_on_path):
+	"""温めた後は前の通信を今にし、続く ping の後で温め直さず、次の要求でも張り直さない"""
+	import worker as worker_module
+
+	worker, clock, opened = rewarm_worker(monkeypatch, None)
+	install_player_refresh(monkeypatch, "fresh")
+	clock[0] += worker_module.IDLE_RESET_SECONDS + 1
+	worker.handle({"op": "ping"})
+	worker.handle({"op": "warm"})
+	worker.after_response()
+	assert len(opened) == 2
+	director = FakeDirector()
+	worker.stream.__dict__["_request_director"] = director
+	clock[0] += worker_module.IDLE_RESET_SECONDS - 1
+	worker.handle(RESOLVE_REQUEST)
+	assert director.closed == 0
+
+
+def test_stale_player_url_is_refreshed_after_the_response(monkeypatch, deno_on_path, capsys):
+	"""期限切れのプレイヤーの URL を使った要求の後、応答の後に解決用のインスタンスで取り直す。印が無ければ取らない"""
+	worker, clock, opened = rewarm_worker(monkeypatch, "firefox")
+	refreshed = install_player_refresh(monkeypatch, "kept")
+	due = [False]
+	monkeypatch.setattr(speedups, "player_url_refresh_due", lambda: due[0])
+	worker.handle(RESOLVE_REQUEST)
+	worker.after_response()
+	assert refreshed == []
+	due[0] = True
+	worker.handle(RESOLVE_REQUEST)
+	worker.after_response()
+	assert refreshed == [(worker.stream, False)]
+	assert "player_url_refresh: kept" in capsys.readouterr().err
+
+
+def test_extractor_retries_fit_the_request_budget():
+	"""1 回の取得の最悪 (無通信の打ち切り × 取り直しを含む回数) が、持ち時間から予備設定の分を引いた時間に収まる"""
+	import worker as worker_module
+
+	options = worker_module.build_options("cache", None, None)
+	assert options["extractor_retries"] == worker_module.EXTRACTOR_RETRIES
+	worst = worker_module.SOCKET_TIMEOUT_SECONDS * (worker_module.EXTRACTOR_RETRIES + 1)
+	# Rust 側の既定の持ち時間 (resolve_timeout_secs 30 から余裕 2 秒を引いた 28 秒)
+	budget = 28.0
+	assert worst + worker_module.FALLBACK_MIN_SECONDS <= budget
+	assert worker_module.FLAT_LIST_RESERVE_SECONDS > worst
+
+
 def list_worker(monkeypatch: pytest.MonkeyPatch, results: dict[str, Any]) -> tuple[Any, list[dict[str, Any]]]:
 	"""
 	一覧の取得を記録する Worker を作る。extract_info は URL ごとに results の値を返す。
@@ -1214,7 +1360,7 @@ def test_soundcloud_logger_hides_private_token(monkeypatch, deno_on_path, capsys
 	import worker as worker_module
 
 	worker, _ = soundcloud_worker(monkeypatch, {})
-	logger = worker._soundcloud_base["logger"]
+	logger = worker._soundcloud.base["logger"]
 	assert isinstance(logger, worker_module.SoundCloudStderrLogger)
 	assert type(worker._stream_base["logger"]) is StderrLogger
 	logger.error("ERROR: [soundcloud:set] a/sets/b/s-SeCrEt1: HTTP Error 404")
@@ -1483,7 +1629,7 @@ def test_niconico_logs_no_cookie(monkeypatch, deno_on_path, capsys) -> None:
 		self.params["logger"].warning(f"[niconico] {url}: warning")
 		return info
 
-	monkeypatch.setattr(type(worker._niconico_stream(None)), "extract_info", extract)
+	monkeypatch.setattr(type(worker._niconico.stream(None)), "extract_info", extract)
 	assert worker.resolve(NICONICO_VIDEO_URL, None)["hls_cookie"] == f"domand_bid={secret}"
 	response = worker.handle({"id": 1, "op": "resolve", "url": NICONICO_VIDEO_URL})
 	assert response["hls_cookie"] == f"domand_bid={secret}"

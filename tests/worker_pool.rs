@@ -22,6 +22,7 @@ use watapachi_bot::resolver::pool::{
 };
 use watapachi_bot::resolver::process::WorkerSpec;
 use watapachi_bot::resolver::protocol::WorkerRequest;
+use watapachi_bot::resolver::single_flight::DispatchMark;
 
 /// 待ち合わせの上限。通常は数秒で終わる。
 const WAIT_LIMIT: Duration = Duration::from_secs(30);
@@ -1422,6 +1423,124 @@ async fn queued_request_is_rejected_when_pause_begins() {
 			fixture.received(),
 			vec!["slow-limited:2"],
 			"待っていた要求を送らない"
+		);
+		fixture.pool.shutdown().await;
+	})
+	.await;
+}
+
+/// 温めは空いている台へ 1 回だけ送り、`WARM_MIN_INTERVAL` の間に重ねて呼んでも送らないこと。
+#[tokio::test]
+async fn warm_idle_sends_once_to_an_idle_worker() {
+	within(async {
+		let fixture = Fixture::start(config(1, 0, 30)).await;
+		// 受付に入るまで待つ (起動の ping の後に Ready になる)
+		fixture.submit("ok").await.expect("成功");
+		fixture.pool.warm_idle();
+		wait_until("温めの受信", || fixture.pids("warm").len() == 1).await;
+		// 温めの応答を受けて空きに戻るまで待つ
+		fixture.submit("ok").await.expect("成功");
+		fixture.pool.warm_idle();
+		// 送っていれば、温めはこの要求より先に同じ台で処理される
+		fixture.submit("ok").await.expect("成功");
+		assert_eq!(fixture.pids("warm").len(), 1, "間隔の下限の間は送らない");
+		fixture.pool.shutdown().await;
+	})
+	.await;
+}
+
+/// 空いている台が無いときの温めは送らず、待ち行列にも入れないこと。
+#[tokio::test]
+async fn warm_idle_is_dropped_while_every_worker_is_busy() {
+	within(async {
+		let fixture = Fixture::start(config(1, 0, 30)).await;
+		let busy = fixture.spawn("slow:1", Priority::Interactive);
+		wait_until("長い要求の受信", || {
+			fixture.received().iter().any(|url| url == "slow:1")
+		})
+		.await;
+		fixture.pool.warm_idle();
+		busy.await.expect("タスク").expect("成功");
+		// 温めが先読みの待ち行列に入っていれば、この先読みより先に処理される
+		fixture
+			.pool
+			.submit(resolve("ok"), Priority::Prefetch)
+			.await
+			.expect("成功");
+		assert!(fixture.pids("warm").is_empty(), "混んでいれば送らない");
+		fixture.pool.shutdown().await;
+	})
+	.await;
+}
+
+/// 実行中かの印は、要求がワーカーへ渡ってから立ち、待ち行列にいる間は立たないこと。
+#[tokio::test]
+async fn dispatch_mark_is_set_when_the_request_reaches_a_worker() {
+	within(async {
+		let fixture = Fixture::start(config(1, 0, 30)).await;
+		let busy = fixture.spawn("slow:1", Priority::Interactive);
+		wait_until("長い要求の受信", || {
+			fixture.received().iter().any(|url| url == "slow:1")
+		})
+		.await;
+		let mark = DispatchMark::default();
+		let tracked = {
+			let pool = fixture.pool.clone();
+			let mark = mark.clone();
+			tokio::spawn(async move {
+				pool.submit_tracked(resolve("slow:0.5"), Priority::Prefetch, mark)
+					.await
+			})
+		};
+		// 唯一の台が使用中のため、先読みは待ち行列にいる
+		tokio::time::sleep(Duration::from_millis(200)).await;
+		assert!(!busy.is_finished(), "試験の前提: 台はまだ使用中");
+		assert!(!mark.is_set(), "待ち行列にいる間は立たない");
+		busy.await.expect("タスク").expect("成功");
+		wait_until("先読みの受信", || {
+			fixture.received().iter().any(|url| url == "slow:0.5")
+		})
+		.await;
+		assert!(mark.is_set(), "ワーカーへ渡ったら立つ");
+		tracked.await.expect("タスク").expect("成功");
+		fixture.pool.shutdown().await;
+	})
+	.await;
+}
+
+/// 入れ替え先の確認の途中で古いワーカーが死んでも、更新全体を戻さず、今の起動方法で起動し直して完了すること。
+#[tokio::test]
+async fn rolling_restart_survives_the_old_worker_dying_mid_replacement() {
+	/// 入れ替え先の起動にかける時間 (この間に古いワーカーを死なせる)。
+	const START_DELAY_SECS: &str = "2";
+	within(async {
+		let fixture = Fixture::start(config(1, 0, 30)).await;
+		let venv_python = make_venv(fixture.dir.path()).await;
+		let mut slow = spec(venv_python, &fixture.log_path(), false);
+		slow.args
+			.extend(["--start-delay".to_string(), START_DELAY_SECS.to_string()]);
+		let pool = fixture.pool.clone();
+		let restart = tokio::spawn(async move { pool.rolling_restart(Some(slow)).await });
+		// 入れ替え先が起動した (start の行を書いた) 後、確認の途中で古いワーカーを死なせる
+		fixture.wait_for_starts(2).await;
+		let marker = fixture.dir.path().join("marker");
+		let url = format!("die-once:{}", marker.display());
+		fixture
+			.submit(&url)
+			.await
+			.expect("起動し直した台での再試行で成功");
+		restart
+			.await
+			.expect("タスク")
+			.expect("古いワーカーが死んでも入れ替えは完了する");
+		let pong = fixture
+			.pool
+			.submit(WorkerRequest::Ping, Priority::Interactive)
+			.await
+			.expect("成功");
+		assert!(
+			pong["prefix"].as_str().expect("文字列").ends_with("venv"),
+			"新しい起動方法で動いている: {pong}"
 		);
 		fixture.pool.shutdown().await;
 	})

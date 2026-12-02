@@ -146,4 +146,16 @@ pub trait Resolver: Send + Sync {
 			message: SHORT_LINK_UNSUPPORTED_MESSAGE.to_owned(),
 		})
 	}
+
+	/// 待機中のワーカーを温める。投げっぱなしで、待たず、結果も返さない。
+	///
+	/// - 人がこれから使いそうなとき (Bot が待機中のギルドの VC に人が入ったときなど) に呼ぶ。
+	///   ワーカーは放置の後の接続の張り直しと、期限切れのプレイヤーの URL の取り直しを先に済ませる
+	/// - 何度呼んでもよい。短い間の重複はプールがまとめ、混んでいれば何もしない
+	/// - 既定の実装は何もしない。ワーカーを持つ解決器 (`CachedResolver` と、それを持つ `RoutingResolver`) が実装する
+	/// - async の文脈から呼ぶこと (Tokio のランタイムの中。中で待つことは無い)
+	///
+	/// # 例
+	/// `resolver.warm_idle();`
+	fn warm_idle(&self) {}
 }

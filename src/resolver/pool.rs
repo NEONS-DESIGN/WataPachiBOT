@@ -5,7 +5,11 @@
 //!   送信はすべて無制限チャネルのため、管理タスクは他のタスクを待たず、相互待ちにならない
 //! - 実行タスクがワーカーごとに 1 本 (`Slot`): `WorkerProcess` を占有し、起動、要求の実行、
 //!   死活確認、再起動を行う。応答は呼び出し元へ直接返す
-//! - 共有するロックは一時停止の状態 (`PauseGate`) だけ。短い読み書きのみで、await をまたがない
+//! - 共有するロックは一時停止の状態 (`PauseGate`、`pause.rs`) と温めの間隔の記録だけ。短い読み書きのみで、await をまたがない
+//!
+//! 温め (`warm_idle`):
+//! - 空いている台があり、待っている要求が無いときだけ、1 台へ温めの要求 (`WorkerRequest::Warm`) を送る。
+//!   混んでいれば送らず、待たない。`WARM_MIN_INTERVAL` の間は 1 回だけ送る
 //!
 //! 一時停止 (`rate_limited`):
 //! - YouTube へ問い合わせる要求 (`search` と、URL が YouTube の `resolve`・`flat_playlist`) が
@@ -51,7 +55,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, MutexGuard, PoisonError};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -65,6 +69,12 @@ use crate::domain::{is_youtube_url, Priority, ResolveError, ResolveErrorCode};
 use crate::platform::job::Job;
 use crate::resolver::process::{CallError, WorkerProcess, WorkerSpec};
 use crate::resolver::protocol::WorkerRequest;
+use crate::resolver::single_flight::DispatchMark;
+
+mod pause;
+
+pub use pause::pause_duration;
+use pause::PauseGate;
 
 /// 再起動の待ち時間の初期値。運用で変える理由が無いため固定値にし、設定にしない。
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
@@ -82,6 +92,11 @@ const REQUEST_BUDGET_ARG: &str = "--request-budget-secs";
 ///   ワーカー内の常駐 Deno の失敗の数も消え、同じ待ちを繰り返す
 /// - `worker.resolve_timeout_secs` はこの値より大きいことを設定の検証で求める
 pub const REQUEST_BUDGET_MARGIN_SECS: u64 = 2;
+/// 温め (`WorkerPool::warm_idle`) を送る間隔の下限。この間に何度呼ばれても、送るのは 1 回にする。
+///
+/// - ワーカーは前の通信から 60 秒 (worker.py の IDLE_RESET_SECONDS) あくまで接続を張り直さないため、
+///   それより短い間隔で温めても何もしない。人の出入りが続いても YouTube へ送る要求を増やさないための固定値で、設定にしない
+pub const WARM_MIN_INTERVAL: Duration = Duration::from_secs(30);
 
 /// 要求への応答。
 type Reply = Result<Value, ResolveError>;
@@ -169,6 +184,42 @@ pub trait WorkerClient: Send + Sync {
 	/// # 例
 	/// `let value = client.submit(WorkerRequest::Ping, Priority::Interactive).await?;`
 	async fn submit(&self, request: WorkerRequest, priority: Priority) -> Reply;
+
+	/// 要求がワーカーで実行中かの印を添えて実行する。印は要求をワーカーへ渡したときに立ち、
+	/// 別の台へ回し直す (待ち行列へ戻す) ときに下りる。
+	///
+	/// - 既定の実装は印を使わずに `submit` へ委ねる (印は立たない)。`WorkerPool` が実装する
+	///
+	/// # 引数
+	/// - `request`: ワーカーへの要求
+	/// - `priority`: 待ち行列の段
+	/// - `dispatched`: 実行中かの印
+	///
+	/// # 戻り値
+	/// `submit` と同じ
+	///
+	/// # エラー
+	/// `submit` と同じ
+	///
+	/// # 例
+	/// `let value = client.submit_tracked(request, Priority::Prefetch, mark).await?;`
+	async fn submit_tracked(
+		&self,
+		request: WorkerRequest,
+		priority: Priority,
+		dispatched: DispatchMark,
+	) -> Reply {
+		let _ = dispatched;
+		self.submit(request, priority).await
+	}
+
+	/// 待機中のワーカーを温める。投げっぱなしで、待たない。
+	///
+	/// - 既定の実装は何もしない。`WorkerPool` が実装する
+	///
+	/// # 例
+	/// `client.warm_idle();`
+	fn warm_idle(&self) {}
 }
 
 /// 待ち行列を流れる要求。
@@ -180,6 +231,8 @@ struct Task {
 	retried: bool,
 	/// 再試行で避けるワーカー。
 	avoid: Option<usize>,
+	/// ワーカーで実行中かの印。実行タスクが要求をワーカーへ渡すときに立て、回し直すときに下ろす。
+	dispatched: Option<DispatchMark>,
 }
 
 /// 管理タスクへの通知。
@@ -203,6 +256,8 @@ enum Event {
 	},
 	/// 待機中のワーカーが ping を送りたい。空いていれば許可する。
 	PingDue(usize),
+	/// 待機中のワーカーを温めたい。空いていて、待っている要求が無ければ 1 台に送る。
+	Warm,
 	/// 全体を終了する。完了の通知先が無い場合は `None`。
 	Shutdown(Option<oneshot::Sender<()>>),
 }
@@ -331,8 +386,46 @@ impl Manager {
 					let _ = entry.commands.send(SlotCommand::Ping);
 				}
 			}
+			Event::Warm => self.on_warm(),
 			Event::Shutdown(waiter) => self.on_shutdown(waiter),
 		}
+	}
+
+	/// 温めの要求を、空いているワーカー 1 台へ最も低い優先度で送る。
+	///
+	/// - 待ち行列に要求が残っている、空いている台が無い、一時停止中、終了中なら送らない (待たせない、待たない)
+	/// - 送る台は、次の利用者の要求が割り当てられる台 (番号の小さい空き台) にする
+	/// - 応答は捨てる (受け口を持たない)。死亡やタイムアウトでも回し直さない
+	///
+	/// # 例
+	/// `self.on_warm();`
+	fn on_warm(&mut self) {
+		if self.stopping
+			|| !self.interactive.is_empty()
+			|| !self.prefetch.is_empty()
+			|| self.pause.paused_until().is_some()
+		{
+			return;
+		}
+		let Some(entry) = self
+			.slots
+			.iter_mut()
+			.find(|slot| slot.state == SlotState::Idle)
+		else {
+			return;
+		};
+		// 受け口はすぐ捨てる。結果は使わない
+		let (reply, _) = oneshot::channel();
+		let task = Task {
+			request: WorkerRequest::Warm,
+			priority: Priority::Prefetch,
+			reply,
+			retried: true,
+			avoid: None,
+			dispatched: None,
+		};
+		entry.state = SlotState::Busy;
+		let _ = entry.commands.send(SlotCommand::Run(task));
 	}
 
 	/// 要求を待ち行列へ入れる。終了中なら失敗を返す。
@@ -613,7 +706,7 @@ fn reject_paused(queue: &mut VecDeque<Task>, retry_at: Instant) {
 /// - YouTube へ問い合わせる要求が対象。`search` (検索は YouTube だけ) と、URL のホストが YouTube の
 ///   `resolve`・`flat_playlist`
 /// - SoundCloud・Bandcamp の URL の要求は対象外。その回数制限で YouTube の再生まで止めないため
-/// - 死活確認の ping は対象外
+/// - 死活確認の ping と温めは対象外 (温めは一時停止中に送らない)
 ///
 /// # 引数
 /// - `request`: 要求
@@ -629,7 +722,7 @@ fn is_pausable(request: &WorkerRequest) -> bool {
 		WorkerRequest::Resolve { url, .. } | WorkerRequest::FlatPlaylist { url, .. } => {
 			is_youtube_url(url)
 		}
-		WorkerRequest::Ping => false,
+		WorkerRequest::Ping | WorkerRequest::Warm => false,
 	}
 }
 
@@ -667,137 +760,6 @@ fn paused_for(pause: &PauseGate, request: &WorkerRequest) -> Option<Instant> {
 		pause.paused_until()
 	} else {
 		None
-	}
-}
-
-/// 一時停止の長さ (純粋)。`min(base × 2^(strikes-1), max)`。
-///
-/// - `strikes` は 1 以上。0 は 1 と同じに扱う
-/// - 桁があふれる大きさは `max` にする
-///
-/// # 引数
-/// - `strikes`: 成功を挟まずに続いた一時停止の回数 (今回を含む)
-/// - `base`: 1 回目の長さ (`worker.rate_limit_backoff_secs`)
-/// - `max`: 上限 (`worker.rate_limit_backoff_max_secs`)
-///
-/// # 戻り値
-/// 一時停止の長さ
-///
-/// # 例
-/// ```
-/// use std::time::Duration;
-/// use watapachi_bot::resolver::pool::pause_duration;
-///
-/// let (base, max) = (Duration::from_secs(5), Duration::from_secs(60));
-/// assert_eq!(pause_duration(2, base, max), Duration::from_secs(10));
-/// ```
-pub fn pause_duration(strikes: u32, base: Duration, max: Duration) -> Duration {
-	2u32.checked_pow(strikes.saturating_sub(1))
-		.and_then(|factor| base.checked_mul(factor))
-		.map_or(max, |length| length.min(max))
-}
-
-/// 一時停止の状態の中身。
-#[derive(Debug, Default)]
-struct PauseState {
-	/// 再開の時刻。過ぎていれば停止していない。
-	paused_until: Option<Instant>,
-	/// 成功を挟まずに続いた一時停止の回数。
-	strikes: u32,
-}
-
-/// プール全体の一時停止。`WorkerPool`、管理タスク、実行タスクで共有する。
-///
-/// - ロックは短い読み書きだけで、await をまたがない
-/// - ロックの保持中にパニックしたタスクがあっても、値を取り出して続ける。
-///   各フィールドの更新は単独の代入で、壊れた値は残らない
-struct PauseGate {
-	state: std::sync::Mutex<PauseState>,
-	base: Duration,
-	max: Duration,
-}
-
-impl PauseGate {
-	/// 停止していない状態を作る。
-	///
-	/// # 引数
-	/// - `config`: `[worker]` の設定。`rate_limit_backoff_secs` と `rate_limit_backoff_max_secs` を使う
-	///
-	/// # 戻り値
-	/// 停止していない状態
-	///
-	/// # 例
-	/// `let pause = Arc::new(PauseGate::new(config));`
-	fn new(config: &WorkerConfig) -> Self {
-		Self {
-			state: std::sync::Mutex::new(PauseState::default()),
-			base: Duration::from_secs(config.rate_limit_backoff_secs),
-			max: Duration::from_secs(config.rate_limit_backoff_max_secs),
-		}
-	}
-
-	/// 状態のロックを取る。
-	///
-	/// # 戻り値
-	/// ロックの保持者。await をまたいで持たないこと
-	///
-	/// # 例
-	/// `self.lock().strikes = 0;`
-	fn lock(&self) -> MutexGuard<'_, PauseState> {
-		self.state.lock().unwrap_or_else(PoisonError::into_inner)
-	}
-
-	/// 一時停止中なら再開の時刻を返す。
-	///
-	/// # 戻り値
-	/// 再開の時刻が今より後なら `Some`
-	///
-	/// # 例
-	/// `let until = pause.paused_until();`
-	fn paused_until(&self) -> Option<Instant> {
-		let now = Instant::now();
-		self.lock().paused_until.filter(|until| *until > now)
-	}
-
-	/// `rate_limited` を受けた。停止中でなければ段階を 1 つ進めて停止を始める。
-	///
-	/// - 停止中に届いたもの (停止の前に別の台へ送った要求の応答) は何も変えない
-	/// - 時刻が表せないほど長い停止は、`base` の長さで代える
-	///
-	/// # 例
-	/// `self.pause.on_rate_limited();`
-	fn on_rate_limited(&self) {
-		let now = Instant::now();
-		let mut state = self.lock();
-		if state.paused_until.is_some_and(|until| until > now) {
-			return;
-		}
-		let strikes = state.strikes.saturating_add(1);
-		let length = pause_duration(strikes, self.base, self.max);
-		let until = now
-			.checked_add(length)
-			.or_else(|| now.checked_add(self.base));
-		let Some(until) = until else {
-			drop(state);
-			tracing::error!(strikes, "一時停止の再開の時刻を表せないため、停止しません");
-			return;
-		};
-		state.strikes = strikes;
-		state.paused_until = Some(until);
-		drop(state);
-		tracing::warn!(
-			strikes,
-			pause_secs = until.duration_since(now).as_secs(),
-			"YouTube の利用制限を受けたため、解決を一時停止します"
-		);
-	}
-
-	/// 一時停止の対象の要求が成功した。段階を初めに戻す。再開の時刻は変えず、期限で明ける。
-	///
-	/// # 例
-	/// `self.pause.on_success();`
-	fn on_success(&self) {
-		self.lock().strikes = 0;
 	}
 }
 
@@ -1042,13 +1004,8 @@ impl Slot {
 	/// # 例
 	/// `let process = self.start_process();`
 	fn start_process(&mut self) -> Option<WorkerProcess> {
-		let current = self.current.load_full();
-		let mut spec = current.spec.clone();
-		spec.args.extend([
-			REQUEST_BUDGET_ARG.to_owned(),
-			self.request_budget_secs.to_string(),
-		]);
-		match WorkerProcess::spawn(&spec, &self.job) {
+		let (current, spawned) = self.spawn_current();
+		match spawned {
 			Ok(process) => {
 				self.generation = Some(current.generation);
 				Some(process)
@@ -1076,14 +1033,31 @@ impl Slot {
 	/// # 例
 	/// `let (process, generation) = self.spawn_replacement()?;`
 	fn spawn_replacement(&self) -> std::io::Result<(WorkerProcess, u64)> {
+		let (current, spawned) = self.spawn_current();
+		Ok((spawned?, current.generation))
+	}
+
+	/// 今の起動方法の引数の後ろに 1 要求の持ち時間 (`--request-budget-secs`) を足して、ワーカーを起動する。
+	///
+	/// - 起動、再起動、入れ替えのすべてで使う
+	///
+	/// # 戻り値
+	/// 使った起動方法 (世代を含む) と、起動の結果
+	///
+	/// # エラー
+	/// 起動の失敗は戻り値の 2 番目で返す
+	///
+	/// # 例
+	/// `let (current, spawned) = self.spawn_current();`
+	fn spawn_current(&self) -> (Arc<VersionedSpec>, std::io::Result<WorkerProcess>) {
 		let current = self.current.load_full();
 		let mut spec = current.spec.clone();
 		spec.args.extend([
 			REQUEST_BUDGET_ARG.to_owned(),
 			self.request_budget_secs.to_string(),
 		]);
-		let process = WorkerProcess::spawn(&spec, &self.job)?;
-		Ok((process, current.generation))
+		let spawned = WorkerProcess::spawn(&spec, &self.job);
+		(current, spawned)
 	}
 
 	/// 入れ替えの指示を受ける。入れ替え先を起動し、ping の確かめを別のタスクで始める。
@@ -1303,14 +1277,18 @@ impl Slot {
 				_ = ping.tick() => self.notify(Event::PingDue(self.index)),
 			}
 		};
-		// 入れ替えの途中で終わったら、入れ替え先を止めて依頼に返す (タスクの中止で入れ替え先は落ちる)
+		// 入れ替えの途中で終わったら、入れ替え先を止める (タスクの中止で入れ替え先は落ちる)
 		if let Some(pending) = replacement.take() {
 			pending.check.abort();
-			let outcome = match served {
-				Served::Stop { .. } => ReplaceOutcome::Stopped,
-				_ => ReplaceOutcome::Failed,
-			};
-			pending.request.answer(outcome);
+			match served {
+				Served::Stop { .. } => pending.request.answer(ReplaceOutcome::Stopped),
+				// 古いワーカーが死んだ。次の起動は今の (入れ替え先の) 起動方法で行うため、起動の確認の後に完了を返す
+				// (ここで失敗を返すと、古いワーカーの不調だけで更新全体が元へ戻される)
+				_ => answer(
+					self.pending_replace.replace(pending.request),
+					ReplaceOutcome::Failed,
+				),
+			}
 		}
 		served
 	}
@@ -1323,6 +1301,7 @@ impl Slot {
 	///   2 台とも落として利用者を 2 倍待たせるため
 	/// - 一時停止の対象 (`is_pausable`) の `rate_limited` で一時停止を始め、対象の成功で段階を戻す。呼び出し元へ返す前と
 	///   `Ready` の前に更新し、続く要求と待ち行列の要求が必ず停止を見るようにする
+	/// - 実行中かの印 (`Task::dispatched`) があれば、ワーカーへ渡す前に立てる
 	///
 	/// # 引数
 	/// - `process`: 対象のワーカー
@@ -1335,6 +1314,9 @@ impl Slot {
 	/// `let served = self.run_task(process, task).await;`
 	async fn run_task(&mut self, process: &mut WorkerProcess, task: Task) -> Option<Served> {
 		let limit = self.timeout;
+		if let Some(mark) = &task.dispatched {
+			mark.set(true);
+		}
 		let Some(result) = self.call(process, &task.request, limit).await else {
 			let _ = task.reply.send(Err(ResolveError::Unavailable));
 			return Some(Served::Stop { force: true });
@@ -1399,6 +1381,10 @@ impl Slot {
 		} else {
 			task.retried = true;
 			task.avoid = Some(self.index);
+			// 待ち行列へ戻るため、実行中ではなくなる
+			if let Some(mark) = &task.dispatched {
+				mark.set(false);
+			}
 			self.notify(Event::Requeue(task));
 		}
 	}
@@ -1462,6 +1448,8 @@ pub struct WorkerPool {
 	pause: Arc<PauseGate>,
 	/// 1 つの要求の返事を待つ上限 (`worker.queue_wait_timeout_secs`)。
 	queue_wait: Duration,
+	/// 最後に温めを送った時刻。`WARM_MIN_INTERVAL` の間は送らない。
+	last_warm: std::sync::Mutex<Option<Instant>>,
 }
 
 impl WorkerPool {
@@ -1548,6 +1536,7 @@ impl WorkerPool {
 			rolling: Mutex::new(()),
 			pause,
 			queue_wait: Duration::from_secs(config.queue_wait_timeout_secs.max(1)),
+			last_warm: std::sync::Mutex::new(None),
 		}
 	}
 
@@ -1692,9 +1681,28 @@ impl WorkerPool {
 	}
 }
 
-#[async_trait]
-impl WorkerClient for WorkerPool {
-	async fn submit(&self, request: WorkerRequest, priority: Priority) -> Reply {
+impl WorkerPool {
+	/// 要求を管理タスクへ送り、返事を待つ。`submit` と `submit_tracked` の本体。
+	///
+	/// # 引数
+	/// - `request`: ワーカーへの要求
+	/// - `priority`: 待ち行列の段
+	/// - `dispatched`: ワーカーで実行中かの印。None なら使わない
+	///
+	/// # 戻り値
+	/// `WorkerClient::submit` と同じ
+	///
+	/// # エラー
+	/// `WorkerClient::submit` と同じ
+	///
+	/// # 例
+	/// `let value = self.submit_task(request, priority, None).await?;`
+	async fn submit_task(
+		&self,
+		request: WorkerRequest,
+		priority: Priority,
+		dispatched: Option<DispatchMark>,
+	) -> Reply {
 		// 一時停止中は管理タスクへ送らない。ping と YouTube 以外の要求は止めない
 		if let Some(retry_at) = paused_for(&self.pause, &request) {
 			return Err(ResolveError::Paused { retry_at });
@@ -1706,6 +1714,7 @@ impl WorkerClient for WorkerPool {
 			reply,
 			retried: false,
 			avoid: None,
+			dispatched,
 		};
 		self.events
 			.send(Event::Submit(task))
@@ -1722,6 +1731,63 @@ impl WorkerClient for WorkerPool {
 				Err(ResolveError::Timeout)
 			}
 		}
+	}
+
+	/// 温めを送ってよいかを決め、送るなら送った時刻を記録する。
+	///
+	/// - 前に送ってから `WARM_MIN_INTERVAL` たっていなければ送らない
+	/// - ロックは短い読み書きだけで、await をまたがない
+	///
+	/// # 引数
+	/// - `now`: 今の時刻
+	///
+	/// # 戻り値
+	/// 送ってよいなら真
+	///
+	/// # 例
+	/// `if self.take_warm_turn(Instant::now()) { /* 送る */ }`
+	fn take_warm_turn(&self, now: Instant) -> bool {
+		let mut last = self
+			.last_warm
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
+		if last.is_some_and(|sent| now.saturating_duration_since(sent) < WARM_MIN_INTERVAL) {
+			return false;
+		}
+		*last = Some(now);
+		true
+	}
+}
+
+#[async_trait]
+impl WorkerClient for WorkerPool {
+	async fn submit(&self, request: WorkerRequest, priority: Priority) -> Reply {
+		self.submit_task(request, priority, None).await
+	}
+
+	async fn submit_tracked(
+		&self,
+		request: WorkerRequest,
+		priority: Priority,
+		dispatched: DispatchMark,
+	) -> Reply {
+		self.submit_task(request, priority, Some(dispatched)).await
+	}
+
+	/// 待機中のワーカーを 1 台温める。投げっぱなしで、待たない。
+	///
+	/// - 前に送ってから `WARM_MIN_INTERVAL` の間は送らない (短い間に何度呼ばれても 1 回)
+	/// - 管理タスクは、空いている台があり、待っている要求が無く、一時停止中でないときだけ 1 台へ送る
+	/// - ワーカーは放置の後なら接続を張り直し、プレイヤーの URL が期限切れなら取り直す (YouTube への要求は 2 回まで)
+	///
+	/// # 例
+	/// `pool.warm_idle();`
+	fn warm_idle(&self) {
+		if self.pause.paused_until().is_some() || !self.take_warm_turn(Instant::now()) {
+			return;
+		}
+		// 管理タスクが終わっていれば送れないが、終了中なので温める必要も無い
+		let _ = self.events.send(Event::Warm);
 	}
 }
 

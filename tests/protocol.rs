@@ -46,6 +46,7 @@ fn ops_and_error_codes_match_protocol_json() {
 			limit: 1,
 		},
 		WorkerRequest::Ping,
+		WorkerRequest::Warm,
 	];
 	let ops: Vec<String> = requests
 		.iter()
@@ -178,5 +179,9 @@ fn request_line_puts_the_id_after_the_request_fields() {
 	assert_eq!(
 		WorkerRequest::Ping.to_line(4).unwrap(),
 		r#"{"op":"ping","id":4}"#
+	);
+	assert_eq!(
+		WorkerRequest::Warm.to_line(5).unwrap(),
+		r#"{"op":"warm","id":5}"#
 	);
 }

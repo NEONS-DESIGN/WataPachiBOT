@@ -1,11 +1,12 @@
 """
 yt-dlp の高速化。yt-dlp の内部 API に依存するため、どれが失敗しても標準の動作のまま続ける。
-- apply: プロセス全体の差し替え (プレイヤーキャッシュ、Premium 判定の固定、プレイヤーの URL の記憶、常駐 Deno の登録)。
-	YoutubeDL の生成より前に呼ぶ
-- forget_player_url: 覚えたプレイヤーの URL を捨てる (解決の失敗の後に呼ぶ)
+- apply: プロセス全体の差し替え (プレイヤーキャッシュ、Premium 判定の固定、プレイヤーの URL の記憶、STS の記憶、
+	常駐 Deno の登録)。YoutubeDL の生成より前に呼ぶ
+- forget_player_url: 覚えたプレイヤーの URL を捨てる (版が原因かもしれない解決の失敗の後に呼ぶ)
+- refresh_player_url: 期限切れのまま使ったプレイヤーの URL を取り直す (応答の後と温めで呼ぶ)
 - stream_options: 解決用の YoutubeDL に足すオプション (Cookie があるときだけ web_music と player_skip)
 - fallback_options: 解決の失敗後に 1 回だけ使う予備設定 (extractor_args を外し、Chrome の TLS 偽装を付ける)
-- warm_up: 起動時の準備 (Cookie の読み込み、接続の確立、古いプレイヤーキャッシュの掃除、常駐 Deno の準備)
+- warm_up: 起動時の準備 (Cookie の読み込み、接続の確立、古いプレイヤーキャッシュの掃除、常駐 Deno の準備、STS の準備)
 - shutdown: 常駐 Deno を止める
 - 各機能は独立に試し、例外は標準エラーへ記録して False を返す。標準出力には何も書かない
 
@@ -47,7 +48,23 @@ SKIP_INITIAL_DATA = "initial_data"
 
 # プレイヤーの URL (iframe_api から読む版) を覚えておく秒数。解決のたびの iframe_api の取得 (開発機で 70〜100ms) を省く
 # (YouTube がプレイヤーを替えても、前の版は長く使えるため、短い間の古さは問題にならない)
+# - 過ぎた URL もすぐには捨てず、その要求ではそのまま使い、応答の後 (refresh_player_url) に取り直す
 PLAYER_URL_TTL_SECONDS = 600.0
+# 期限を過ぎた URL をそのまま使ってよい上限の秒数 (覚えた時点から)。これを過ぎたら捨て、その要求の中で取り直す
+# (応答の後の取り直しは要求が来てから行うため、長く使われなかったワーカーでは URL が古いまま残る。
+#  前の版は長く使えるが、古すぎる版で失敗して予備設定に回るのを避ける)
+PLAYER_URL_STALE_LIMIT_SECONDS = 24 * 60 * 60.0
+# プレイヤーの URL の記憶の鍵を作る extractor_args の名前 (URL を組み立てる設定)
+PLAYER_URL_KEY_ARGS = ("player_js_version", "player_js_variant")
+# yt-dlp の YouTube の extractor の名前 (get_info_extractor の鍵)
+YOUTUBE_IE_KEY = "Youtube"
+
+# 署名の時刻 (STS) の yt-dlp の記憶の名前 (_load_player_data_from_cache の name)
+STS_DATA_NAME = "sts"
+# STS をディスクに覚える yt-dlp のキャッシュの区分 (yt-dlp 自身の youtube-sts とは分ける)
+# - STS はプレイヤーの版と種類 (鍵) で決まり、変わらない。yt-dlp は extractor のインスタンスの中にしか覚えないため、
+#   ワーカーの起動の後の最初の解決でプレイヤーの JS 全体を取り直していた
+STS_CACHE_SECTION = "watapachi-sts"
 
 # 予備設定の TLS 偽装の対象 (出典の固定値)
 FALLBACK_IMPERSONATE = "chrome"
@@ -184,48 +201,121 @@ def _pin_premium_status(premium: str) -> bool:
 class PlayerUrlMemory:
 	"""
 	プレイヤーの URL を期限付きで 1 つずつ覚える。予備設定の実行スレッドからも読むため、ロックで守る。
+	- 期限 (ttl) を過ぎても stale_limit までは URL を返し、取り直しの印を付ける (get の 2 番目の値)。
+		呼び出し側は今の要求でそのまま使い、応答の後に取り直す (要求の待ちに iframe_api の取得を入れない)
+	- stale_limit を過ぎた URL は捨てて None を返す
 
 	Attributes:
-		ttl: 覚えておく秒数
+		ttl: 取り直さずに使う秒数
+		stale_limit: 取り直しの印を付けて使ってよい上限の秒数 (覚えた時点から。ttl 以上)
 		clock: 今の時刻 (秒) を返す関数。試験で差し替える
 	Example:
 		memory = PlayerUrlMemory(600.0)
 		memory.put(("",), "https://www.youtube.com/s/player/abc/base.js")
-		memory.get(("",)) -> "https://www.youtube.com/s/player/abc/base.js"
+		memory.get(("",)) -> ("https://www.youtube.com/s/player/abc/base.js", False)
 	"""
 
-	def __init__(self, ttl: float, clock: Callable[[], float] = time.monotonic) -> None:
-		"""Args: ttl は覚えておく秒数、clock は今の時刻 (秒) を返す関数"""
+	def __init__(
+		self, ttl: float, clock: Callable[[], float] = time.monotonic, stale_limit: float | None = None,
+	) -> None:
+		"""
+		Args:
+			ttl: 取り直さずに使う秒数
+			clock: 今の時刻 (秒) を返す関数
+			stale_limit: 期限切れでも使ってよい上限の秒数。None なら PLAYER_URL_STALE_LIMIT_SECONDS (ttl より短ければ ttl)
+		Example:
+			PlayerUrlMemory(600.0, stale_limit=3600.0)
+		"""
 		self.ttl = ttl
+		self.stale_limit = max(ttl, PLAYER_URL_STALE_LIMIT_SECONDS if stale_limit is None else stale_limit)
 		self.clock = clock
 		self._lock = threading.Lock()
 		self._entries: dict[tuple[str, ...], tuple[str, float]] = {}
+		# 期限切れのまま返し、取り直しを待っている鍵
+		self._due: set[tuple[str, ...]] = set()
 
-	def get(self, key: tuple[str, ...]) -> str | None:
-		"""Args: key は URL を組み立てる設定。Returns: 期限内の URL。無い、または期限切れなら None"""
+	def get(self, key: tuple[str, ...]) -> tuple[str | None, bool]:
+		"""
+		覚えた URL を返す。期限切れなら取り直しの印を付ける。
+
+		Args:
+			key: URL を組み立てる設定
+		Returns:
+			(URL, 期限切れか) の組。無い、または stale_limit を過ぎていれば (None, False)
+		Example:
+			url, stale = memory.get(("", ""))
+		"""
 		with self._lock:
 			entry = self._entries.get(key)
 			if entry is None:
-				return None
+				return None, False
 			url, stored_at = entry
-			if self.clock() - stored_at >= self.ttl:
+			age = self.clock() - stored_at
+			if age >= self.stale_limit:
 				del self._entries[key]
-				return None
-			return url
+				self._due.discard(key)
+				return None, False
+			if age >= self.ttl:
+				self._due.add(key)
+				return url, True
+			return url, False
 
 	def put(self, key: tuple[str, ...], url: str) -> None:
-		"""Args: key は URL を組み立てる設定、url は覚える URL"""
+		"""Args: key は URL を組み立てる設定、url は覚える URL。取り直しの印は外す"""
 		with self._lock:
 			self._entries[key] = (url, self.clock())
+			self._due.discard(key)
+
+	def refresh_due(self) -> bool:
+		"""Returns: 期限切れのまま返して、取り直しを待っている鍵があれば True。Example: memory.refresh_due() -> False"""
+		with self._lock:
+			return bool(self._due)
 
 	def clear(self) -> None:
-		"""覚えた URL をすべて捨てる"""
+		"""覚えた URL と取り直しの印をすべて捨てる"""
 		with self._lock:
 			self._entries.clear()
+			self._due.clear()
+
+
+class StsMemory:
+	"""
+	プレイヤーの鍵 (版と種類) ごとの署名の時刻 (STS) を、プロセス全体で覚える。予備設定の実行スレッドからも使うため、ロックで守る。
+	- STS は鍵で決まるため、期限を持たない。件数はプレイヤーの更新ごとに 1 つずつ増えるだけ
+
+	Example:
+		memory = StsMemory()
+		memory.put("e7620c75-main", 20419)
+		memory.get("e7620c75-main") -> 20419
+	"""
+
+	def __init__(self) -> None:
+		"""空の記憶を作る。Example: StsMemory()"""
+		self._lock = threading.Lock()
+		self._values: dict[str, int] = {}
+
+	def get(self, key: str) -> int | None:
+		"""Args: key はプレイヤーの鍵。Returns: 覚えた STS。無ければ None"""
+		with self._lock:
+			return self._values.get(key)
+
+	def put(self, key: str, value: int) -> None:
+		"""Args: key はプレイヤーの鍵、value は STS"""
+		with self._lock:
+			self._values[key] = value
+
+	def clear(self) -> None:
+		"""覚えた STS をすべて捨てる (試験のため)"""
+		with self._lock:
+			self._values.clear()
 
 
 # プロセス全体で共有するプレイヤーの URL の記憶 (_memoize_player_url が使う)
 PLAYER_URLS = PlayerUrlMemory(PLAYER_URL_TTL_SECONDS)
+# プロセス全体で共有する STS の記憶 (_memoize_signature_timestamp が使う)
+STS_VALUES = StsMemory()
+# 差し替える前の yt-dlp の _download_player_url。取り直しで、覚えた URL を通らずに取るために使う
+_original_download_player_url: Callable[..., Any] | None = None
 
 
 def forget_player_url() -> None:
@@ -255,13 +345,14 @@ def _memoize_player_url() -> bool:
 	"""
 	from yt_dlp.extractor.youtube import YoutubeIE
 
+	global _original_download_player_url
 	original = getattr(YoutubeIE, "_download_player_url", None)
 	if not callable(original):
 		return False
 
 	def _download_player_url(self: Any, video_id: Any, *args: Any, **kwargs: Any) -> Any:
 		"""
-		覚えた URL を返し、無ければ元の処理で取って覚える。
+		覚えた URL を返し、無ければ元の処理で取って覚える。期限切れの URL もそのまま返す (取り直しは応答の後)。
 
 		Args:
 			video_id: 動画 ID (元の処理へ渡す)
@@ -272,13 +363,10 @@ def _memoize_player_url() -> bool:
 		Example:
 			YoutubeIE._download_player_url(ie, "dQw4w9WgXcQ") -> "https://www.youtube.com/s/player/abc/..."
 		"""
-		try:
-			key = tuple(
-				str(self._configuration_arg(name, [""])[0]) for name in ("player_js_version", "player_js_variant")
-			)
-		except Exception:  # 設定を読めない yt-dlp では覚えない (元の動作のまま)
+		key = _player_url_key(self)
+		if key is None:  # 設定を読めない yt-dlp では覚えない (元の動作のまま)
 			return original(self, video_id, *args, **kwargs)
-		remembered = PLAYER_URLS.get(key)
+		remembered, _stale = PLAYER_URLS.get(key)
 		if remembered is not None:
 			return remembered
 		url = original(self, video_id, *args, **kwargs)
@@ -287,6 +375,181 @@ def _memoize_player_url() -> bool:
 		return url
 
 	YoutubeIE._download_player_url = _download_player_url
+	_original_download_player_url = original
+	return True
+
+
+def _player_url_key(ie: Any) -> tuple[str, ...] | None:
+	"""
+	プレイヤーの URL の記憶の鍵 (URL を組み立てる設定) を返す。
+
+	Args:
+		ie: YouTube の extractor
+	Returns:
+		PLAYER_URL_KEY_ARGS の値の組。設定を読めなければ None
+	Raises:
+		なし
+	Example:
+		_player_url_key(ydl.get_info_extractor("Youtube")) -> ("", "")
+	"""
+	try:
+		return tuple(str(ie._configuration_arg(name, [""])[0]) for name in PLAYER_URL_KEY_ARGS)
+	except Exception:  # 設定を読めない yt-dlp では覚えない
+		return None
+
+
+def player_url_refresh_due() -> bool:
+	"""
+	期限切れのまま使ったプレイヤーの URL があり、応答の後に取り直すべきかを返す。通信しない。
+
+	Returns:
+		取り直しを待っている URL があれば True
+	Raises:
+		なし
+	Example:
+		if speedups.player_url_refresh_due(): speedups.refresh_player_url(worker.stream)
+	"""
+	return PLAYER_URLS.refresh_due()
+
+
+def refresh_player_url(ydl: Any, include_missing: bool = False) -> str:
+	"""
+	ydl の設定のプレイヤーの URL が期限切れなら iframe_api から取り直して覚える。版が替わっていれば STS も求めておく。
+	- 取り直しは覚えた URL を通らない (差し替える前の yt-dlp の処理を呼ぶ)。通信は iframe_api の 1 回
+	- 版が替わったときの STS は、ディスクに覚えていなければプレイヤーの JS の取得 (通信 1 回) で求める
+	- 失敗しても覚えた URL はそのまま残す (次の解決はその URL を使い、印も残るため次の応答の後に再び試す)
+	- ydl を作ったスレッドで呼ぶ (スレッド間で共有しないため)
+
+	Args:
+		ydl: 解決用の YoutubeDL
+		include_missing: True なら、覚えていないときも取る (温め)。False なら期限切れのときだけ
+	Returns:
+		"fresh" (取り直す必要が無い)、"kept" (取り直したが版は同じ)、"changed" (新しい版、または覚えていなかった)、
+		"failed" (取れなかった)、
+		"unsupported" (差し替えが無い、または設定を読めない)
+	Raises:
+		なし (失敗は標準エラーへ記録する)
+	Example:
+		speedups.refresh_player_url(worker.stream) -> "kept"
+	"""
+	original = _original_download_player_url
+	if original is None:
+		return "unsupported"
+	try:
+		ie = ydl.get_info_extractor(YOUTUBE_IE_KEY)
+		key = _player_url_key(ie)
+		if key is None:
+			return "unsupported"
+		before, stale = PLAYER_URLS.get(key)
+		if not stale and (before is not None or not include_missing):
+			return "fresh"
+		url = original(ie, None)
+		if not isinstance(url, str) or not url:
+			log("player_url_refresh: not found")
+			return "failed"
+		PLAYER_URLS.put(key, url)
+		if url == before:
+			return "kept"
+		ie._extract_signature_timestamp(None, url, None, fatal=False)
+		return "changed"
+	except Exception as error:  # 取り直せなくても、覚えた URL で解決を続ける
+		log(f"player_url_refresh: {type(error).__name__}: {error}")
+		return "failed"
+
+
+def _valid_sts(value: Any) -> bool:
+	"""Args: value は STS の候補。Returns: 正の整数 (bool でない) なら True。Example: _valid_sts(20419) -> True"""
+	return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _memoize_signature_timestamp() -> bool:
+	"""
+	yt-dlp の STS の記憶 (extractor のインスタンスの中だけ) を、プロセス全体の記憶 (STS_VALUES) とディスクで補う。
+	- yt-dlp は STS を求めるとき、まずインスタンスの記憶 (_load_player_data_from_cache) を見て、無ければプレイヤーの JS を取る。
+		ここを包み、インスタンスに無ければプロセス全体の記憶、次にディスク (STS_CACHE_SECTION) を見る
+	- 求めた STS (_store_player_data_to_cache) はプロセス全体の記憶とディスクにも入れる
+	- 鍵はプレイヤーの版と種類 (_player_js_cache_key)。STS はこの組で決まる
+	- STS 以外の記憶 (解読の結果など) と、追加の鍵を持つ呼び出しは今までどおり
+	- 補う処理の失敗は記録して元の結果を返す (プレイヤーの JS を取り直すだけ)
+
+	Returns:
+		差し替えたら True。差し替え先が無ければ False
+	Raises:
+		ImportError: yt-dlp の内部構成が変わった場合 (呼び出し側の _attempt が False にする)
+	Example:
+		_memoize_signature_timestamp() -> True
+	"""
+	from yt_dlp.extractor.youtube import YoutubeIE
+
+	original_load = getattr(YoutubeIE, "_load_player_data_from_cache", None)
+	original_store = getattr(YoutubeIE, "_store_player_data_to_cache", None)
+	key_of = getattr(YoutubeIE, "_player_js_cache_key", None)
+	if not callable(original_load) or not callable(original_store) or not callable(key_of):
+		return False
+
+	def _load_player_data_from_cache(self: Any, name: Any, player_url: Any, *cache_keys: Any, **kwargs: Any) -> Any:
+		"""
+		インスタンスの記憶に無い STS を、プロセス全体の記憶とディスクから返す。
+
+		Args:
+			name: 記憶の名前 (sts など)
+			player_url: プレイヤーの URL
+			cache_keys: 追加の鍵 (STS では無い)
+			kwargs: yt-dlp が渡すキーワード引数 (use_disk_cache)
+		Returns:
+			覚えた値。無ければ None
+		Example:
+			YoutubeIE._load_player_data_from_cache(ie, "sts", player_url) -> 20419
+		"""
+		data = original_load(self, name, player_url, *cache_keys, **kwargs)
+		if data is not None or name != STS_DATA_NAME or cache_keys:
+			return data
+		try:
+			key = self._player_js_cache_key(player_url)
+			value = STS_VALUES.get(key)
+			if value is None:
+				value = self.cache.load(STS_CACHE_SECTION, key)
+				if not _valid_sts(value):
+					return None
+				STS_VALUES.put(key, value)
+			# 次からはインスタンスの記憶で返す (元の処理は use_disk_cache が無ければディスクに書かない)
+			original_store(self, value, name, player_url)
+			return value
+		except Exception as error:  # 読めなければプレイヤーの JS から求め直すだけ
+			log(f"sts_memory: load: {type(error).__name__}: {error}")
+			return None
+
+	def _store_player_data_to_cache(
+		self: Any, data: Any, name: Any, player_url: Any, *cache_keys: Any, **kwargs: Any,
+	) -> Any:
+		"""
+		求めた STS をプロセス全体の記憶とディスクにも入れる。
+
+		Args:
+			data: 覚える値
+			name: 記憶の名前 (sts など)
+			player_url: プレイヤーの URL
+			cache_keys: 追加の鍵 (STS では無い)
+			kwargs: yt-dlp が渡すキーワード引数 (use_disk_cache)
+		Returns:
+			元の処理の戻り値
+		Example:
+			YoutubeIE._store_player_data_to_cache(ie, 20419, "sts", player_url)
+		"""
+		result = original_store(self, data, name, player_url, *cache_keys, **kwargs)
+		if name != STS_DATA_NAME or cache_keys or not _valid_sts(data):
+			return result
+		try:
+			key = self._player_js_cache_key(player_url)
+			if STS_VALUES.get(key) != data:
+				STS_VALUES.put(key, data)
+				self.cache.store(STS_CACHE_SECTION, key, data)
+		except Exception as error:  # 覚えられなければ、次のワーカーがプレイヤーの JS から求め直すだけ
+			log(f"sts_memory: store: {type(error).__name__}: {error}")
+		return result
+
+	YoutubeIE._load_player_data_from_cache = _load_player_data_from_cache
+	YoutubeIE._store_player_data_to_cache = _store_player_data_to_cache
 	return True
 
 
@@ -318,7 +581,7 @@ def apply(config: SpeedupConfig) -> dict[str, bool]:
 	Args:
 		config: 高速化の設定
 	Returns:
-		機能名と適用の成否 (player_cache、premium_pin、player_url_memory、resident_jsc)
+		機能名と適用の成否 (player_cache、premium_pin、player_url_memory、sts_memory、resident_jsc)
 	Raises:
 		なし (各機能の失敗は False にする)
 	Example:
@@ -328,6 +591,7 @@ def apply(config: SpeedupConfig) -> dict[str, bool]:
 		"player_cache": _attempt("player_cache", _enable_player_cache),
 		"premium_pin": _attempt("premium_pin", lambda: _pin_premium_status(config.premium)),
 		"player_url_memory": _attempt("player_url_memory", _memoize_player_url),
+		"sts_memory": _attempt("sts_memory", _memoize_signature_timestamp),
 		"resident_jsc": _attempt("resident_jsc", _register_resident_jsc),
 	}
 
@@ -500,6 +764,33 @@ def _warm_up_resident_jsc(ydl: Any, applied: dict[str, bool]) -> bool:
 	return resident_jsc.warm_up(ydl, RESIDENT_WARMUP_TIMEOUT_SECONDS)
 
 
+def _warm_up_signature_timestamp(ydl: Any, applied: dict[str, bool]) -> bool:
+	"""
+	今の解決で使うプレイヤーの STS を求めておく (最初の解決でプレイヤーの JS を取らずに済むようにする)。
+	- プレイヤーの URL は覚えた値 (常駐 Deno の準備で取ったもの) を使う。無ければ iframe_api から取る
+	- STS はプロセス全体の記憶かディスクにあれば通信しない。無ければプレイヤーの JS を 1 回取り、ディスクにも覚える
+		(同じ版のあいだ、ワーカーを起動し直しても取らない)
+
+	Args:
+		ydl: 解決用の YoutubeDL
+		applied: apply の戻り値
+	Returns:
+		STS を求められたら True。STS の記憶を差し替えていない、プレイヤーの URL を取れない場合は False
+	Raises:
+		Exception: yt-dlp の内部 API の失敗 (呼び出し側の _attempt が False にする)
+	Example:
+		_warm_up_signature_timestamp(stream, applied) -> True
+	"""
+	if not applied.get("sts_memory"):
+		return False
+	ie = ydl.get_info_extractor(YOUTUBE_IE_KEY)
+	ie.initialize()
+	player_url = ie._download_player_url(None)
+	if not isinstance(player_url, str) or not player_url:
+		return False
+	return _valid_sts(ie._extract_signature_timestamp(None, player_url, None, fatal=False))
+
+
 def warm_up(
 	stream: Any, flat: Any, config: SpeedupConfig, applied: dict[str, bool], searcher: Any | None = None,
 ) -> dict[str, bool]:
@@ -508,6 +799,7 @@ def warm_up(
 	- 掃除は常駐 Deno の準備より前に行う。準備で読むのは今の版で、ふつうは新しい方の版として残る。
 		消えていても、準備がプレイヤーを取得して前処理し直すだけ
 	- 常駐 Deno の準備はプレイヤーの URL を iframe_api から取る (プレイヤーの URL の記憶にも入り、最初の解決で取らずに済む)
+	- STS の準備は常駐 Deno の準備の後に行う (取ったプレイヤーの URL を使い回す)
 
 	Args:
 		stream: 解決用の YoutubeDL
@@ -516,7 +808,7 @@ def warm_up(
 		applied: apply の戻り値
 		searcher: 検索用の YoutubeDL。None なら温めない
 	Returns:
-		機能名と成否 (connection_warmup、player_cache_prune、resident_jsc_warmup)
+		機能名と成否 (connection_warmup、player_cache_prune、resident_jsc_warmup、sts_warmup)
 	Raises:
 		なし (各機能の失敗は False にする)
 	Example:
@@ -527,6 +819,7 @@ def warm_up(
 		"connection_warmup": _attempt("connection_warmup", lambda: warm_up_connections(targets)),
 		"player_cache_prune": _attempt("player_cache_prune", lambda: _prune_player_cache(stream)),
 		"resident_jsc_warmup": _attempt("resident_jsc_warmup", lambda: _warm_up_resident_jsc(stream, applied)),
+		"sts_warmup": _attempt("sts_warmup", lambda: _warm_up_signature_timestamp(stream, applied)),
 	}
 
 
