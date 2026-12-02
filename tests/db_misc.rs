@@ -6,22 +6,13 @@ use std::collections::BTreeMap;
 use rusqlite::Connection;
 use watapachi_bot::config::{CacheConfig, DbConfig, DefaultsConfig, LimitsConfig};
 use watapachi_bot::db::queue::NewQueueItem;
-use watapachi_bot::db::{cache, history, settings, Database, DbError};
+use watapachi_bot::db::{cache, history, migrate, settings, Database, DbError};
 use watapachi_bot::domain::{GuildId, PlaylistMeta, ResolvedStream, TrackKey, TrackMeta, UserId};
 use watapachi_bot::lang::Lang;
 
 fn conn() -> Connection {
 	let c = Connection::open_in_memory().unwrap();
-	c.execute_batch(include_str!("../migrations/0001_init.sql"))
-		.unwrap();
-	c.execute_batch(include_str!("../migrations/0002_playlist_fetch_limit.sql"))
-		.unwrap();
-	c.execute_batch(include_str!("../migrations/0003_available_at.sql"))
-		.unwrap();
-	c.execute_batch(include_str!("../migrations/0004_history_index.sql"))
-		.unwrap();
-	c.execute_batch(include_str!("../migrations/0005_lang.sql"))
-		.unwrap();
+	migrate::apply(&c).unwrap();
 	c
 }
 

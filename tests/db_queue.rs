@@ -4,6 +4,7 @@
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 use rusqlite::Connection;
+use watapachi_bot::db::migrate;
 use watapachi_bot::db::playback::{self, PlaybackState};
 use watapachi_bot::db::queue::{self, NewQueueItem};
 use watapachi_bot::domain::{ChannelId, GuildId, TrackKey, UserId};
@@ -11,10 +12,7 @@ use watapachi_bot::domain::{ChannelId, GuildId, TrackKey, UserId};
 /// 移行 SQL を適用したメモリ DB を作る。
 fn conn() -> Connection {
 	let c = Connection::open_in_memory().unwrap();
-	c.execute_batch(include_str!("../migrations/0001_init.sql"))
-		.unwrap();
-	c.execute_batch(include_str!("../migrations/0002_playlist_fetch_limit.sql"))
-		.unwrap();
+	migrate::apply(&c).unwrap();
 	c
 }
 

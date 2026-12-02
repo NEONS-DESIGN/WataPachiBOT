@@ -4,7 +4,9 @@
 
 pub mod cache;
 pub mod history;
-mod migrate;
+// 試験が移行を直接当てるために公開する。ライブラリの利用者向けの API ではない
+#[doc(hidden)]
+pub mod migrate;
 pub mod playback;
 pub mod queue;
 mod reader;

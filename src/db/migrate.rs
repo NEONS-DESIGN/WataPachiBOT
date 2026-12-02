@@ -16,6 +16,20 @@ const MIGRATIONS: &[&str] = &[
 	include_str!("../../migrations/0006_search_cache_video_index.sql"),
 ];
 
+/// 適用できる最新の user_version (移行の数)。
+///
+/// # 戻り値
+/// 移行をすべて適用した後の `user_version`。
+///
+/// # 呼び出し例
+/// ```ignore
+/// assert_eq!(migrate::latest_version(), 6);
+/// ```
+#[doc(hidden)]
+pub fn latest_version() -> i64 {
+	MIGRATIONS.len() as i64
+}
+
 /// 未適用の移行をすべて適用する。
 ///
 /// # 引数
@@ -29,9 +43,10 @@ const MIGRATIONS: &[&str] = &[
 /// ```ignore
 /// migrate::apply(&conn)?; // 2 回呼んでも結果は同じ
 /// ```
-pub(super) fn apply(conn: &Connection) -> Result<(), DbError> {
+#[doc(hidden)]
+pub fn apply(conn: &Connection) -> Result<(), DbError> {
 	let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-	let known = MIGRATIONS.len() as i64;
+	let known = latest_version();
 	if current > known {
 		return Err(DbError::Migration(format!(
 			"DB の版 {current} がこの Bot の対応 {known} より新しい"

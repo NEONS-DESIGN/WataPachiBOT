@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 use watapachi_bot::config::DbConfig;
+use watapachi_bot::db::migrate;
 use watapachi_bot::db::{Database, DbError};
 use watapachi_bot::domain::GuildId;
 
@@ -37,7 +38,7 @@ async fn migration_sets_user_version_and_is_idempotent() {
 	let path = dir.path().join("test.db");
 	let db = Database::open(&path, &config()).unwrap();
 	db.close().await.unwrap();
-	assert_eq!(user_version(&path), 6);
+	assert_eq!(user_version(&path), migrate::latest_version());
 
 	// 2 回目の open でも版とデータは変わらない
 	let db = Database::open(&path, &config()).unwrap();
@@ -55,7 +56,7 @@ async fn migration_sets_user_version_and_is_idempotent() {
 		.unwrap();
 	assert_eq!(tables, 1);
 	db.close().await.unwrap();
-	assert_eq!(user_version(&path), 6);
+	assert_eq!(user_version(&path), migrate::latest_version());
 }
 
 #[tokio::test]
@@ -522,4 +523,138 @@ async fn cancelled_read_does_not_break_pool() {
 		.unwrap();
 	assert_eq!(v, 1);
 	db.close().await.unwrap();
+}
+
+/// 移行の SQL。添字 + 1 が版。
+const MIGRATION_SQL: [&str; 6] = [
+	include_str!("../migrations/0001_init.sql"),
+	include_str!("../migrations/0002_playlist_fetch_limit.sql"),
+	include_str!("../migrations/0003_available_at.sql"),
+	include_str!("../migrations/0004_history_index.sql"),
+	include_str!("../migrations/0005_lang.sql"),
+	include_str!("../migrations/0006_search_cache_video_index.sql"),
+];
+
+/// 版 `version` までの移行だけを当てた DB ファイルを作り、その版で書ける行を入れる。
+///
+/// # 引数
+/// - `path`: 作る DB ファイル
+/// - `version`: 当てる移行の数 (1 から)。`user_version` もこの値にする
+///
+/// 呼び出し例: `seed_old_db(&path, 3);`
+fn seed_old_db(path: &Path, version: usize) {
+	let conn = rusqlite::Connection::open(path).unwrap();
+	for sql in &MIGRATION_SQL[..version] {
+		conn.execute_batch(sql).unwrap();
+	}
+	conn.pragma_update(None, "user_version", version as i64)
+		.unwrap();
+	conn.execute(
+		"INSERT INTO queue_items (guild_id, position, video_id, title, duration_s, requester_id, added_at)
+		 VALUES (1, 0, 'vid00000001', 'queued', 10, 7, 100)",
+		[],
+	)
+	.unwrap();
+	conn.execute(
+		"INSERT INTO resolve_cache (video_id, url, http_headers, filesize, format_id, expires_at)
+		 VALUES ('vid00000001', 'https://example.test/s', '{}', 123, '251', 9999999999)",
+		[],
+	)
+	.unwrap();
+	conn.execute(
+		"INSERT INTO guild_settings (guild_id, volume, loop_enabled) VALUES (1, 0.25, 1)",
+		[],
+	)
+	.unwrap();
+	// fetch_limit は版 2 から
+	if version >= 2 {
+		conn.execute(
+			"INSERT INTO playlist_cache (url, title, fetched_at, fetch_limit) VALUES ('https://example.test/p', 'pl', 50, NULL)",
+			[],
+		)
+		.unwrap();
+	} else {
+		conn.execute(
+			"INSERT INTO playlist_cache (url, title, fetched_at) VALUES ('https://example.test/p', 'pl', 50)",
+			[],
+		)
+		.unwrap();
+	}
+}
+
+/// 古い版の DB を `Database::open` で最新に上げても、行が残り、足された列が既定になる。
+#[tokio::test]
+async fn migrates_from_every_old_version() {
+	for version in 1..=5usize {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("old.db");
+		seed_old_db(&path, version);
+
+		let db = Database::open(&path, &config()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+		db.close().await.unwrap();
+		assert_eq!(user_version(&path), migrate::latest_version(), "v{version}");
+
+		let c = rusqlite::Connection::open(&path).unwrap();
+		let title: String = c
+			.query_row(
+				"SELECT title FROM queue_items WHERE guild_id = 1",
+				[],
+				|r| r.get(0),
+			)
+			.unwrap();
+		assert_eq!(title, "queued", "v{version}");
+		let (url, available_at): (String, Option<i64>) = c
+			.query_row(
+				"SELECT url, available_at FROM resolve_cache WHERE video_id = 'vid00000001'",
+				[],
+				|r| Ok((r.get(0)?, r.get(1)?)),
+			)
+			.unwrap();
+		assert_eq!(url, "https://example.test/s", "v{version}");
+		assert_eq!(available_at, None, "v{version}: available_at は NULL");
+		let (title, fetch_limit): (String, Option<i64>) = c
+			.query_row(
+				"SELECT title, fetch_limit FROM playlist_cache WHERE url = 'https://example.test/p'",
+				[],
+				|r| Ok((r.get(0)?, r.get(1)?)),
+			)
+			.unwrap();
+		assert_eq!(title, "pl", "v{version}");
+		assert_eq!(
+			fetch_limit, None,
+			"v{version}: fetch_limit は NULL (取り直し)"
+		);
+		let (volume, loop_enabled, lang): (f64, i64, Option<String>) = c
+			.query_row(
+				"SELECT volume, loop_enabled, lang FROM guild_settings WHERE guild_id = 1",
+				[],
+				|r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+			)
+			.unwrap();
+		assert_eq!((volume, loop_enabled), (0.25, 1), "v{version}");
+		assert_eq!(lang, None, "v{version}: lang は NULL (既定の言語)");
+		// 版 4 と 6 の索引が最新の DB にある
+		let indexes: i64 = c
+			.query_row(
+				"SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name IN ('history_guild_played', 'search_cache_video')",
+				[],
+				|r| r.get(0),
+			)
+			.unwrap();
+		assert_eq!(indexes, 2, "v{version}");
+	}
+}
+
+/// Bot より新しい版の DB は開かずに移行のエラーで断る。
+#[test]
+fn too_new_database_is_rejected() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("new.db");
+	{
+		let conn = rusqlite::Connection::open(&path).unwrap();
+		conn.pragma_update(None, "user_version", migrate::latest_version() + 1)
+			.unwrap();
+	}
+	let result = Database::open(&path, &config());
+	assert!(matches!(result, Err(DbError::Migration(_))));
 }
