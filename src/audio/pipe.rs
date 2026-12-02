@@ -476,6 +476,8 @@ impl Ring {
 /// # 例
 /// `pump_stdout(reader, &ring);`
 fn pump_stdout(mut reader: PipeReader, ring: &Ring) {
+	// 途中で panic しても終わりを記録し、読み手 (ミキサー) が空のリングを待ち続けないようにする
+	let _guard = PumpGuard(ring);
 	let mut block = vec![0u8; PIPE_READ_BLOCK];
 	loop {
 		let room = {
@@ -512,6 +514,27 @@ fn pump_stdout(mut reader: PipeReader, ring: &Ring) {
 		}
 	}
 }
+
+/// 読み込みのスレッドを抜けるときに、まだ終わりを記録していなければエラーとして記録する印。
+///
+/// - 読み込みのスレッドが panic したとき、終わりの無いリングを読み手が待ち続けないようにする
+/// - ふつうの終わり (EOF・エラー・読み手が捨てられた) では、記録済みか読み手が居ないため実害が無い
+struct PumpGuard<'a>(&'a Ring);
+
+impl Drop for PumpGuard<'_> {
+	/// 終わりが無ければ `PUMP_ABORTED` のエラーを記録し、読み手を起こす。
+	fn drop(&mut self) {
+		let mut state = self.0.lock();
+		if state.end.is_none() {
+			state.end = Some(RingEnd::Error(ErrorKind::Other, PUMP_ABORTED.to_owned()));
+		}
+		drop(state);
+		self.0.readable.notify_all();
+	}
+}
+
+/// 読み込みのスレッドが終わりを記録せずに抜けたときの、読み手へ返すエラーの文言。
+const PUMP_ABORTED: &str = "標準出力の読み込みのスレッドが異常終了しました";
 
 /// リングから読む `Read`。ミキサー (と Songbird の入力の解析) が読む。
 ///

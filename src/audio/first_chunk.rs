@@ -34,7 +34,8 @@ use crate::audio::chunked::{fetch_file_range, FileRange};
 use crate::audio::ranged::{header_map, ChunkConfig, ChunkError};
 use crate::domain::{ResolvedStream, TrackKey};
 
-/// 使われなかった預けを捨てるまでの時間。接続の待ち (参加の上限) より長く、URL の期限よりずっと短くする。
+/// 使われなかった預けを捨てるまでの時間。ふつうの接続の待ち (本番で 1 秒前後) より十分に長く、URL の期限よりずっと短くする。
+/// 接続が詰まってこれを超えたときは、預けを使わずに入力が取り直すだけ (正しさには響かない)。
 /// 設定項目に無いため固定値にする。
 pub const FIRST_CHUNK_TTL: Duration = Duration::from_secs(30);
 /// 預けておく件数の上限。1 件は `initial_chunk_size` (既定 256KiB) のため、上限でも数 MiB に収まる。

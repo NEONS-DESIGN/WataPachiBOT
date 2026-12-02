@@ -962,7 +962,7 @@ impl GuildActor {
 	/// - 動画 URL の解決結果は先読みの状態へ預け、再生時に解決し直さない
 	/// - 接続を待つ間 (音声セッションが無い間) にすぐ再生する曲 (検索、プレイリストの 1 曲目) は、
 	///   接続の完了を待たずに解決を始める (`spawn_early_resolve`)。解決済みの曲 (動画 URL) は、
-	///   取得先への接続を温める (`AudioBackend::warm_up`)
+	///   最初のチャンクを先に取り始める (`AudioBackend::warm_up`)
 	/// - 動画 URL がライブ配信なら、キューに入れずに `error.live_unsupported` を通知する
 	/// - 添付は添付の順に入れる。1 つなら動画 URL と同じく知らせ、2 つ以上ならプレイリストと同じく知らせる
 	///   (名前は最初の添付の題名、URL は元のメッセージへのリンク)。最初の添付の解決結果は先読みの状態へ預ける
@@ -1057,7 +1057,7 @@ impl GuildActor {
 		let starts_now =
 			self.current.is_none() && before == 0 && !leftover && self.pending_restore.is_none();
 		if let (Some(stream), true) = (stash, appended.added > 0) {
-			// 接続を待つ間にすぐ再生する曲は、取得先への接続を先に温める
+			// 接続を待つ間にすぐ再生する曲は、最初のチャンクを先に取り始める
 			if starts_now && self.voice.is_none() {
 				self.deps.audio.warm_up(&stream);
 			}
@@ -1813,7 +1813,7 @@ impl GuildActor {
 	/// - 失敗した曲は再生するときに通常の優先度で解決し直す
 	/// - 先行の解決 (`spawn_early_resolve`) の結果で、今の曲がその結果を待っていれば、今の曲の解決の結果として
 	///   扱う (`on_resolved`。失敗もエラーコードごとの手順に乗る)。待っていなければ先読みの結果として預ける
-	/// - 先行の解決が接続より先に成功したら、取得先への接続を温める (`AudioBackend::warm_up`)
+	/// - 先行の解決が接続より先に成功したら、最初のチャンクを先に取り始める (`AudioBackend::warm_up`)
 	///
 	/// # 引数
 	/// - `session`: 先読みを起動したときのセッションの番号
@@ -1845,7 +1845,7 @@ impl GuildActor {
 				return;
 			}
 		}
-		// 接続より先に終わった先行の解決は、取得先への接続を先に温める
+		// 接続より先に終わった先行の解決は、最初のチャンクを先に取り始める
 		if let (true, None, Ok(stream)) = (early, self.voice.as_ref(), &result) {
 			self.deps.audio.warm_up(stream);
 		}

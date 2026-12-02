@@ -1124,11 +1124,14 @@ impl<B: RangeBackend> RangeCore<B> {
 		});
 	}
 
-	/// 範囲を取得する。再試行と URL の取り直しを含み、取り消しと競わせる。
+	/// `delay` の分待ってから範囲を取得する。再試行と URL の取り直しを含み、取り消しと競わせる。
 	///
-	/// - 取り消されたら、取得・待ち・取り直しのどこにいても `Cancelled` で終わる
+	/// - 取り消されたら、始める前の待ち・取得・再試行の待ち・取り直しのどこにいても `Cancelled` で終わる
+	/// - `delay` はふつう 0。失敗した先読みを読み手が達する前に取り直すときだけ、前の周の再試行の待ちに続けて
+	///   延ばした間隔を置く (失敗が続く取得先へ間を空けずに要求を重ねないため)
 	///
 	/// # 引数
+	/// - `delay`: 取得を始める前に待つ時間
 	/// - `start`: 仮想のファイルの開始バイト
 	/// - `end`: 終了バイト (含まない)。`chunk_end` で決めた値
 	/// - `prefetch`: 先読みか
@@ -1140,9 +1143,10 @@ impl<B: RangeBackend> RangeCore<B> {
 	/// `fetch_with_retry` のエラー、取り消しは `Cancelled`
 	///
 	/// # 例
-	/// `let data = Arc::clone(&core).fetch(0, 1024, false).await?;`
-	async fn fetch(
+	/// `let data = Arc::clone(&core).fetch_after(Duration::ZERO, 0, 1024, false).await?;`
+	async fn fetch_after(
 		self: Arc<Self>,
+		delay: Duration,
 		start: u64,
 		end: u64,
 		prefetch: bool,
@@ -1150,7 +1154,10 @@ impl<B: RangeBackend> RangeCore<B> {
 		tokio::select! {
 			biased;
 			() = self.cancel.cancelled() => Err(ChunkError::Cancelled),
-			result = self.fetch_with_retry(start, end, prefetch) => result,
+			result = async {
+				sleep(delay).await;
+				self.fetch_with_retry(start, end, prefetch).await
+			} => result,
 		}
 	}
 
@@ -1344,12 +1351,34 @@ impl<B: RangeBackend> RangeStream<B> {
 	/// # 例
 	/// `self.pending = Some(self.spawn_fetch(start, end, true, 0));`
 	fn spawn_fetch(&self, start: u64, end: u64, prefetch: bool, restarts: u32) -> Pending {
+		self.spawn_fetch_after(Duration::ZERO, start, end, prefetch, restarts)
+	}
+
+	/// `delay` の分待ってから範囲の取得を別タスクで始める (`spawn_fetch` と同じ)。
+	///
+	/// # 引数
+	/// - `delay`: 取得を始める前に待つ時間 (待ちの間も取り消しで止まる)
+	/// - その他は `spawn_fetch` と同じ
+	///
+	/// # 戻り値
+	/// 取得中の記録
+	///
+	/// # 例
+	/// `self.pending = Some(self.spawn_fetch_after(delay, start, end, true, restarts));`
+	fn spawn_fetch_after(
+		&self,
+		delay: Duration,
+		start: u64,
+		end: u64,
+		prefetch: bool,
+		restarts: u32,
+	) -> Pending {
 		Pending {
 			start,
 			end,
 			prefetch,
 			restarts,
-			task: tokio::spawn(Arc::clone(&self.core).fetch(start, end, prefetch)),
+			task: tokio::spawn(Arc::clone(&self.core).fetch_after(delay, start, end, prefetch)),
 			done: None,
 		}
 	}
@@ -1380,6 +1409,10 @@ impl<B: RangeBackend> RangeStream<B> {
 	/// - バッファから返す読み取りのたびに呼ぶ。終わっていなければ何もしない (待たない)
 	/// - 成功、取り直せない失敗、取り直しの回数 (`PREFETCH_RESTART_MAX`) を使い切った失敗は `done` に置き、
 	///   読み手が達したときに使う (失敗なら今までどおり、取り直せるものを 1 回だけ取り直す)
+	/// - 早く取り直すのは一時的な失敗 (`is_transient`) だけにする。403 は前の周の中で URL を取り直し済みのため、
+	///   ワーカーの解決を重ねないよう、読み手が達したときの取り直しに任せる
+	/// - 取り直しの前に、前の周の再試行の待ちに続けて延ばした間隔 (`retry_delay`) を置く
+	///   (周をまたいでも間隔を延ばし、失敗が続く取得先へ要求を詰めて送らない)
 	/// - 取り消した後は取り直さない
 	///
 	/// # 引数
@@ -1400,13 +1433,23 @@ impl<B: RangeBackend> RangeStream<B> {
 		let result = joined.unwrap_or_else(|error| Err(ChunkError::Task(error.to_string())));
 		match result {
 			Err(error)
-				if error.is_recoverable()
+				if error.is_transient()
 					&& pending.restarts < PREFETCH_RESTART_MAX
 					&& !self.core.cancel.is_cancelled() =>
 			{
 				let (start, end, restarts) = (pending.start, pending.end, pending.restarts + 1);
-				tracing::warn!(key = %self.core.backend.key().log_label(), start, restarts, %error, "先読みが失敗したため、読み手が達する前に取り直します");
-				self.pending = Some(self.spawn_fetch(start, end, true, restarts));
+				// 1 周の中の待ちは (試行の回数 - 1) 回。その続きから延ばす
+				let waits = self
+					.core
+					.backend
+					.config()
+					.attempts
+					.max(1)
+					.saturating_sub(1)
+					.saturating_add(pending.restarts);
+				let delay = retry_delay(waits);
+				tracing::warn!(key = %self.core.backend.key().log_label(), start, restarts, delay_ms = delay.as_millis() as u64, %error, "先読みが失敗したため、読み手が達する前に取り直します");
+				self.pending = Some(self.spawn_fetch_after(delay, start, end, true, restarts));
 			}
 			other => pending.done = Some(other),
 		}
@@ -1644,7 +1687,7 @@ impl<B: RangeBackend> RangeRequest<B> {
 	/// 取得先を返す。作った後に取得先へ付属物 (預けた最初のチャンクなど) を渡すときに使う。
 	///
 	/// # 例
-	/// `request.backend().set_first_chunk(first);`
+	/// `*request.backend().first_chunk.lock().unwrap_or_else(PoisonError::into_inner) = first;`
 	pub(crate) fn backend(&self) -> &B {
 		&self.core.backend
 	}
