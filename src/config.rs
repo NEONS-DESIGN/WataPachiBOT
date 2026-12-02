@@ -111,6 +111,14 @@ fn default_activity_kind() -> ActivityKind {
 	DEFAULT_ACTIVITY_KIND
 }
 
+/// `paths.pipe_work` を省略したときの値。
+const DEFAULT_PIPE_WORK: &str = "data/pipe-work";
+
+/// serde の既定値。`paths.pipe_work` を省略したときは `DEFAULT_PIPE_WORK`。
+fn default_pipe_work() -> PathBuf {
+	PathBuf::from(DEFAULT_PIPE_WORK)
+}
+
 /// serde の既定値。`defaults.lang` を省略したときは日本語。
 fn default_lang() -> Lang {
 	Lang::Ja
@@ -507,6 +515,10 @@ pub struct PathsConfig {
 	pub worker_script: PathBuf,
 	/// uv の実行ファイル。PATH から探す名前でもよい。
 	pub uv: PathBuf,
+	/// PipeInput の yt-dlp の作業ディレクトリの置き場。子ごとにこの下へディレクトリを作る。
+	/// 起動時に中の `pipe-` で始まるディレクトリを消すため、専用のディレクトリにする。省略時は `DEFAULT_PIPE_WORK`
+	#[serde(default = "default_pipe_work")]
+	pub pipe_work: PathBuf,
 }
 
 /// `[defaults]` サーバーごとの設定の初期値。

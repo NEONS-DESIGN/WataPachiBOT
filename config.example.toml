@@ -17,6 +17,7 @@ worker_envs = "worker/envs"     # 更新が作る環境の置き場。専用の�
 worker_python = "worker/.venv/Scripts/python.exe"  # uv の venv の python.exe
 worker_script = "worker/worker.py"
 uv = "uv"                     # uv の実行ファイル。PATH から探す
+pipe_work = "data/pipe-work"  # 予備の経路 (PipeInput) の yt-dlp の作業ディレクトリの置き場。起動時に中の pipe- で始まるディレクトリを消すので専用にする。省略可
 
 [defaults]
 volume = 0.25

@@ -166,6 +166,7 @@ fn factory_parts(
 			python: python::test_python(),
 			args: vec![fixture("fake_ytdlp.py")],
 			cookie_args: TEST_COOKIE_ARGS.iter().map(|s| (*s).to_owned()).collect(),
+			work: None,
 		})),
 		job: Arc::new(Job::new().unwrap()),
 		watch_url: watch_url.to_owned(),

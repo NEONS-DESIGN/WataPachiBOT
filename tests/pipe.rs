@@ -15,6 +15,7 @@ use songbird::input::{Input, LiveInput};
 use watapachi_bot::audio::backend::AudioError;
 use watapachi_bot::audio::chunked::{ChunkError, ChunkFailure};
 use watapachi_bot::audio::pipe::{PipeInput, PipeSpec};
+use watapachi_bot::audio::pipe_work::PipeWorkDirs;
 use watapachi_bot::platform::job::Job;
 
 /// 偽 yt-dlp に渡す URL の土台。偽 yt-dlp は問い合わせの部分だけを読む。
@@ -45,6 +46,7 @@ fn fake_spec() -> PipeSpec {
 		python: python::test_python(),
 		args: vec![fixture("fake_ytdlp.py")],
 		cookie_args: Vec::new(),
+		work: None,
 	}
 }
 
@@ -126,6 +128,7 @@ fn pipe_spawn_failure_is_audio_error() {
 		python: PathBuf::from("Z:/no/such/python.exe"),
 		args: vec![],
 		cookie_args: Vec::new(),
+		work: None,
 	};
 	let result = PipeInput::spawn(&spec, FIXTURE_URL, &Job::new().unwrap());
 	assert!(matches!(result, Err(AudioError::Failed(_))));
@@ -148,6 +151,52 @@ fn dropping_input_ends_child() {
 		assert!(Instant::now() < deadline, "5 秒以内に子が終わらない");
 		std::thread::sleep(Duration::from_millis(100));
 	}
+}
+
+/// 子は置き場の下の専用のディレクトリで動き、捨てた後に残した断片は次の起動の片付けで消えること。
+///
+/// - yt-dlp は HLS の断片を作業ディレクトリへ書くため、取り消しで残った断片を Bot の実行ディレクトリに散らかさない
+#[test]
+fn child_runs_in_own_work_dir_and_leftovers_are_swept() {
+	let dir = tempfile::tempdir().unwrap();
+	let root = dir.path().join("pipe-work");
+	let dirs = PipeWorkDirs::new(root.clone());
+	dirs.prepare().unwrap();
+	let spec = PipeSpec {
+		work: Some(dirs.clone()),
+		..fake_spec()
+	};
+	let pid_file = dir.path().join("pid");
+	let cwd_file = dir.path().join("cwd");
+	let url = url::Url::parse_with_params(
+		FIXTURE_URL,
+		[
+			("frag", cwd_file.to_string_lossy()),
+			("infinite", pid_file.to_string_lossy()),
+		],
+	)
+	.unwrap()
+	.to_string();
+	let job = Job::new().unwrap();
+	let input = PipeInput::spawn(&spec, &url, &job).unwrap().into_input();
+	let pid = read_pid(&pid_file);
+	let cwd = PathBuf::from(std::fs::read_to_string(&cwd_file).unwrap());
+	assert_eq!(
+		std::fs::canonicalize(cwd.parent().unwrap()).unwrap(),
+		std::fs::canonicalize(&root).unwrap(),
+		"子の作業ディレクトリは置き場の直下"
+	);
+	assert!(cwd.join("--Frag1").is_file());
+	drop(input);
+	let deadline = Instant::now() + Duration::from_secs(5);
+	while process_alive(pid) {
+		assert!(Instant::now() < deadline, "5 秒以内に子が終わらない");
+		std::thread::sleep(Duration::from_millis(100));
+	}
+	// 捨てたときに消せなかった (子がまだ終わっていなかった) ものも、次の起動の前の片付けで消える
+	let next = dirs.acquire().unwrap();
+	assert!(!cwd.exists(), "前の子のディレクトリが残っている");
+	assert!(next.path().is_dir());
 }
 
 /// 取り消しで子が終わり、読み取りが終わること。取り消した子は失敗として記録しないこと。
@@ -303,6 +352,7 @@ fn lingering_spec(delay_secs: f64, code: i32) -> PipeSpec {
 		python: python::test_python(),
 		args: vec!["-c".to_owned(), script],
 		cookie_args: Vec::new(),
+		work: None,
 	}
 }
 

@@ -8,6 +8,8 @@ PipeInput の試験用の偽 yt-dlp。
 - URL の問い合わせの `infinite=<PID を書くファイル>` なら、PID をそのファイルへ書き、標準出力へ無限に書き続ける
 - URL の問い合わせの `args=<パス>` があれば、`--` より前の引数を 1 行に 1 つずつそのファイルへ書く
   (起動の引数の確認用。ほかの問い合わせの動きは変えない)
+- URL の問い合わせの `frag=<パス>` があれば、作業ディレクトリへ `--Frag1` を作り、作業ディレクトリのパスを
+  そのファイルへ書く (yt-dlp が残す断片の再現と、作業ディレクトリの確認用。ほかの問い合わせの動きは変えない)
 - 標準エラーへ 1 行書く (ログへ流れることの確認用)
 """
 
@@ -24,6 +26,10 @@ FILE_KEY = "file"
 INFINITE_KEY = "infinite"
 # 起動の引数を書くファイルを指す問い合わせのキー
 ARGS_KEY = "args"
+# 作業ディレクトリを書くファイルを指す問い合わせのキー
+FRAG_KEY = "frag"
+# yt-dlp が `-o -` で HLS を流すときに作業ディレクトリへ書く断片の名前
+FRAG_NAME = "--Frag1"
 # 引数の形が違うときの終了コード
 BAD_ARGS = 2
 # 標準出力へ 1 度に書くバイト数
@@ -48,6 +54,11 @@ def main(argv: List[str]) -> int:
 	if ARGS_KEY in query:
 		with open(query[ARGS_KEY][0], "w", encoding="utf-8") as f:
 			f.write("\n".join(argv[:-2]))
+	if FRAG_KEY in query:
+		with open(FRAG_NAME, "wb") as f:
+			f.write(b"fragment")
+		with open(query[FRAG_KEY][0], "w", encoding="utf-8") as f:
+			f.write(os.getcwd())
 	out = sys.stdout.buffer
 	if INFINITE_KEY in query:
 		with open(query[INFINITE_KEY][0], "w") as f:

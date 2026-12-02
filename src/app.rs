@@ -323,9 +323,14 @@ async fn run_logged(
 
 	let (python, python_origin) = choose_python(&config);
 	check_worker_files(&config, &python, python_origin);
-	let pipe = Arc::new(ArcSwap::from_pointee(PipeSpec::from_config(
-		&config, &python,
-	)));
+	let pipe_spec = PipeSpec::from_config(&config, &python);
+	if let Some(work) = &pipe_spec.work {
+		// 作れなくても起動は止めない (子の起動のたびに作り直しを試み、だめなら Bot の作業ディレクトリで起動する)
+		if let Err(error) = work.prepare() {
+			tracing::warn!(root = %work.root().display(), %error, "yt-dlp の作業ディレクトリの置き場を用意できません");
+		}
+	}
+	let pipe = Arc::new(ArcSwap::from_pointee(pipe_spec));
 	let pool = Arc::new(WorkerPool::start(
 		worker_spec(&config, &python),
 		&config.worker,

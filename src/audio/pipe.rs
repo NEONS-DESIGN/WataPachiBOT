@@ -16,6 +16,8 @@
 //!   確認が済むまで `ChunkFailure::get` が待つので、曲の終わりのイベントは終了コードを見てから決まる
 //! - 子の標準エラーは読み取りスレッドで 1 行ずつ `tracing::debug!` へ流す。URL は出さない
 //! - URL は http / https だけを受け、`--` の後に渡す (オプションやローカルのファイルとして読ませない)
+//! - 作業ディレクトリは子ごとの専用のディレクトリ (`PipeWorkDirs`) にする。yt-dlp が HLS の断片を
+//!   作業ディレクトリへ書くため、取り消しで残った断片を Bot の実行ディレクトリに散らかさない
 //!
 //! 呼び出し方:
 //! ```no_run
@@ -45,6 +47,7 @@ use songbird::input::{AudioStream, ChildContainer, Input, LiveInput};
 use symphonia::core::io::{MediaSource, ReadOnlySource};
 
 use crate::audio::backend::AudioError;
+use crate::audio::pipe_work::{PipeWorkDir, PipeWorkDirs};
 use crate::audio::ranged::{ChunkError, ChunkFailure};
 use crate::audio::watch::{ReadActivity, WatchedSource};
 use crate::config::Config;
@@ -81,6 +84,8 @@ pub struct PipeSpec {
 	/// Cookie の指定 (`["--cookies-from-browser", <ブラウザ>]`)。使わなければ空。
 	/// `args` の後に付ける。SoundCloud の曲では付けない (`without_cookies`)
 	pub cookie_args: Vec<String>,
+	/// 子ごとの作業ディレクトリの置き場。None なら Bot の作業ディレクトリのまま起動する (試験用)
+	pub work: Option<PipeWorkDirs>,
 }
 
 impl PipeSpec {
@@ -90,6 +95,7 @@ impl PipeSpec {
 	/// - `playback.pipe_format` を `-f` に渡す
 	/// - `worker.cookies_browser` が空でなければ、`cookie_args` を `--cookies-from-browser <ブラウザ>` にする
 	/// - `worker.user_agent` が空でなければ `--user-agent` を付ける
+	/// - 子の作業ディレクトリの置き場を `paths.pipe_work` にする (根の用意は起動時に `PipeWorkDirs::prepare` で行う)
 	///
 	/// # 引数
 	/// - `config`: 設定
@@ -131,6 +137,7 @@ impl PipeSpec {
 			python: python.to_path_buf(),
 			args,
 			cookie_args,
+			work: Some(PipeWorkDirs::new(config.paths.pipe_work.clone())),
 		}
 	}
 
@@ -220,6 +227,8 @@ struct PipeReader {
 	cancel: PipeCancel,
 	/// 標準出力の終わりを見て、終了コードの確認を始めたか
 	at_eof: bool,
+	/// 子の作業ディレクトリ。`container` (子の kill) より後に捨てるため最後に置く
+	_work: Option<PipeWorkDir>,
 }
 
 /// 子の終了の確かめ方の結果。
@@ -367,6 +376,29 @@ impl Read for PipeReader {
 	}
 }
 
+/// 子の作業ディレクトリを作る。置き場が無ければ None。
+///
+/// - 作れなければ警告を残して None を返す (再生は Bot の作業ディレクトリのまま続ける)
+///
+/// # 引数
+/// - `dirs`: 置き場 (`PipeSpec::work`)
+///
+/// # 戻り値
+/// 子の作業ディレクトリ。置き場が無いか作れなければ None
+///
+/// # 例
+/// `let work = acquire_work_dir(spec.work.as_ref());`
+fn acquire_work_dir(dirs: Option<&PipeWorkDirs>) -> Option<PipeWorkDir> {
+	let dirs = dirs?;
+	match dirs.acquire() {
+		Ok(work) => Some(work),
+		Err(error) => {
+			tracing::warn!(root = %dirs.root().display(), %error, "yt-dlp の作業ディレクトリを作れません");
+			None
+		}
+	}
+}
+
 /// 起動済みの子 (yt-dlp) と、その標準出力。
 pub struct PipeInput {
 	reader: PipeReader,
@@ -380,6 +412,8 @@ impl PipeInput {
 	/// - `url` は http / https だけを受ける。`--` の後の最後の引数として渡す
 	/// - 標準入力は閉じ、標準出力はパイプにする。標準エラーは読み取りスレッドへ渡す
 	/// - `job` (Bot 全体) と子ごとの Job の両方に入れる。子ごとの Job は取り消しの口が持つ
+	/// - `spec.work` があれば子ごとの作業ディレクトリを作って子の作業ディレクトリにし、python のパスを絶対パスにする
+	///   (相対パスの解釈が作業ディレクトリで変わらないように)。作れなければ警告を残し、Bot の作業ディレクトリのまま起動する
 	///
 	/// # 引数
 	/// - `spec`: 起動方法
@@ -396,7 +430,18 @@ impl PipeInput {
 		check_url(url)?;
 		let tree = Job::new()
 			.map_err(|error| AudioError::Failed(format!("yt-dlp の Job を作れません: {error}")))?;
-		let mut child = Command::new(&spec.python)
+		let work = acquire_work_dir(spec.work.as_ref());
+		let mut command = match &work {
+			Some(work) => {
+				let python =
+					std::path::absolute(&spec.python).unwrap_or_else(|_| spec.python.clone());
+				let mut command = Command::new(python);
+				command.current_dir(work.path());
+				command
+			}
+			None => Command::new(&spec.python),
+		};
+		let mut child = command
 			.args(&spec.args)
 			.args(&spec.cookie_args)
 			.arg(END_OF_OPTIONS)
@@ -427,6 +472,7 @@ impl PipeInput {
 				failure: ChunkFailure::default(),
 				cancel: PipeCancel::new(tree),
 				at_eof: false,
+				_work: work,
 			},
 			activity: ReadActivity::labeled(ACTIVITY_LABEL),
 		})

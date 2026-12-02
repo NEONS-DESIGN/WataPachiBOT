@@ -15,6 +15,7 @@ pub mod chunked;
 pub mod hls;
 pub mod limits;
 pub mod pipe;
+pub mod pipe_work;
 pub mod ranged;
 pub mod songbird_backend;
 pub mod watch;
