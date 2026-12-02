@@ -50,6 +50,9 @@ fn default_access_check_timeout() -> u64 {
 /// `voice.leave_confirm_timeout_ms` の省略時の値 (ミリ秒)。開発機での退出の知らせは約 0.2 秒で届いた。
 pub const DEFAULT_LEAVE_CONFIRM_TIMEOUT_MS: u64 = 2000;
 
+/// `voice.leave_confirm_timeout_ms` の上限 (ミリ秒)。誤った大きな値で、入り直しが長く止まらないようにする。
+pub const MAX_LEAVE_CONFIRM_TIMEOUT_MS: u64 = 10_000;
+
 /// `voice.leave_confirm_timeout_ms` の省略時の値を返す (serde の既定値)。
 fn default_leave_confirm_timeout() -> u64 {
 	DEFAULT_LEAVE_CONFIRM_TIMEOUT_MS
@@ -957,6 +960,11 @@ impl Config {
 			1,
 			"voice.access_check_timeout_secs",
 		)?;
+		check(
+			v.leave_confirm_timeout_ms <= MAX_LEAVE_CONFIRM_TIMEOUT_MS,
+			"voice.leave_confirm_timeout_ms",
+			&format!("{MAX_LEAVE_CONFIRM_TIMEOUT_MS} 以下"),
+		)?;
 		// アクターは待機の時間を過ぎると、起動中の処理 (接続を含む) を捨てて終わる。
 		// 接続のタスク (参加の前の確認と接続) の上限より短いと、`?stop` の後などに残った接続の処理が後始末の途中で止まる
 		let limits = VoiceLimits::new(v);
@@ -965,8 +973,8 @@ impl Config {
 			Duration::from_secs(l.actor_idle_timeout_secs) > connect,
 			"limits.actor_idle_timeout_secs",
 			&format!(
-				"音声の接続を待つ上限 ({} 秒 = voice.access_check_timeout_secs + voice.join_timeout_secs + voice.call_timeout_secs × 4 + voice.leave_confirm_timeout_ms + {} 秒 × 2) より長い値",
-				connect.as_secs(),
+				"音声の接続を待つ上限 ({:.1} 秒 = voice.access_check_timeout_secs + voice.join_timeout_secs + voice.call_timeout_secs × 4 + voice.leave_confirm_timeout_ms ÷ 1000 + {} 秒 × 2) より長い値",
+				connect.as_secs_f64(),
 				OUTER_MARGIN.as_secs()
 			),
 		)?;

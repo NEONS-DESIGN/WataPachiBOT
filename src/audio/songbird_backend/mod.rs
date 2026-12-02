@@ -1552,6 +1552,14 @@ impl AudioBackend for SongbirdBackend {
 				"退出の知らせが上限までに届かないため、待たずに参加します"
 			),
 		}
+		// 待っている間に同じサーバーの新しい接続が始まっていれば、参加を送らずに諦める
+		if !self.owners.is_owner(guild, serial).await {
+			tracing::info!(
+				guild = guild.get(),
+				"退出の知らせを待つ間に新しい接続が始まったため、参加せずに諦めます"
+			);
+			return Err(AudioError::Connect(SUPERSEDED_CONNECT.to_owned()));
+		}
 		let join_limit = self.limits.join();
 		let call = match timeout(join_limit, self.manager.join(guild, channel)).await {
 			Ok(Ok(call)) => call,

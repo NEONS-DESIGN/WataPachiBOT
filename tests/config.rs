@@ -9,7 +9,8 @@ use watapachi_bot::audio::limits::VoiceLimits;
 use watapachi_bot::config::{
 	ActivityKind, Config, ConfigError, HlsSourceConfig, DEFAULT_ACCESS_CHECK_TIMEOUT_SECS,
 	DEFAULT_ACTIVITY_KIND, DEFAULT_LEAVE_CONFIRM_TIMEOUT_MS, DEFAULT_PING_TIMEOUT_SECS,
-	MAX_DURATION_SECS, MAX_RESTORE_STAGGER_MS, MAX_SHUTDOWN_TIMEOUT_SECS, MAX_WORKER_COUNT,
+	MAX_DURATION_SECS, MAX_LEAVE_CONFIRM_TIMEOUT_MS, MAX_RESTORE_STAGGER_MS,
+	MAX_SHUTDOWN_TIMEOUT_SECS, MAX_WORKER_COUNT,
 };
 use watapachi_bot::lang::Lang;
 use watapachi_bot::messages::{Messages, NoticeColor, NOTICE_KEYS};
@@ -561,6 +562,20 @@ fn leave_confirm_timeout_defaults_when_omitted() {
 		config.voice.leave_confirm_timeout_ms,
 		DEFAULT_LEAVE_CONFIRM_TIMEOUT_MS
 	);
+	// 上限を超えた値は、この項目の名前で断る
+	assert_eq!(
+		invalid_key(&replace_line(
+			"leave_confirm_timeout_ms",
+			MAX_LEAVE_CONFIRM_TIMEOUT_MS + 1
+		))
+		.as_deref(),
+		Some("voice.leave_confirm_timeout_ms")
+	);
+	assert!(load_text(&replace_line(
+		"leave_confirm_timeout_ms",
+		MAX_LEAVE_CONFIRM_TIMEOUT_MS
+	))
+	.is_ok());
 }
 
 #[test]

@@ -192,7 +192,7 @@ pub async fn run_shard(
 					cache.clear();
 				}
 				cache.update(&event);
-				let processed =tokio::time::timeout(songbird_timeout, songbird.process(&event)).await;
+				let processed = tokio::time::timeout(songbird_timeout, songbird.process(&event)).await;
 				if processed.is_err() {
 					tracing::warn!(
 						kind = ?event.kind(),
