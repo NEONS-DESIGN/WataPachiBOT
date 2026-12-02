@@ -810,8 +810,9 @@ mod tests {
 			.collect();
 		let anchor = "#EXT-X-TARGETDURATION:6
 ";
+		assert!(text.contains(anchor), "足す先の行が一覧に無い");
 		let result = text.replacen(anchor, &format!("{anchor}{extra}"), 1);
-		assert!(result.contains(&extra), "足す先の行が一覧に無い");
+		assert!(result.contains(&extra), "足した行が一覧に入っていない");
 		result
 	}
 

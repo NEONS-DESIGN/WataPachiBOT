@@ -37,11 +37,26 @@ fn sizes(count: usize, seed: u32) -> Vec<u32> {
 		.collect()
 }
 
-/// `count` 個のサンプルの長さ。途中で値を変え、連長が複数になるようにする。
+/// `tfhd` の既定の長さ。`durations` の値と違う値にして、断片の境目で連長が分かれるようにする。
+const DEFAULT_DURATION: u32 = 512;
+
+/// `count` 個のサンプルの長さ。3 個でも値が変わるよう、奇数番目だけ短くする。
 fn durations(count: usize) -> Vec<u32> {
 	(0..count)
-		.map(|i| if i % 4 == 3 { 960 } else { 1024 })
+		.map(|i| if i % 2 == 1 { 960 } else { 1024 })
 		.collect()
+}
+
+/// 長さの並びを (サンプル数, 長さ) の連長にまとめる。
+fn run_length(values: &[u32]) -> Vec<(u32, u32)> {
+	let mut runs: Vec<(u32, u32)> = Vec::new();
+	for &value in values {
+		match runs.last_mut() {
+			Some((count, last)) if *last == value => *count += 1,
+			_ => runs.push((1, value)),
+		}
+	}
+	runs
 }
 
 /// 組み直した `stbl` の中の `kind` の箱の中身を返す。
@@ -262,10 +277,13 @@ fn remux_head_tables_match_fragments() {
 			.map(|(index, &count)| {
 				// 長さは断片ごとに trun に書くものと tfhd の既定値を交互にする
 				let with_durations = index % 2 == 0;
-				FragmentSpec::new(
-					sizes(count, index as u32),
-					with_durations.then(|| durations(count)),
-				)
+				FragmentSpec {
+					default_duration: DEFAULT_DURATION,
+					..FragmentSpec::new(
+						sizes(count, index as u32),
+						with_durations.then(|| durations(count)),
+					)
+				}
 			})
 			.collect();
 		let files: Vec<Vec<u8>> = specs.iter().map(fragment).collect();
@@ -292,14 +310,24 @@ fn remux_head_tables_match_fragments() {
 
 		// stts: 版と旗 (4)、項目の数 (4)、(サンプル数, 長さ) の並び。展開すると全サンプルの長さ
 		let stts = stbl_child(&head, b"stts").unwrap();
-		let runs = read_u32(stts, 4) as usize;
-		let expanded: Vec<u32> = (0..runs)
-			.flat_map(|i| {
-				let count = read_u32(stts, 8 + i * 8) as usize;
-				std::iter::repeat_n(read_u32(stts, 12 + i * 8), count)
-			})
+		let run_count = read_u32(stts, 4) as usize;
+		let runs: Vec<(u32, u32)> = (0..run_count)
+			.map(|i| (read_u32(stts, 8 + i * 8), read_u32(stts, 12 + i * 8)))
 			.collect();
-		assert_eq!(expanded, all_durations, "{label}");
+		// 長さは [1024, 960, 1024] と [512 × 5] が交互に並ぶので、連長は 8 項目になる
+		let expected_runs = vec![
+			(1, 1024),
+			(1, 960),
+			(1, 1024),
+			(5, DEFAULT_DURATION),
+			(1, 1024),
+			(1, 960),
+			(1, 1024),
+			(5, DEFAULT_DURATION),
+		];
+		assert_eq!(runs, expected_runs, "{label}");
+		assert_eq!(runs, run_length(&all_durations), "{label}");
+		assert_eq!(stts.len(), 8 + run_count * 8, "{label}");
 
 		// stsc: サンプル数が断片ごとに変わるため、断片の数だけ (最初のチャンク, サンプル数, 1) が並ぶ
 		let stsc = stbl_child(&head, b"stsc").unwrap();

@@ -585,7 +585,9 @@ fn seed_old_db(path: &Path, version: usize) {
 /// 古い版の DB を `Database::open` で最新に上げても、行が残り、足された列が既定になる。
 #[tokio::test]
 async fn migrates_from_every_old_version() {
-	for version in 1..=5usize {
+	// 移行を足したらこの表にも足す (足さないと、新しい版への移行が試験から漏れる)
+	assert_eq!(MIGRATION_SQL.len() as i64, migrate::latest_version());
+	for version in 1..migrate::latest_version() as usize {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("old.db");
 		seed_old_db(&path, version);

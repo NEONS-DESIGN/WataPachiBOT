@@ -23,7 +23,7 @@ const MIGRATIONS: &[&str] = &[
 ///
 /// # 呼び出し例
 /// ```ignore
-/// assert_eq!(migrate::latest_version(), 6);
+/// assert!(migrate::latest_version() > 0);
 /// ```
 #[doc(hidden)]
 pub fn latest_version() -> i64 {
