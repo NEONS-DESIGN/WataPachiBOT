@@ -1009,8 +1009,10 @@ pub enum ResolveErrorCode {
 	SoundCloudDisabled,
 	/// 曲が長すぎて断片の一覧が上限を超える (Bot 内で決める)
 	TooLong,
-	/// 有料・会員限定の動画 (ワーカーが返す)
+	/// 有料・会員限定の動画。YouTube のメンバー限定の動画でも返る (ワーカーが返す)
 	Paid,
+	/// 公開前の動画 (配信予定、プレミア。ワーカーが返す)
+	Upcoming,
 	/// 設定でニコニコ動画の再生を受け付けない (Bot 内で決める)
 	NiconicoDisabled,
 	/// SoundCloud の短縮リンクの展開で要求の出し過ぎ (429) を受けた (Bot 内で決める)

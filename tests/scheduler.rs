@@ -20,7 +20,7 @@ use jiff::civil::{Date, DateTime, Time};
 use tempfile::TempDir;
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
-use watapachi_bot::config::{CacheConfig, DbConfig, WorkerConfig};
+use watapachi_bot::config::{CacheConfig, DbConfig, ProcessPriority, WorkerConfig};
 use watapachi_bot::db::{cache, Database};
 use watapachi_bot::domain::{Priority, TrackKey, TrackMeta};
 use watapachi_bot::platform::job::Job;
@@ -218,6 +218,7 @@ fn worker_config() -> WorkerConfig {
 		cookies_browser: String::new(),
 		youtube_premium: "auto".to_owned(),
 		user_agent: String::new(),
+		priority_class: ProcessPriority::Normal,
 	}
 }
 

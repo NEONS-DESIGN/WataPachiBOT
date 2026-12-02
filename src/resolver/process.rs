@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 
 use crate::domain::ResolveErrorCode;
 use crate::platform::job::Job;
-use crate::platform::CREATE_NO_WINDOW;
+use crate::platform::priority;
 use crate::resolver::protocol::{parse_response_bytes, WorkerRequest, WorkerResponse};
 
 /// 強制終了の後、プロセスの回収を待つ上限。Job で落としているため通常はすぐ終わる。
@@ -108,7 +108,7 @@ impl WorkerProcess {
 			.stdout(Stdio::piped())
 			.stderr(Stdio::piped())
 			.kill_on_drop(true)
-			.creation_flags(CREATE_NO_WINDOW)
+			.creation_flags(priority::child_creation_flags())
 			.spawn()?;
 		// ランチャーが実体を起動する前に入れるため、他の処理を挟まない
 		parent.assign(&child)?;

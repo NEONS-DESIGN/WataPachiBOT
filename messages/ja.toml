@@ -70,6 +70,8 @@ niconico_disabled = { title = "⚠️ 読み込みエラー", text = "ニコニ�
 niconico_disabled_skipped = { title = "⚠️ スキップ", text = "`{title}` をスキップします。\nニコニコ動画の再生が無効のため、曲を飛ばしました。", color = "yellow" }
 lookup_paid = { title = "⚠️ 読み込みエラー", text = "有料・会員限定の動画のため再生できません。", color = "yellow" }
 video_paid = { title = "⚠️ スキップ", text = "`{title}` の読み込みに失敗したためスキップします。\n有料・会員限定の動画のため再生できません。", color = "yellow" }
+lookup_upcoming = { title = "⚠️ 読み込みエラー", text = "まだ公開（配信）が始まっていない動画です。開始後にもう一度お試しください。", color = "yellow" }
+video_upcoming = { title = "⚠️ スキップ", text = "`{title}` の読み込みに失敗したためスキップします。\nまだ公開（配信）が始まっていない動画です。", color = "yellow" }
 drm_skipped = { title = "⚠️ スキップ", text = "`{title}` をスキップします。\n暗号化（DRM）された曲のため、飛ばしました。", color = "yellow" }
 live_skipped = { title = "⚠️ スキップ", text = "`{title}` の読み込みに失敗したためスキップします。\nライブ配信には対応していません。", color = "yellow" }
 connect_failed = { title = "❌ 接続エラー", text = "ボイスチャンネルに接続できませんでした。", color = "red" }

@@ -142,6 +142,11 @@ def test_exits_on_stdin_eof(worker):
 		# yt-dlp が YouTube の地域制限で送出する文言 (再生画面の文言そのまま)
 		("ERROR: [youtube] abcdefghijk: The uploader has not made this video available in your country", "geo_blocked"),
 		("This video is not available from your location due to geo restriction", "geo_blocked"),
+		# YouTube のメンバー限定と公開前 (再生画面の文言そのまま)
+		("ERROR: [youtube] abcdefghijk: Join this channel to get access to members-only content like this video, and other exclusive perks.", "paid"),
+		("ERROR: [youtube] abcdefghijk: This live event will begin in 3 hours.", "upcoming"),
+		("ERROR: [youtube] abcdefghijk: Premieres in 2 days", "upcoming"),
+		("ERROR: [youtube] abcdefghijk: Premiere will begin shortly", "upcoming"),
 		("boom", "internal"),
 	],
 )
@@ -1512,3 +1517,33 @@ def test_soundcloud_api_track_path_rejects_non_ascii_digits() -> None:
 	assert validate_url("https://api-v2.soundcloud.com/tracks/123") == "https://api-v2.soundcloud.com/tracks/123"
 	with pytest.raises(UnsupportedUrlError):
 		validate_url("https://api-v2.soundcloud.com/tracks/１２３")
+
+
+@pytest.mark.parametrize(
+	"value,expected",
+	[
+		("Mozilla/5.0 (X)", "Mozilla/5.0 (X)"),
+		('  "User-Agent: Mozilla/5.0 (X)"  ', "Mozilla/5.0 (X)"),
+		("user-agent:Mozilla/5.0", "Mozilla/5.0"),
+		("'   '", ""),
+		("", ""),
+	],
+)
+def test_normalize_user_agent(value, expected):
+	"""設定の User-Agent から引用符とヘッダー名を取り除く"""
+	import worker as worker_module
+
+	assert worker_module.normalize_user_agent(value) == expected
+
+
+def test_build_options_sets_accept_language_and_user_agent():
+	"""全要求に Accept-Language を付け、正規化した User-Agent は空でなければ付ける"""
+	import worker as worker_module
+
+	options = worker_module.build_options("cache", None, '"User-Agent: UA/1.0"')
+	assert options["http_headers"] == {
+		"Accept-Language": worker_module.ACCEPT_LANGUAGE,
+		"User-Agent": "UA/1.0",
+	}
+	without_agent = worker_module.build_options("cache", None, None)
+	assert without_agent["http_headers"] == {"Accept-Language": worker_module.ACCEPT_LANGUAGE}

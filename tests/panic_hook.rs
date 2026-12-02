@@ -3,7 +3,7 @@
 //! - フックはプロセス全体で 1 つのため、この試験ファイルには試験を 1 つだけ置く
 //!   (他の試験の失敗の表示をフックが奪わないようにする)
 
-use watapachi_bot::config::{ActivityKind, BotConfig};
+use watapachi_bot::config::{ActivityKind, BotConfig, ProcessPriority};
 use watapachi_bot::logging::{build, install_panic_hook};
 
 /// 同期の処理で起こす panic の内容。
@@ -19,6 +19,7 @@ fn bot_config() -> BotConfig {
 		log_retention_days: 30,
 		activity_name: "{prefix}help".to_string(),
 		activity_type: ActivityKind::Listening,
+		priority_class: ProcessPriority::Normal,
 	}
 }
 

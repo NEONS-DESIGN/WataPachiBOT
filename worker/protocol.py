@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 OPS: tuple[str, ...] = ("resolve", "flat_playlist", "search", "ping")
 
 # エラーコード。protocol.json の error_codes と同じ順序にする
-ERROR_CODES: tuple[str, ...] = ("not_found", "private", "geo_blocked", "age_restricted", "rate_limited", "unsupported_url", "internal", "preview", "drm", "paid")
+ERROR_CODES: tuple[str, ...] = ("not_found", "private", "geo_blocked", "age_restricted", "rate_limited", "unsupported_url", "internal", "preview", "drm", "paid", "upcoming")
 
 # ボット判定 ("Sign in to confirm you're not a bot") の文言。rate_limited の規則の一部で、
 # 予備設定 (TLS 偽装) で取り直すかの判定 (is_bot_check) にも使う
@@ -22,6 +22,10 @@ ERROR_PATTERNS: tuple[tuple[str, str], ...] = (
 	# 年齢制限の文言は "sign in to confirm your age" のため、レート制限より先に判定する
 	("age_restricted", r"confirm your age|age.?restrict|inappropriate for some users"),
 	("rate_limited", rf"rate.?limit|too many requests|http error 429|{BOT_CHECK_PATTERN}"),
+	# YouTube のメンバー限定。再生画面の文言 "Join this channel to get access to members-only content like this video..."
+	("paid", r"members-only|channel's members|join this channel"),
+	# YouTube の公開前 (配信予定、プレミア)。"This live event will begin in ..."・"Premieres in ..."・"Premiere will begin shortly"
+	("upcoming", r"live event will begin|premieres in|premiere will begin"),
 	("private", r"private video|video is private"),
 	# yt-dlp の YouTube の地域制限は "The uploader has not made this video available in your country"
 	# (動画の再生画面の文言をそのまま使う)。既定の文言は "...not available from your location due to geo restriction"

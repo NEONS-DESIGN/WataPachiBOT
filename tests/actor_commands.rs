@@ -1237,6 +1237,8 @@ async fn lookup_failure_keys_by_kind_and_code() {
 		('h', worker_error(Internal), "error.lookup_failed"),
 		('i', ResolveError::WorkerDied, "error.lookup_failed"),
 		('j', ResolveError::Unavailable, "error.lookup_failed"),
+		('k', worker_error(Paid), "error.lookup_paid"),
+		('l', worker_error(Upcoming), "error.lookup_upcoming"),
 	];
 	for (c, error, expected) in videos {
 		let id = vid(c);

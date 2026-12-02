@@ -66,6 +66,8 @@ niconico_disabled = { title = "⚠️ Load Error", text = "Niconico playback is 
 niconico_disabled_skipped = { title = "⚠️ Skipped", text = "Skipped `{title}`.\nSkipped a track because Niconico playback is disabled.", color = "yellow" }
 lookup_paid = { title = "⚠️ Load Error", text = "This video is paid or members-only and cannot be played.", color = "yellow" }
 video_paid = { title = "⚠️ Skipped", text = "Failed to load `{title}`, so it was skipped.\nThis video is paid or members-only and cannot be played.", color = "yellow" }
+lookup_upcoming = { title = "⚠️ Load Error", text = "This video has not premiered or gone live yet. Please try again after it starts.", color = "yellow" }
+video_upcoming = { title = "⚠️ Skipped", text = "Failed to load `{title}`, so it was skipped.\nThis video has not premiered or gone live yet.", color = "yellow" }
 drm_skipped = { title = "⚠️ Skipped", text = "Skipped `{title}`.\nSkipped a DRM-protected track.", color = "yellow" }
 live_skipped = { title = "⚠️ Skipped", text = "Failed to load `{title}`, so it was skipped.\nLive streams are not supported.", color = "yellow" }
 connect_failed = { title = "❌ Connection Error", text = "Could not connect to the voice channel.", color = "red" }

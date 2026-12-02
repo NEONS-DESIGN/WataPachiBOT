@@ -228,12 +228,18 @@ fn unix_millis_now() -> i64 {
 		.unwrap_or(0)
 }
 
-/// 検索語をキャッシュの鍵にそろえる。NFKC にして小文字化する。
+/// 検索語をキャッシュの鍵にそろえる。NFKC にして小文字化し、空白の連なりを 1 つの空白にまとめ、前後の空白を除く。
 ///
 /// # 例
-/// `assert_eq!(normalize_query("ＹＯＡＳＯＢＩ"), "yoasobi");`
+/// `assert_eq!(normalize_query("ＹＯＡＳＯＢＩ　 live"), "yoasobi live");`
 pub fn normalize_query(query: &str) -> String {
-	query.nfkc().collect::<String>().to_lowercase()
+	query
+		.nfkc()
+		.collect::<String>()
+		.to_lowercase()
+		.split_whitespace()
+		.collect::<Vec<_>>()
+		.join(" ")
 }
 
 /// 応答から取り出した解決結果 (全長の補完前)。

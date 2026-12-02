@@ -68,8 +68,10 @@ pub const MAX_DIRECT_URL_LEN: usize = 2048;
 const WATCH_PATH: &str = "/watch";
 /// プレイリストのパス。
 const PLAYLIST_PATH: &str = "/playlist";
-/// ショート動画のパスの接頭辞。後ろが動画 ID。
-const SHORTS_PREFIX: &str = "/shorts/";
+/// 後ろが動画 ID のパスの接頭辞 (ショート動画、配信とそのアーカイブ、埋め込み、古い形の埋め込み)。
+const VIDEO_PATH_PREFIXES: [&str; 5] = ["/shorts/", "/live/", "/embed/", "/v/", "/e/"];
+/// 埋め込みの再生リストのパス。`list` が再生リストの ID (動画 ID と同じ 11 文字のため先に見分ける)。
+const EMBED_PLAYLIST_PATH: &str = "/embed/videoseries";
 
 /// `?p` の引数の種類。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,7 +184,7 @@ fn classify_url(url: &Url) -> Query {
 	if path == WATCH_PATH {
 		return param(url, VIDEO_PARAM).map_or(Query::Unsupported, |id| video(&id));
 	}
-	if path == PLAYLIST_PATH {
+	if path == PLAYLIST_PATH || path == EMBED_PLAYLIST_PATH {
 		return match param(url, LIST_PARAM) {
 			Some(list) if is_id_text(&list) => {
 				Query::Playlist(format!("{PLAYLIST_BASE}?{LIST_PARAM}={list}"))
@@ -190,10 +192,10 @@ fn classify_url(url: &Url) -> Query {
 			_ => Query::Unsupported,
 		};
 	}
-	if let Some(id) = path.strip_prefix(SHORTS_PREFIX) {
-		return video(id);
-	}
-	Query::Unsupported
+	VIDEO_PATH_PREFIXES
+		.iter()
+		.find_map(|prefix| path.strip_prefix(prefix))
+		.map_or(Query::Unsupported, video)
 }
 
 /// SoundCloud のページのホスト (`soundcloud.com`、`www.`、`m.`) か。
@@ -661,6 +663,35 @@ mod tests {
 			classify(&format!("https://www.youtube.com/shorts/{ID}")),
 			video_of(ID)
 		);
+	}
+
+	/// 配信 (アーカイブを含む)・埋め込み・古い形の埋め込みの URL も動画として受けること。
+	#[test]
+	fn live_and_embed_urls_are_videos() {
+		for path in ["live", "embed", "v", "e"] {
+			assert_eq!(
+				classify(&format!("https://www.youtube.com/{path}/{ID}?si=abc")),
+				video_of(ID),
+				"{path}"
+			);
+		}
+		assert_eq!(
+			classify(&format!("https://m.youtube.com/live/{ID}/")),
+			video_of(ID)
+		);
+		// 埋め込みの再生リストは再生リストとして受ける
+		assert_eq!(
+			classify("https://www.youtube.com/embed/videoseries?list=PLabc"),
+			Query::Playlist("https://www.youtube.com/playlist?list=PLabc".to_string())
+		);
+		// list の無い埋め込みの再生リストと、ID の後ろに区間が続く形は受けない
+		for text in [
+			"https://www.youtube.com/embed/videoseries",
+			&format!("https://www.youtube.com/live/{ID}/extra"),
+			"https://www.youtube.com/live/",
+		] {
+			assert_eq!(classify(text), Query::Unsupported, "{text}");
+		}
 	}
 
 	#[test]

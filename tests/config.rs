@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 
 use watapachi_bot::audio::limits::VoiceLimits;
 use watapachi_bot::config::{
-	ActivityKind, Config, ConfigError, HlsSourceConfig, DEFAULT_ACCESS_CHECK_TIMEOUT_SECS,
-	DEFAULT_ACTIVITY_KIND, DEFAULT_LEAVE_CONFIRM_TIMEOUT_MS, DEFAULT_PING_TIMEOUT_SECS,
-	DEFAULT_SKIP_STREAK_RESET_SECS, MAX_DURATION_SECS, MAX_LEAVE_CONFIRM_TIMEOUT_MS,
+	ActivityKind, Config, ConfigError, HlsSourceConfig, ProcessPriority,
+	DEFAULT_ACCESS_CHECK_TIMEOUT_SECS, DEFAULT_ACTIVITY_KIND, DEFAULT_BOT_PRIORITY,
+	DEFAULT_LEAVE_CONFIRM_TIMEOUT_MS, DEFAULT_PING_TIMEOUT_SECS, DEFAULT_SKIP_STREAK_RESET_SECS,
+	DEFAULT_WORKER_PRIORITY, MAX_DURATION_SECS, MAX_LEAVE_CONFIRM_TIMEOUT_MS,
 	MAX_RESTORE_STAGGER_MS, MAX_SHUTDOWN_TIMEOUT_SECS, MAX_WORKER_COUNT,
 };
 use watapachi_bot::lang::Lang;
@@ -774,6 +775,54 @@ fn lang_and_activity_have_defaults_when_omitted() {
 	assert_eq!(config.bot.activity_name, "{prefix}help");
 	assert_eq!(config.bot.activity_type, DEFAULT_ACTIVITY_KIND);
 	assert_eq!(DEFAULT_ACTIVITY_KIND, ActivityKind::Listening);
+}
+
+/// 見本の設定の `priority_class` の行 (`[bot]` と `[worker]` の 2 つ) を、どちらも `value` にする。
+fn replace_priority(value: &str) -> String {
+	example_text()
+		.lines()
+		.map(|line| {
+			if line.starts_with("priority_class = ") {
+				format!("priority_class = {value}")
+			} else {
+				line.to_string()
+			}
+		})
+		.collect::<Vec<_>>()
+		.join("\n")
+}
+
+/// 優先度クラスは見本の値で読め、省略すると Bot は HIGH、ワーカーは ABOVE_NORMAL になること。
+/// REALTIME と NORMAL より下は断ること。
+#[test]
+fn priority_class_defaults_and_values() {
+	let config = load_text(&example_text()).unwrap();
+	assert_eq!(config.bot.priority_class, ProcessPriority::High);
+	assert_eq!(config.worker.priority_class, ProcessPriority::AboveNormal);
+
+	let omitted = example_text()
+		.lines()
+		.filter(|line| !line.starts_with("priority_class = "))
+		.collect::<Vec<_>>()
+		.join("\n");
+	let config = load_text(&omitted).unwrap();
+	assert_eq!(config.bot.priority_class, DEFAULT_BOT_PRIORITY);
+	assert_eq!(config.worker.priority_class, DEFAULT_WORKER_PRIORITY);
+	assert_eq!(DEFAULT_BOT_PRIORITY, ProcessPriority::High);
+	assert_eq!(DEFAULT_WORKER_PRIORITY, ProcessPriority::AboveNormal);
+
+	let normal = load_text(&replace_priority("\"normal\"")).unwrap();
+	assert_eq!(normal.bot.priority_class, ProcessPriority::Normal);
+	assert_eq!(normal.worker.priority_class, ProcessPriority::Normal);
+	for text in ["\"realtime\"", "\"below_normal\"", "\"idle\"", "\"High\""] {
+		assert!(
+			matches!(
+				load_text(&replace_priority(text)),
+				Err(ConfigError::Parse { .. })
+			),
+			"{text}"
+		);
+	}
 }
 
 #[test]

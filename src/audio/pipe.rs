@@ -52,7 +52,7 @@ use crate::audio::ranged::{ChunkError, ChunkFailure};
 use crate::audio::watch::{ReadActivity, WatchedSource};
 use crate::config::Config;
 use crate::platform::job::Job;
-use crate::platform::CREATE_NO_WINDOW;
+use crate::platform::priority;
 
 /// 標準エラーの 1 行に含まれる URL の置き換え先。
 const URL_PLACEHOLDER: &str = "<url>";
@@ -471,7 +471,7 @@ impl PipeInput {
 			.stdin(Stdio::null())
 			.stdout(Stdio::piped())
 			.stderr(Stdio::piped())
-			.creation_flags(CREATE_NO_WINDOW)
+			.creation_flags(priority::child_creation_flags())
 			.spawn()
 			.map_err(|error| AudioError::Failed(format!("yt-dlp を起動できません: {error}")))?;
 		// ランチャーが実体を起動する前に入れるため、他の処理を挟まない

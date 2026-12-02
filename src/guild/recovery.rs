@@ -52,6 +52,8 @@ pub(crate) enum SkipReason {
 	TooLong,
 	/// 有料・会員限定の動画。
 	Paid,
+	/// 公開前の動画 (配信予定、プレミア)。
+	Upcoming,
 	/// 設定でニコニコ動画の再生を無効にしている。
 	NiconicoDisabled,
 	/// やり直しの上限に達した (理由を特定しない)。取得の不調 (ワーカーの停止、通信の障害) を含む。
@@ -262,6 +264,7 @@ impl TrackAttempts {
 			}
 			ResolveErrorCode::TooLong => ResolveAction::Skip(SkipReason::TooLong),
 			ResolveErrorCode::Paid => ResolveAction::Skip(SkipReason::Paid),
+			ResolveErrorCode::Upcoming => ResolveAction::Skip(SkipReason::Upcoming),
 			ResolveErrorCode::NiconicoDisabled => ResolveAction::Skip(SkipReason::NiconicoDisabled),
 			ResolveErrorCode::NotAudio
 			| ResolveErrorCode::NoRange
@@ -536,6 +539,7 @@ mod tests {
 			),
 			(ResolveErrorCode::TooLong, SkipReason::TooLong),
 			(ResolveErrorCode::Paid, SkipReason::Paid),
+			(ResolveErrorCode::Upcoming, SkipReason::Upcoming),
 			(
 				ResolveErrorCode::NiconicoDisabled,
 				SkipReason::NiconicoDisabled,

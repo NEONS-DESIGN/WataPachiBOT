@@ -661,3 +661,32 @@ def test_warm_up_loads_the_player_used_for_resolving(monkeypatch):
 	ydl, solved = warm_up_ydl(resident_jsc, None)
 	assert resident_jsc.warm_up(ydl, 10) is False
 	assert solved == []
+
+
+def test_child_priority_flags_is_zero_at_normal(monkeypatch) -> None:
+	"""NORMAL のワーカーは常駐の Deno の優先度を指定しない"""
+	resident_jsc = import_resident_jsc(monkeypatch)
+
+	assert resident_jsc.child_priority_flags() == 0
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows の優先度クラスの試験")
+def test_child_priority_flags_follows_raised_class(monkeypatch) -> None:
+	"""ワーカーが ABOVE_NORMAL なら、常駐の Deno も ABOVE_NORMAL で起動する"""
+	import ctypes
+
+	resident_jsc = import_resident_jsc(monkeypatch)
+
+	kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+	kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+	kernel32.GetPriorityClass.argtypes = (ctypes.c_void_p,)
+	kernel32.GetPriorityClass.restype = ctypes.c_uint32
+	kernel32.SetPriorityClass.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+	kernel32.SetPriorityClass.restype = ctypes.c_int
+	process = kernel32.GetCurrentProcess()
+	before = kernel32.GetPriorityClass(process)
+	assert kernel32.SetPriorityClass(process, subprocess.ABOVE_NORMAL_PRIORITY_CLASS)
+	try:
+		assert resident_jsc.child_priority_flags() == subprocess.ABOVE_NORMAL_PRIORITY_CLASS
+	finally:
+		kernel32.SetPriorityClass(process, before)

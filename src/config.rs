@@ -131,6 +131,35 @@ fn default_activity_kind() -> ActivityKind {
 	DEFAULT_ACTIVITY_KIND
 }
 
+/// プロセスの CPU の優先度クラス (`bot.priority_class`・`worker.priority_class`)。
+///
+/// - REALTIME と、NORMAL より下は選べない (OS の処理を妨げる、または音声の処理が後回しになるため)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessPriority {
+	/// 通常
+	Normal,
+	/// 通常より上
+	AboveNormal,
+	/// 高
+	High,
+}
+
+/// `bot.priority_class` を省略したときの値。音声の混合と送信を他の処理より先にする (旧 Bot と同じ)。
+pub const DEFAULT_BOT_PRIORITY: ProcessPriority = ProcessPriority::High;
+/// `worker.priority_class` を省略したときの値。解決と PipeInput の取得を、Bot より下・通常より上にする。
+pub const DEFAULT_WORKER_PRIORITY: ProcessPriority = ProcessPriority::AboveNormal;
+
+/// serde の既定値。`DEFAULT_BOT_PRIORITY` を返す。
+fn default_bot_priority() -> ProcessPriority {
+	DEFAULT_BOT_PRIORITY
+}
+
+/// serde の既定値。`DEFAULT_WORKER_PRIORITY` を返す。
+fn default_worker_priority() -> ProcessPriority {
+	DEFAULT_WORKER_PRIORITY
+}
+
 /// `paths.pipe_work` を省略したときの値。
 const DEFAULT_PIPE_WORK: &str = "data/pipe-work";
 
@@ -518,6 +547,9 @@ pub struct BotConfig {
 	/// Bot のステータスの活動の種類。省略時は `DEFAULT_ACTIVITY_KIND`
 	#[serde(default = "default_activity_kind")]
 	pub activity_type: ActivityKind,
+	/// Bot のプロセスの CPU の優先度クラス。省略時は `DEFAULT_BOT_PRIORITY`
+	#[serde(default = "default_bot_priority")]
+	pub priority_class: ProcessPriority,
 }
 
 /// `[paths]` 実行時に使うパス。相対パスは実行ディレクトリ基準。
@@ -591,6 +623,10 @@ pub struct WorkerConfig {
 	/// `yes` / `no` / `auto`。
 	pub youtube_premium: String,
 	pub user_agent: String,
+	/// ワーカーと PipeInput の yt-dlp の CPU の優先度クラス。ワーカーが起動する常駐の Deno も同じにする。
+	/// 省略時は `DEFAULT_WORKER_PRIORITY`
+	#[serde(default = "default_worker_priority")]
+	pub priority_class: ProcessPriority,
 }
 
 /// `[update]` yt-dlp の自動更新。

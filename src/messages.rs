@@ -50,6 +50,8 @@ pub const NOTICE_KEYS: &[&str] = &[
 	"error.niconico_disabled_skipped",
 	"error.lookup_paid",
 	"error.video_paid",
+	"error.lookup_upcoming",
+	"error.video_upcoming",
 	"error.drm_skipped",
 	"error.playlist_empty",
 	"error.track_skipped",

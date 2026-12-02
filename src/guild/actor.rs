@@ -42,7 +42,7 @@ use super::voice_call::{check_access, disconnect_within, with_timeout, AccessPur
 use crate::audio::backend::{AudioError, AudioEvent, PlayRequest, TrackId, VoiceSession};
 use crate::audio::limits::VoiceLimits;
 use crate::config::DefaultsConfig;
-use crate::db::playback::PlaybackState;
+use crate::db::playback::{self, PlaybackState};
 use crate::db::queue::{self, NewQueueItem};
 use crate::db::settings::{self, GuildSettings};
 use crate::db::{cache, now_secs, Connection, DbError};
@@ -390,6 +390,7 @@ impl GuildActor {
 			return;
 		}
 		self.begin_session_if_idle(voice, context.text_channel);
+		self.follow_text_channel(context.text_channel).await;
 		self.spawn_lookup(query, context).await;
 	}
 
@@ -425,6 +426,44 @@ impl GuildActor {
 	fn begin_session_if_idle(&mut self, voice: ChannelId, text: ChannelId) {
 		if self.state == PlayerState::Idle {
 			self.begin_session(SessionChannels { voice, text });
+		}
+	}
+
+	/// `?p` を受けたテキストチャンネルを、セッションの通知先にする (自動退出などを最後の `?p` の場所へ知らせる)。
+	///
+	/// - 再生中・一時停止中・回復中のときだけ替える。接続中と準備中は替えない
+	///   (準備中のメッセージは準備の結果の通知が同じチャンネルで置き換えるため、替えると前のチャンネルに残る)
+	/// - 通知先が同じなら何もしない
+	/// - `playback_state` の通知先も書き換える (今のセッションの行の見分けと、再起動の後の復元の通知に使うため)。
+	///   書けなければログに残す
+	///
+	/// # 引数
+	/// - `text`: `?p` を受けたテキストチャンネル
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// self.follow_text_channel(context.text_channel).await;
+	/// ```
+	async fn follow_text_channel(&mut self, text: ChannelId) {
+		if !matches!(
+			self.state,
+			PlayerState::Playing | PlayerState::Paused | PlayerState::Recovering
+		) {
+			return;
+		}
+		let Some(channels) = self.channels.as_mut() else {
+			return;
+		};
+		if channels.text == text {
+			return;
+		}
+		channels.text = text;
+		let guild = self.guild;
+		if let Err(error) = self
+			.write(move |c| playback::set_text_channel(c, guild, text))
+			.await
+		{
+			tracing::error!(guild = guild.get(), %error, "通知先を再生状態に保存できません");
 		}
 	}
 
@@ -464,6 +503,7 @@ impl GuildActor {
 			return;
 		};
 		self.begin_session_if_idle(voice, context.text_channel);
+		self.follow_text_channel(context.text_channel).await;
 		let streams: Vec<ResolvedStream> =
 			attachments.iter().map(AttachmentRef::to_stream).collect();
 		let rows = streams.clone();

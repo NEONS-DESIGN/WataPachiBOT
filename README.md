@@ -170,11 +170,11 @@ bin\watapachi-bot.exe update-worker
 
 | 節 | 主な内容 |
 |---|---|
-| `[bot]` | コマンドの接頭辞 (`prefix`)、ログの水準と保持日数、ステータスに出す名前と種類 (`activity_type`) |
+| `[bot]` | コマンドの接頭辞 (`prefix`)、ログの水準と保持日数、ステータスに出す名前と種類 (`activity_type`)、Bot の CPU の優先度 (`priority_class`、省略すると `high`) |
 | `[paths]` | データベース・ログ・yt-dlp のキャッシュ・ワーカーの環境の場所、uv の実行ファイル |
 | `[defaults]` | サーバーごとの設定の既定値 (音量 25%、キュー 5000 曲、プレイリスト 200 曲、自動退出 10 秒、言語 `ja`) |
 | `[limits]` | `?setting` で設定できる上限 (キュー 10000 曲、プレイリスト 5000 曲、自動退出 600 秒) など |
-| `[worker]` | ワーカーの台数、解析の上限時間、Cookie を読むブラウザ (`cookies_browser`、空欄で Cookie を使わない) など |
+| `[worker]` | ワーカーの台数、解析の上限時間、Cookie を読むブラウザ (`cookies_browser`、空欄で Cookie を使わない)、ワーカーの CPU の優先度 (`priority_class`、省略すると `above_normal`) など |
 | `[update]` | yt-dlp の自動更新の時刻 (`time`、空欄で更新しない)、入れるパッケージ、Python の版、検査に使う動画 |
 | `[playback]` | 音声の取得の大きさ・上限時間、先読みする曲数、「準備中」の表示を切り替えるまでの秒数、取得の不調で曲を飛ばすのが続いたときに再生を止める回数 (`skip_streak_limit`) と、その回数を数え直すまでに曲が流れる秒数 (`skip_streak_reset_secs`、省略すると 30 秒) など |
 | `[health]` | 音声の接続の監視と、自動で入り直す回数の上限 |

@@ -47,6 +47,11 @@ DEFAULT_FORMAT = "bestaudio[acodec=opus]/bestaudio/best"
 # (要求全体の上限ではない。主経路が 1 回止まるとこの秒数を使うため、持ち時間 (28 秒) の半分未満にして、
 #  止まった後でも予備設定で取り直す時間を残す)
 SOCKET_TIMEOUT_SECONDS = 10
+# 全要求に付ける言語の希望。YouTube は yt-dlp が言語を英語に固定する (PREF の Cookie と hl) ため、題名や失敗の文言は変わらない。
+# ほかのサイトのページの言語に効く
+ACCEPT_LANGUAGE = "ja,en-US;q=0.9,en;q=0.8"
+# 設定の User-Agent から取り除く接頭辞 (ヘッダーの行をそのまま貼った場合)。小文字で比べる
+USER_AGENT_PREFIX = "user-agent:"
 
 # 予備設定で取り直すのに要る最小の残り秒数。これより短ければ取り直さず、通常の設定の失敗を返す
 # (ページ、プレイヤー、JS チャレンジの取得で数秒かかる。始めても持ち時間内に終わらず、打ち切るだけになる)
@@ -309,9 +314,29 @@ def take_protocol_output() -> BinaryIO:
 	return os.fdopen(protocol_fd, "wb")
 
 
+def normalize_user_agent(value: str) -> str:
+	"""
+	設定の User-Agent から、前後の空白と引用符、ヘッダー名の接頭辞 ("User-Agent:") を取り除く。
+
+	Args:
+		value: 設定の User-Agent
+	Returns:
+		取り除いた後の文字列 (空なら空文字列)
+	Raises:
+		なし
+	Example:
+		normalize_user_agent('"User-Agent: Mozilla/5.0"') -> "Mozilla/5.0"
+	"""
+	value = value.strip().strip("\"'").strip()
+	if value.lower().startswith(USER_AGENT_PREFIX):
+		value = value[len(USER_AGENT_PREFIX):].strip()
+	return value
+
+
 def build_options(cachedir: str, cookies: str | None, user_agent: str | None) -> dict[str, Any]:
 	"""
 	全操作に共通の yt-dlp オプションを返す。
+	- 全要求に Accept-Language (ACCEPT_LANGUAGE) を付ける。User-Agent は正規化して空でなければ付ける
 
 	Args:
 		cachedir: キャッシュの固定パス
@@ -338,8 +363,11 @@ def build_options(cachedir: str, cookies: str | None, user_agent: str | None) ->
 	}
 	if cookies:
 		options["cookiesfrombrowser"] = (cookies,)
-	if user_agent:
-		options["http_headers"] = {"User-Agent": user_agent}
+	headers = {"Accept-Language": ACCEPT_LANGUAGE}
+	agent = normalize_user_agent(user_agent or "")
+	if agent:
+		headers["User-Agent"] = agent
+	options["http_headers"] = headers
 	return options
 
 

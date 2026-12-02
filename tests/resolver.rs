@@ -162,6 +162,8 @@ async fn settle() {
 fn normalize_query_applies_nfkc_and_lowercase() {
 	assert_eq!(normalize_query("ＹＯＡＳＯＢＩ"), "yoasobi");
 	assert_eq!(normalize_query("Ｈello ＷＯrld"), "hello world");
+	// 全角の空白・連なった空白・前後の空白は 1 つの空白にまとめる
+	assert_eq!(normalize_query("  Hello\u{3000}  World \t"), "hello world");
 }
 
 #[test]

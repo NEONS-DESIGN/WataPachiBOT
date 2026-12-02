@@ -163,6 +163,7 @@ fn skip_notice(reason: SkipReason) -> &'static str {
 		SkipReason::SoundCloudDisabled => keys::SOUNDCLOUD_DISABLED_SKIPPED,
 		SkipReason::TooLong => keys::SOUNDCLOUD_TOO_LONG_SKIPPED,
 		SkipReason::Paid => keys::VIDEO_PAID,
+		SkipReason::Upcoming => keys::VIDEO_UPCOMING,
 		SkipReason::NiconicoDisabled => keys::NICONICO_DISABLED_SKIPPED,
 		SkipReason::UnsupportedUrl | SkipReason::Other => keys::TRACK_SKIPPED,
 	}

@@ -70,6 +70,7 @@ use crate::logging::{self, LogGuard};
 use crate::messages::MessageCatalog;
 use crate::net::guard::{guarded_client, AddressFilter};
 use crate::platform::job::Job;
+use crate::platform::priority;
 use crate::platform::single_instance::{SingleInstance, SingleInstanceError, MUTEX_NAME};
 use crate::platform::stop_request::{StopListener, STOP_EVENT_NAME};
 use crate::resolver::cached::{CachedResolver, HttpStreamLength};
@@ -273,6 +274,7 @@ async fn start_and_run(
 
 	*log_guard = Some(init_logging(&config)?);
 	tracing::info!(version = env!("CARGO_PKG_VERSION"), "起動します");
+	apply_priorities(&config);
 
 	let result = run_logged(token, Arc::new(config), Arc::new(catalog), mode, instance).await;
 	match &result {
@@ -1025,6 +1027,35 @@ fn init_logging(config: &Config) -> anyhow::Result<LogGuard> {
 		.with_context(|| format!("ログを初期化できません: {}", config.paths.logs.display()))?;
 	logging::install_panic_hook();
 	Ok(guard)
+}
+
+/// 設定の優先度クラスを、自分のプロセスと、これから起動する子プロセスに当てる。
+///
+/// - ワーカーを起動する前に呼ぶ
+/// - 自分のクラスを変えられなくても起動は続ける (WARN を残す)
+///
+/// # 引数
+/// - `config`: 設定 (`bot.priority_class`、`worker.priority_class`)
+///
+/// # 例
+/// `apply_priorities(&config);`
+fn apply_priorities(config: &Config) {
+	let own = priority::class_of(config.bot.priority_class);
+	match priority::set_own_class(own) {
+		Ok(()) => tracing::info!(
+			class = priority::class_name(own),
+			"Bot の優先度クラスを設定しました"
+		),
+		Err(error) => {
+			tracing::warn!(class = priority::class_name(own), %error, "Bot の優先度クラスを設定できません")
+		}
+	}
+	let child = priority::class_of(config.worker.priority_class);
+	priority::set_child_class(child);
+	tracing::info!(
+		class = priority::class_name(child),
+		"子プロセスの優先度クラスを決めました"
+	);
 }
 
 /// 二重起動の防止の mutex を取る。

@@ -75,6 +75,9 @@ MAX_CONSECUTIVE_FAILURES = 3
 FAILURE_RESET_SECONDS = 600
 # エラーの説明に添える Deno の標準エラーの行数と文字数
 STDERR_TAIL_LINES = 20
+# 子 (常駐の Deno) に引き継がせる優先度クラス (Windows の ABOVE_NORMAL と HIGH)。
+# NORMAL より上のクラスは子へ自動では引き継がれないため、起動のフラグで指定する
+INHERITED_PRIORITY_CLASSES: frozenset[int] = frozenset((0x00008000, 0x00000080))
 STDERR_MESSAGE_LIMIT = 500
 # エラーの説明に添える想定外の応答の文字数
 RESPONSE_EXCERPT_CHARS = 200
@@ -106,6 +109,34 @@ BROKEN_PLAYER_GATE_MARK = "_watapachi_broken_player_gate"
 BROKEN_PLAYER_LOG = "[resident_jsc] broken player remembered"
 # 覚えたプレイヤーの要求に返すエラーの説明 (後ろに URL を付ける)
 BROKEN_PLAYER_MESSAGE = "解読に失敗したプレイヤーのため解きません"
+
+
+def child_priority_flags() -> int:
+	"""
+	自分の優先度クラスが NORMAL より上なら、そのクラスを子の起動のフラグとして返す。
+	- Bot はワーカーを設定の優先度クラスで起動する。常駐の Deno もワーカーと同じクラスにするために使う
+	- Windows 以外と、クラスを読めないときは 0 (指定しない)
+
+	Returns:
+		subprocess.Popen の creationflags に渡す値
+	Raises:
+		なし
+	Example:
+		Popen(command, creationflags=child_priority_flags())
+	"""
+	if sys.platform != "win32":
+		return 0
+	import ctypes
+
+	try:
+		kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+		kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+		kernel32.GetPriorityClass.argtypes = (ctypes.c_void_p,)
+		kernel32.GetPriorityClass.restype = ctypes.c_uint32
+		priority_class = int(kernel32.GetPriorityClass(kernel32.GetCurrentProcess()))
+	except (OSError, AttributeError):
+		return 0
+	return priority_class if priority_class in INHERITED_PRIORITY_CLASSES else 0
 
 
 class _LineCount:
@@ -395,7 +426,10 @@ class _ResidentDeno:
 		self._stop()
 		try:
 			# 標準出力と標準エラーはパイプにする。ワーカーの fd 1 (標準エラーへ向け直し済み) を継がせない
-			process = Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+			process = Popen(
+				command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+				creationflags=child_priority_flags(),
+			)
 		except OSError as error:
 			raise JsChallengeProviderError(f"常駐 Deno を起動できませんでした: {error}") from error
 		lines: queue.Queue[bytes | None] = queue.Queue()

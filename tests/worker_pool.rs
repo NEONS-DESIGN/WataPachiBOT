@@ -14,7 +14,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::task::JoinHandle;
-use watapachi_bot::config::WorkerConfig;
+use watapachi_bot::config::{ProcessPriority, WorkerConfig};
 use watapachi_bot::domain::{Priority, ResolveError, ResolveErrorCode};
 use watapachi_bot::platform::job::Job;
 use watapachi_bot::resolver::pool::{
@@ -55,6 +55,7 @@ fn config(workers: u32, reserved: u32, timeout_secs: u64) -> WorkerConfig {
 		cookies_browser: String::new(),
 		youtube_premium: "auto".to_string(),
 		user_agent: String::new(),
+		priority_class: ProcessPriority::Normal,
 	}
 }
 

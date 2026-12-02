@@ -161,6 +161,31 @@ pub fn set_voice_channel(
 	Ok(())
 }
 
+/// 再生状態の通知先のテキストチャンネルを書き換える (`?p` を別のチャンネルで受けた後)。行が無ければ何もしない。
+///
+/// # 引数
+/// - `guild`: 対象のギルド
+/// - `channel`: 新しい通知先のテキストチャンネル
+///
+/// # エラー
+/// - SQLite のエラー
+///
+/// # 呼び出し例
+/// ```ignore
+/// writer.run(move |c| playback::set_text_channel(c, guild, channel)).await?;
+/// ```
+pub fn set_text_channel(c: &Connection, guild: GuildId, channel: ChannelId) -> Result<(), DbError> {
+	c.prepare_cached(
+		"UPDATE playback_state SET text_channel_id = ?2, updated_at = ?3 WHERE guild_id = ?1",
+	)?
+	.execute(params![
+		guild.get() as i64,
+		channel.get() as i64,
+		now_secs()
+	])?;
+	Ok(())
+}
+
 /// そのギルドの再生状態を削除する。無ければ何もしない。
 ///
 /// # エラー

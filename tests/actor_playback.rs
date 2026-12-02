@@ -362,6 +362,50 @@ async fn track_end_with_empty_queue_leaves_and_clears_state() {
 	assert!(env.queue_ids().is_empty());
 }
 
+/// 再生中に別のテキストチャンネルで `?p` を受けたら、以後の通知 (再生の終了など) をそのチャンネルへ送り、
+/// `playback_state` の通知先も替えること。
+#[tokio::test]
+async fn play_from_another_text_channel_moves_notifications() {
+	let env = Env::new();
+	let (a, b) = (vid('a'), vid('b'));
+	env.set_videos(&[&a, &b]);
+	let other = ChannelId::new(text().get() + 1);
+
+	env.play(&watch_url(&a));
+	wait_until("再生の開始", || env.has_notice("play.now_playing")).await;
+	let mut message = play_message(&watch_url(&b), Some(voice()));
+	if let GuildMessage::Command { context, .. } = &mut message {
+		context.text_channel = other;
+	}
+	env.handle().try_send(message).unwrap();
+	wait_until("追加の通知", || env.has_notice("play.queued")).await;
+	env.barrier().await;
+	assert_eq!(env.playback()[0].text_channel_id, other);
+
+	end_track(&env, &a).await;
+	wait_until("2 曲目の再生", || {
+		env.count_notice("play.now_playing") == 2
+	})
+	.await;
+	end_track(&env, &b).await;
+	wait_until("再生の終了の通知", || {
+		env.has_notice("play.completed")
+	})
+	.await;
+	env.barrier().await;
+
+	let channel_of = |key: &str| {
+		env.notices()
+			.into_iter()
+			.filter(|(_, notice)| notice.key == key)
+			.map(|(channel, _)| channel)
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(channel_of("play.queued"), vec![other]);
+	assert_eq!(channel_of("play.now_playing"), vec![text(), other]);
+	assert_eq!(channel_of("play.completed"), vec![other]);
+}
+
 /// 最後の曲を再生し終えると、退出の後に再生の終了を 1 回だけ通知すること。
 #[tokio::test]
 async fn last_track_end_notifies_completed() {

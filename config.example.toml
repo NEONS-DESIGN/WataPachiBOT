@@ -8,6 +8,7 @@ log_level = "info"
 log_retention_days = 30
 activity_name = "{prefix}help"  # Bot のステータスに出す名前。{prefix} は接頭辞に置き換える
 activity_type = "listening"     # ステータスの種類。playing / listening / watching / competing
+priority_class = "high"         # Bot のプロセスの CPU の優先度。normal / above_normal / high (音声の混合と送信を先にする)
 
 [paths]
 database = "data/bot.db"
@@ -46,6 +47,7 @@ rate_limit_backoff_max_secs = 60
 cookies_browser = "firefox"   # 空欄で Cookie を使わない
 youtube_premium = "auto"      # yes / no / auto
 user_agent = ""
+priority_class = "above_normal"  # ワーカー・PipeInput の yt-dlp・常駐の Deno の CPU の優先度。normal / above_normal / high
 
 [update]
 time = "04:00"                # 空欄で更新しない
