@@ -1786,3 +1786,211 @@ async fn niconico_paid_track_is_skipped() {
 	assert!(!env.has_notice("error.track_skipped"));
 	assert!(!env.has_notice("error.fetch_stopped"));
 }
+
+/// 利用者向けのエラーの通知のキーを順に返す (目印の `error.not_in_voice` を除く)。
+fn error_keys(env: &Env) -> Vec<&'static str> {
+	env.notice_keys()
+		.into_iter()
+		.filter(|key| key.starts_with("error.") && *key != "error.not_in_voice")
+		.collect()
+}
+
+/// 解決の処理が panic すると、結果が `Unavailable` のときと同じく扱い (やり直しを使い切ったら
+/// `error.track_skipped` で飛ばす)、アクターは止まらずに次の曲と次のコマンドへ進むこと。
+///
+/// - 2 曲目は先読み (`Prefetch`) と再生の直前の解決 (`Resolve`) の両方で panic させる
+/// - やり直しの待ちを挟まずに飛ばしまで進めるため、やり直しの回数は 0 にする
+/// - 同じ流れを、解決が `Unavailable` を返す場合と比べる
+#[tokio::test]
+async fn resolver_panic_is_treated_as_unavailable() {
+	/// 2 曲目が panic するときと、`Unavailable` を返すときの流れ。
+	#[derive(Debug, Clone, Copy)]
+	enum Case {
+		Panic,
+		Unavailable,
+	}
+	let mut outcomes = Vec::new();
+	for case in [Case::Panic, Case::Unavailable] {
+		let env = Env::with_config(|c| c.worker.max_retries = 0);
+		let (a, b, c) = (vid('a'), vid('b'), vid('c'));
+		env.set_playlist(&[&a, &b, &c]);
+		match case {
+			Case::Panic => {
+				env.resolver.panic_next(&b);
+				env.resolver.panic_next(&b);
+			}
+			Case::Unavailable => env.resolver.set_result(&b, Err(ResolveError::Unavailable)),
+		}
+
+		env.play(PLAYLIST_URL);
+		wait_until("1 曲目の再生", || started(&env.audio, &a)).await;
+		wait_until("2 曲目の先読み", || {
+			env.resolver
+				.resolve_calls()
+				.contains(&(b.clone(), Priority::Prefetch))
+		})
+		.await;
+		env.barrier().await;
+		end_track(&env, &a).await;
+		wait_until("3 曲目の再生", || started(&env.audio, &c)).await;
+		env.barrier().await;
+
+		assert_eq!(
+			titles_of(&env, "error.track_skipped"),
+			vec![title(&b)],
+			"{case:?}"
+		);
+		assert!(!started(&env.audio, &b), "{case:?}");
+		let b_calls: Vec<Priority> = env
+			.resolver
+			.resolve_calls()
+			.into_iter()
+			.filter(|(id, _)| *id == b)
+			.map(|(_, priority)| priority)
+			.collect();
+		assert_eq!(
+			b_calls,
+			vec![Priority::Prefetch, Priority::Interactive],
+			"{case:?}"
+		);
+		assert!(!disconnected(&env.audio), "{case:?}");
+
+		// アクターは止まらず、次のコマンドに応える
+		env.send(GuildCommand::Pause);
+		wait_until("一時停止の通知", || env.has_notice("control.paused")).await;
+		outcomes.push(error_keys(&env));
+	}
+	assert_eq!(outcomes[0], outcomes[1], "panic と Unavailable で同じ通知");
+}
+
+/// 接続の処理が panic すると、接続の失敗と同じく `error.connect_failed` を知らせ、キューと再生状態を消して
+/// 退出すること。アクターは止まらず、次の `?p` で接続し直して再生する。
+#[tokio::test]
+async fn connect_panic_reports_connect_failed() {
+	let env = Env::new();
+	let (a, b) = (vid('a'), vid('b'));
+	env.set_playlist(&[&a, &b]);
+	env.audio.panic_next_connect();
+
+	env.play(PLAYLIST_URL);
+	wait_until("接続の失敗の通知", || {
+		env.has_notice("error.connect_failed")
+	})
+	.await;
+	env.barrier().await;
+
+	assert_eq!(env.count_notice("error.connect_failed"), 1);
+	assert!(env.queue_ids().is_empty());
+	assert!(env.playback().is_empty());
+	assert!(plays(&env.audio).is_empty());
+	assert_eq!(connects(&env.audio), 1);
+
+	let c = vid('c');
+	env.set_videos(&[&c]);
+	env.play(&watch_url(&c));
+	wait_until("次の ?p の再生", || started(&env.audio, &c)).await;
+	assert_eq!(connects(&env.audio), 2);
+}
+
+/// `play` が時間切れ以外の理由で失敗すると、回復の再接続はせず、曲に固有でない飛ばしとして
+/// `error.track_skipped` を知らせて次の曲を再生すること。
+#[tokio::test]
+async fn play_failure_other_than_timeout_skips() {
+	let env = Env::new();
+	let (a, b) = (vid('a'), vid('b'));
+	env.set_playlist(&[&a, &b]);
+	env.audio
+		.fail_next(AudioOp::Play, AudioError::Failed("test".to_string()));
+
+	env.play(PLAYLIST_URL);
+	wait_until("2 曲目の再生", || started(&env.audio, &b)).await;
+	env.barrier().await;
+
+	assert_eq!(titles_of(&env, "error.track_skipped"), vec![title(&a)]);
+	let played: Vec<TrackKey> = plays(&env.audio).into_iter().map(|r| r.key).collect();
+	assert_eq!(played, vec![a, b.clone()]);
+	assert_eq!(titles_of(&env, "play.now_playing"), vec![title(&b)]);
+	// 時間切れと違い、セッションは壊れていないとみなす
+	assert_eq!(connects(&env.audio), 1);
+	assert!(!disconnected(&env.audio));
+	assert!(!env.has_notice("error.fetch_stopped"));
+	assert_eq!(env.playback()[0].item.key, b);
+	assert!(env.queue_ids().is_empty());
+}
+
+/// `playback_state` の削除を失敗させる (今の曲をキューへ戻す書き込みの失敗の再現)。
+/// - 書き込みは 1 回分の取り消しの単位で行うため、同じ書き込みのキューへ戻す変更も取り消される
+async fn fail_playback_delete(env: &Env) {
+	env.write(|c| {
+		c.execute_batch(
+			"CREATE TRIGGER fail_playback_delete BEFORE DELETE ON playback_state
+			 BEGIN SELECT RAISE(ABORT, 'test'); END;",
+		)?;
+		Ok(())
+	})
+	.await;
+}
+
+/// 取得の不調で再生を止めるとき、今の曲をキューへ戻す書き込みに失敗したら、`error.fetch_stopped` の
+/// 代わりに `error.save_failed` を 1 回だけ知らせること (退出は済ませる)。
+///
+/// - 1 回の取得の不調で止めるため、やり直しの回数を 0、連続の上限を 1 にする
+#[tokio::test]
+async fn save_failure_on_fetch_stop_reports_save_failed() {
+	let env = Env::with_config(|c| {
+		c.worker.max_retries = 0;
+		c.playback.skip_streak_limit = 1;
+	});
+	let (a, b) = (vid('a'), vid('b'));
+	env.set_playlist(&[&a, &b]);
+	env.resolver.set_result(&a, Err(ResolveError::Unavailable));
+	fail_playback_delete(&env).await;
+
+	env.play(PLAYLIST_URL);
+	wait_until("保存の失敗の通知", || {
+		env.has_notice("error.save_failed")
+	})
+	.await;
+	env.barrier().await;
+
+	assert_eq!(error_keys(&env), vec!["error.save_failed"]);
+	let channel = env
+		.notices()
+		.into_iter()
+		.find(|(_, n)| n.key == "error.save_failed")
+		.map(|(channel, _)| channel);
+	assert_eq!(channel, Some(text()));
+	assert!(disconnected(&env.audio));
+	assert!(plays(&env.audio).is_empty());
+	assert_eq!(env.resolver.resolve_count(&b), 0, "次の曲へ進まない");
+	// 書き込みごと取り消されるため、今の曲はキューへ戻らず、再生状態に残る
+	assert_eq!(env.queue_ids(), vec![b]);
+	let states = env.playback();
+	assert_eq!(states.len(), 1);
+	assert_eq!(states[0].item.key, a);
+}
+
+/// 回復の再接続に失敗したとき、今の曲をキューへ戻す書き込みに失敗したら、`error.rejoin_failed` の
+/// 代わりに `error.save_failed` を知らせること。
+#[tokio::test]
+async fn save_failure_on_rejoin_failure_reports_save_failed() {
+	let env = Env::new();
+	let (a, b) = (vid('a'), vid('b'));
+	env.set_playlist(&[&a, &b]);
+	env.play(PLAYLIST_URL);
+	wait_until("1 曲目の再生", || started(&env.audio, &a)).await;
+	env.barrier().await;
+	fail_playback_delete(&env).await;
+
+	env.audio
+		.fail_next(AudioOp::Connect, AudioError::Failed("test".to_string()));
+	lose_connection(&env).await;
+	wait_until("保存の失敗の通知", || {
+		env.has_notice("error.save_failed")
+	})
+	.await;
+	env.barrier().await;
+
+	assert_eq!(error_keys(&env), vec!["error.save_failed"]);
+	assert_eq!(connects(&env.audio), 2);
+}

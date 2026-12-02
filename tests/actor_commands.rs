@@ -1793,3 +1793,71 @@ async fn niconico_disabled_rejects_query() {
 	assert_eq!(env.resolver.playlist_calls().len(), 1);
 	assert!(!env.has_notice("error.lookup_failed"));
 }
+
+/// `?move` の移動が音声の呼び出しで失敗したら `error.audio_failed` を知らせ、宛先を変えず再生も止めないこと。
+/// 次の `?move` はやり直せる。
+#[tokio::test]
+async fn move_failure_reports_audio_failed() {
+	let env = Env::new();
+	let a = vid('a');
+	play_one(&env, &a).await;
+	env.audio
+		.fail_next(AudioOp::MoveTo, AudioError::Failed("test".to_string()));
+
+	env.send_from(GuildCommand::Move, Some(other_voice()));
+	wait_until("音声の失敗の通知", || {
+		env.has_notice("error.audio_failed")
+	})
+	.await;
+	env.barrier().await;
+
+	assert!(env
+		.audio
+		.calls()
+		.contains(&AudioCall::MoveTo(other_voice())));
+	assert!(!env.has_notice("control.moved"));
+	assert_eq!(env.playback()[0].voice_channel_id, voice());
+	assert_eq!(stops(&env.audio), 0);
+	assert!(!disconnected(&env.audio));
+
+	env.send_from(GuildCommand::Move, Some(other_voice()));
+	wait_until("移動の通知", || env.has_notice("control.moved")).await;
+	wait_until("移動先の保存", || {
+		env.playback()[0].voice_channel_id == other_voice()
+	})
+	.await;
+}
+
+/// `?resume` の再開が音声の呼び出しで失敗したら `error.audio_failed` を知らせ、一時停止のままにすること。
+/// 次の `?resume` はやり直せる。
+#[tokio::test]
+async fn resume_failure_reports_audio_failed() {
+	let env = Env::new();
+	let a = vid('a');
+	play_one(&env, &a).await;
+	env.send(GuildCommand::Pause);
+	wait_until("一時停止の保存", || env.playback()[0].paused).await;
+	env.audio
+		.fail_next(AudioOp::Resume, AudioError::Failed("test".to_string()));
+
+	env.send(GuildCommand::Resume);
+	wait_until("音声の失敗の通知", || {
+		env.has_notice("error.audio_failed")
+	})
+	.await;
+	env.barrier().await;
+
+	assert!(!env.has_notice("control.resumed"));
+	assert!(env.playback()[0].paused);
+	// 状態は一時停止のまま
+	env.send(GuildCommand::Pause);
+	wait_until("一時停止中の通知", || {
+		env.has_notice("error.already_paused")
+	})
+	.await;
+	assert!(!disconnected(&env.audio));
+
+	env.send(GuildCommand::Resume);
+	wait_until("再開の通知", || env.has_notice("control.resumed")).await;
+	assert_eq!(count_calls(&env.audio, |c| *c == AudioCall::Resume), 2);
+}

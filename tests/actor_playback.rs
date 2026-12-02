@@ -1792,3 +1792,47 @@ async fn niconico_refresh_without_index_on_pipe() {
 	);
 	assert!(plays(&env.audio)[3].use_pipe, "回復の後も PipeInput で流す");
 }
+
+/// 準備済みの曲を始められなければ、その曲をバックエンドから捨て、先読みで解決したストリームで
+/// 同じ曲を作り直して再生すること (曲は飛ばさない)。
+#[tokio::test]
+async fn preloaded_start_failure_replays_the_track() {
+	let env = Env::new();
+	let (a, b) = (vid('a'), vid('b'));
+	env.set_playlist(&[&a, &b]);
+
+	env.play(PLAYLIST_URL);
+	wait_until("次の曲の準備", || !preloads(&env.audio).is_empty()).await;
+	env.barrier().await;
+	let track_b = track_for(&env.audio, &b).unwrap();
+	env.audio.fail_next(
+		AudioOp::StartPreloaded,
+		AudioError::Failed("test".to_string()),
+	);
+
+	end_track(&env, &a).await;
+	wait_until("2 曲目の通知", || {
+		env.count_notice("play.now_playing") == 2
+	})
+	.await;
+	env.barrier().await;
+
+	// 始められなかった準備済みの曲を捨ててから、作り直す
+	let calls = env.audio.calls();
+	let index_of = |call: &AudioCall| calls.iter().position(|c| c == call);
+	let start = index_of(&AudioCall::StartPreloaded(track_b)).unwrap();
+	let dropped = index_of(&AudioCall::DropPreloaded(track_b)).unwrap();
+	let replayed = index_of(&AudioCall::Play(expected_request(&env, &b))).unwrap();
+	assert!(start < dropped && dropped < replayed, "{calls:?}");
+	assert_eq!(
+		plays(&env.audio),
+		vec![expected_request(&env, &a), expected_request(&env, &b)]
+	);
+	assert_eq!(env.resolver.resolve_count(&b), 1, "解決し直さない");
+	assert!(!env.has_notice("error.track_skipped"));
+	assert_eq!(
+		env.notice_args("play.now_playing"),
+		Some(vec![("title", title(&b))])
+	);
+	assert_eq!(env.playback()[0].item.key, b);
+}

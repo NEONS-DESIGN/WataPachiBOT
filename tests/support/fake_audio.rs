@@ -69,6 +69,8 @@ struct State {
 	health_step: Option<VoiceHealth>,
 	/// `health` が最後に返した値 (累計)。
 	health_total: VoiceHealth,
+	/// `connect` が結果を返さずに panic する残りの回数。
+	connect_panics: usize,
 }
 
 impl State {
@@ -119,6 +121,7 @@ pub const HEALTHY_FRAMES_PER_SAMPLE: u64 = 50;
 ///   `set_health_step` で 1 回ごとの増え方を変えられる (全て 0 なら送信なし)
 /// - `hold_connect` の後の `connect` は、呼び出しを記録してから `release_connect` まで完了しない。
 ///   `fail_next` の失敗は解放の後に判定する
+/// - `panic_next_connect` の後の `connect` は、呼び出しを記録して保留を待ってから panic する
 ///
 /// 呼び出し方:
 /// ```ignore
@@ -146,6 +149,21 @@ impl FakeAudio {
 	pub fn fail_next(&self, op: AudioOp, error: AudioError) {
 		if let Ok(mut s) = self.state.lock() {
 			s.failures.insert(op, error);
+		}
+	}
+
+	/// 次の `connect` を、結果を返さずに panic させる (接続の処理の異常終了の再現)。
+	///
+	/// - 呼ぶたびに回数を 1 つ足す。`fail_next` より先に判定する
+	/// - セッションの操作はアクターの中で直接呼ばれ、panic がアクターごと止めるため、`connect` だけを対象にする
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// audio.panic_next_connect();
+	/// ```
+	pub fn panic_next_connect(&self) {
+		if let Ok(mut s) = self.state.lock() {
+			s.connect_panics += 1;
 		}
 	}
 
@@ -230,6 +248,16 @@ impl AudioBackend for FakeAudio {
 		if let Some(rx) = hold.as_mut() {
 			// 送信側が先に消えても (解放済み)、値は残るので待ちは解ける
 			let _ = rx.wait_for(|released| *released).await;
+		}
+		let panics = {
+			let mut s = self.state.lock().map_err(|_| poisoned())?;
+			let panics = s.connect_panics > 0;
+			s.connect_panics = s.connect_panics.saturating_sub(1);
+			panics
+		};
+		if panics {
+			// ロックを放してから panic する (状態を汚さない)
+			panic!("FakeAudio の panic_next_connect による異常終了");
 		}
 		{
 			let mut s = self.state.lock().map_err(|_| poisoned())?;

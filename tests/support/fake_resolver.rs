@@ -38,6 +38,8 @@ struct State {
 	short_links: HashMap<String, Result<Query, ResolveError>>,
 	/// `expand_short_link` の呼び出し (URL) を呼ばれた順に持つ。
 	short_link_calls: Vec<String>,
+	/// 動画 ID ごとに、`resolve` と `refresh` と `refresh_without_index` が結果を返さずに panic する残りの回数。
+	panics: HashMap<TrackKey, usize>,
 }
 
 /// 結果を指定できる偽の `Resolver`。`clone` したものは状態を共有する。
@@ -50,6 +52,8 @@ struct State {
 /// - `search` と `flat_playlist` は未指定なら `Unavailable` を返す
 /// - `flat_playlist` は本物のワーカーと同じく、要素を `limit` 件までに切り詰めて返す
 /// - `expand_short_link` は未指定なら `Unavailable` を返す
+/// - `panic_next` で指定した回数だけ、`resolve` と `refresh` と `refresh_without_index` が panic する
+///   (呼び出しは記録してから、保留の後に panic する)
 ///
 /// 呼び出し方:
 /// ```ignore
@@ -156,6 +160,22 @@ impl FakeResolver {
 			.unwrap_or_default()
 	}
 
+	/// 動画 ID の次の `resolve` (または `refresh`、`refresh_without_index`) を、結果を返さずに panic させる。
+	///
+	/// - 呼ぶたびに panic させる回数を 1 つ足す。尽きたら指定済みの結果に戻る
+	/// - ロックを放してから panic する (状態は汚さない)
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// resolver.panic_next(&id);
+	/// resolver.panic_next(&id); // 次の 2 回が panic する
+	/// ```
+	pub fn panic_next(&self, key: &TrackKey) {
+		if let Ok(mut s) = self.state.lock() {
+			*s.panics.entry(key.clone()).or_default() += 1;
+		}
+	}
+
 	/// 動画 ID の `resolve` を保留する。`release` まで完了しない。
 	pub fn hold(&self, key: &TrackKey) {
 		if let Ok(mut s) = self.state.lock() {
@@ -183,7 +203,22 @@ impl FakeResolver {
 	}
 
 	/// 指定済みの結果を返す。順に返す結果が残っていればそれを先に返す。未指定なら `NotFound`。
+	///
+	/// # Panics
+	/// `panic_next` の回数が残っていれば、1 つ減らしてから panic する (処理の異常終了の再現)。
 	fn lookup(&self, key: &TrackKey) -> ResolveResult {
+		let panics = self.state.lock().ok().is_some_and(|mut s| {
+			match s.panics.get_mut(key).filter(|left| **left > 0) {
+				Some(left) => {
+					*left -= 1;
+					true
+				}
+				None => false,
+			}
+		});
+		if panics {
+			panic!("FakeResolver の panic_next による異常終了: {}", key.0);
+		}
 		let found = self.state.lock().ok().and_then(|mut s| {
 			let queued = s.sequences.get_mut(key).and_then(|queue| queue.pop_front());
 			queued.or_else(|| s.results.get(key).cloned())
