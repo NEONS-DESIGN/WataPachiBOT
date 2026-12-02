@@ -314,14 +314,18 @@ async fn paused_resolve_waits_until_retry_at_without_counting() {
 	assert!(!env.has_notice("error.rate_limited_stopped"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn prefetch_while_paused_does_not_spin() {
+	/// 一時停止が明けるまでの時間。
+	const PAUSED_FOR: Duration = Duration::from_secs(60);
+	/// 一時停止の明けを越えて進める仮想時間 (1 秒ずつ進めて毎回譲る)。
+	const WATCH_STEPS: u64 = PAUSED_FOR.as_secs() + 1;
 	let env = Env::new();
 	let (a, b, c) = (vid('a'), vid('b'), vid('c'));
 	env.set_playlist(&[&a, &b, &c]);
 	let paused = || {
 		Err(ResolveError::Paused {
-			retry_at: tokio::time::Instant::now() + Duration::from_secs(60),
+			retry_at: tokio::time::Instant::now() + PAUSED_FOR,
 		})
 	};
 	// 先読みの 1 回目だけ Paused を返し、その後の解決は成功する
@@ -337,9 +341,15 @@ async fn prefetch_while_paused_does_not_spin() {
 
 	env.play(PLAYLIST_URL);
 	wait_until("2 曲の先読み", || prefetches(&env) == 2).await;
-	// 失敗として記録し、取り直さない
-	tokio::time::sleep(Duration::from_secs(1)).await;
 	env.barrier().await;
+	let resolves = env.resolver.resolve_calls().len();
+	// 失敗として記録し、一時停止が明けた後も取り直さない (解決の呼び出しが増えない)
+	for _ in 0..WATCH_STEPS {
+		tokio::time::advance(Duration::from_secs(1)).await;
+		settle().await;
+	}
+	env.barrier().await;
+	assert_eq!(env.resolver.resolve_calls().len(), resolves, "空回りした");
 	assert_eq!(prefetches(&env), 2);
 	assert!(preloads(&env.audio).is_empty());
 

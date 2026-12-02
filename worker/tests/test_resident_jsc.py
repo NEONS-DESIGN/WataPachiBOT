@@ -127,6 +127,10 @@ SLOW_DENO = [sys.executable, "-c", (
 )]
 
 
+# 時間の判定どうしの間に取る余裕の秒数 (子プロセスの起動やスレッドの切り替えの揺れを吸収する)
+TIMING_MARGIN_SECONDS = 0.5
+
+
 def solve(delay: float) -> dict[str, Any]:
 	"""Args: delay は SLOW_DENO が答えるまでの秒数。Returns: solve の要求"""
 	return {"type": "solve", "requests": [], "delay": delay}
@@ -256,17 +260,19 @@ def test_answered_round_trip_does_not_kill_the_deno_later(monkeypatch):
 	server = resident_jsc._ResidentDeno()
 	env = dict(os.environ)
 	original_timeout = 2.0
+	budget = 0.8
 	try:
 		assert server.request(SLOW_DENO, env, "script", solve(0))["type"] == "result"
 		pid = server.pid
-		request_budget.begin(0.8)
+		request_budget.begin(budget)
 		try:
 			with pytest.raises(resident_jsc._BudgetExhaustedError):
 				server.request(SLOW_DENO, env, "script", solve(1.0), timeout=original_timeout)
 		finally:
 			request_budget.end()
-		# 1 秒後に答えた後、本来の上限 (2 秒) を十分に過ぎるまで次の要求を送らない
-		time.sleep(original_timeout + 1.0)
+		# 1 秒後に答えた後、本来の上限 (2 秒) を過ぎるまで次の要求を送らない
+		# 持ち時間切れは往復の始まりから budget 秒の後に出るため、そこからの残りに余裕を足して待つ
+		time.sleep(original_timeout - budget + TIMING_MARGIN_SECONDS)
 		assert server.pid == pid
 		assert server._failures == 0
 		# 次の要求は前の応答を読み捨て、同じ Deno で答えを受け取る
@@ -359,7 +365,8 @@ def test_unexpected_error_does_not_leave_the_watchdog(monkeypatch):
 		pid = server.pid
 		with pytest.raises(TypeError):
 			server.request(SLOW_DENO, env, "script", {"type": "solve", "bad": object()}, timeout=original_timeout)
-		time.sleep(original_timeout + 1.0)
+		# 監視が残っていれば発火する本来の上限を過ぎるまで待つ
+		time.sleep(original_timeout + TIMING_MARGIN_SECONDS)
 		assert server.pid == pid
 		assert server.request(SLOW_DENO, env, "script", solve(0))["type"] == "result"
 	finally:

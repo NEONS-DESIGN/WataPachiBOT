@@ -2,6 +2,8 @@
 //!
 //! - 窓の判定 (`due_window`) と時刻の読み取り (`parse_time`) は純粋な関数として確かめる
 //! - タスクの試験は時計を固定し、環境の作成と入れ替えを偽物に置き換える
+//! - 猶予や待ちの長さを確かめる試験は tokio の時間を止め、`advance` で仮想時間を進める。
+//!   DB の書き込みは実時間の別スレッドで動くため、その終わりは `wait_until` (仮想時間を進めない) で待つ
 //! - 一時停止中のプールは tests/fixtures/fake_worker.py に `limited` を投げて作る
 
 #[path = "support/python.rs"]
@@ -9,7 +11,7 @@ mod python;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,8 +33,18 @@ use watapachi_bot::update::procedure::{EnvTools, UpdateError, Updater, WorkerSwi
 
 /// 停止の合図から JoinHandle が終わるまでの上限。
 const STOP_LIMIT: Duration = Duration::from_secs(1);
-/// 待ち合わせの上限。
+/// 待ち合わせの上限 (実時間)。
 const WAIT_LIMIT: Duration = Duration::from_secs(30);
+/// 待ち合わせで条件を見直す間隔 (実時間)。
+const POLL: Duration = Duration::from_millis(1);
+/// 他のタスクへ譲る回数。
+const YIELDS: u32 = 16;
+/// 停止の合図の後、入れ替えの途中のタスクが戻らないことを確かめるまでに進める仮想時間。
+const SWITCH_WAIT: Duration = Duration::from_millis(300);
+/// 期限の直前を表す仮想時間の差。
+const JUST_BEFORE: Duration = Duration::from_millis(1);
+/// 起動の掃除と、毎日のループの 1 回目の判定を済ませたときの時計の読み取りの回数。
+const FIRST_CHECK: usize = 2;
 /// 一時停止のプールで、更新を飛ばしたと判断するまでに待つ時間。
 const SETTLE: Duration = Duration::from_millis(500);
 /// 時計を固定する時刻 (update.time と同じ 04:00)。
@@ -66,34 +78,35 @@ fn day(d: i8) -> Date {
 	jiff::civil::date(2026, 11, d)
 }
 
+/// 今の日時・update.time・前回の実行日の組ごとの、実行する窓の日付。
+/// - 窓は update.time から 30 分 (終わりを含まない)。同じ窓では 1 回だけ実行する
+/// - 日付をまたぐ窓は、窓の始まりの日付で数える
 #[test]
-fn due_inside_window_once() {
-	assert_eq!(due_window(dt(18, 4, 0), at(4, 0), None), Some(day(18)));
-	assert_eq!(due_window(dt(18, 4, 10), at(4, 0), Some(day(18))), None);
-	assert_eq!(
-		due_window(dt(19, 4, 5), at(4, 0), Some(day(18))),
-		Some(day(19))
-	);
-}
-
-#[test]
-fn not_due_outside_window() {
-	assert_eq!(due_window(dt(18, 3, 59), at(4, 0), None), None);
-	// 窓は 30 分 (終わりを含まない)
-	assert_eq!(due_window(dt(18, 4, 30), at(4, 0), None), None);
-	assert_eq!(due_window(dt(18, 4, 29), at(4, 0), None), Some(day(18)));
-	// 昼間の起動では実行しない
-	assert_eq!(due_window(dt(18, 13, 0), at(4, 0), None), None);
-	// 04:31 の起動 (窓を過ぎた) でも実行しない
-	assert_eq!(due_window(dt(18, 4, 31), at(4, 0), None), None);
-}
-
-#[test]
-fn window_crossing_midnight() {
-	assert_eq!(due_window(dt(19, 0, 10), at(23, 50), None), Some(day(18)));
-	assert_eq!(due_window(dt(19, 0, 10), at(23, 50), Some(day(18))), None);
-	assert_eq!(due_window(dt(18, 23, 55), at(23, 50), None), Some(day(18)));
-	assert_eq!(due_window(dt(19, 0, 20), at(23, 50), None), None);
+fn due_window_table() {
+	let cases = [
+		// 窓の中で 1 回だけ
+		(dt(18, 4, 0), at(4, 0), None, Some(day(18))),
+		(dt(18, 4, 10), at(4, 0), Some(day(18)), None),
+		(dt(19, 4, 5), at(4, 0), Some(day(18)), Some(day(19))),
+		// 窓の外 (直前、終わり、昼間、窓を過ぎた起動)
+		(dt(18, 3, 59), at(4, 0), None, None),
+		(dt(18, 4, 30), at(4, 0), None, None),
+		(dt(18, 4, 29), at(4, 0), None, Some(day(18))),
+		(dt(18, 13, 0), at(4, 0), None, None),
+		(dt(18, 4, 31), at(4, 0), None, None),
+		// 日付をまたぐ窓
+		(dt(19, 0, 10), at(23, 50), None, Some(day(18))),
+		(dt(19, 0, 10), at(23, 50), Some(day(18)), None),
+		(dt(18, 23, 55), at(23, 50), None, Some(day(18))),
+		(dt(19, 0, 20), at(23, 50), None, None),
+	];
+	for (now, update_at, last_run, expected) in cases {
+		assert_eq!(
+			due_window(now, update_at, last_run),
+			expected,
+			"{now} {update_at} {last_run:?}"
+		);
+	}
 }
 
 #[test]
@@ -321,12 +334,66 @@ fn old_record(store: &EnvStore) -> EnvRecord {
 	}
 }
 
-/// 条件が真になるまで待つ。上限を超えたら失敗にする。
+/// 条件が真になるまで実時間で待つ。上限を超えたら失敗にする。
+///
+/// - 待つ間はランタイムのスレッドを止めるので、時間を止めた試験でも仮想時間は進まない
+/// - 見直しの前に他のタスクへ譲り、Scheduler とプールを進める
+/// - 呼び方: `wait_until("create の呼び出し", || fixture.calls().contains(&"create".to_owned())).await;`
 async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
-	let started = tokio::time::Instant::now();
+	let started = std::time::Instant::now();
 	while !condition() {
 		assert!(started.elapsed() < WAIT_LIMIT, "{what} を待ちきれません");
-		tokio::time::sleep(Duration::from_millis(20)).await;
+		settle().await;
+		std::thread::sleep(POLL);
+	}
+}
+
+/// 他のタスクへ何度か譲る。tokio のタイマーは使わない。
+///
+/// - 呼び方: `settle().await;`
+async fn settle() {
+	for _ in 0..YIELDS {
+		tokio::task::yield_now().await;
+	}
+}
+
+/// 試験の時計。時刻を差し替えられ、読まれた回数を数える。
+///
+/// - Scheduler は掃除の始めと、毎日のループの判定ごとに 1 回ずつ時計を読む。
+///   読まれた回数で、Scheduler がどこまで進んだかを実時間の眠りなしで知る
+/// - 呼び方: `let clock = ProbeClock::new(FIXED_NOW); clock.install(&mut deps);`
+#[derive(Clone)]
+struct ProbeClock {
+	now: Arc<Mutex<jiff::ZonedDateTime>>,
+	reads: Arc<AtomicUsize>,
+}
+
+impl ProbeClock {
+	/// `now` (jiff の形の日時) を指す時計を作る。
+	fn new(now: &str) -> Self {
+		Self {
+			now: Arc::new(Mutex::new(now.parse().unwrap())),
+			reads: Arc::new(AtomicUsize::new(0)),
+		}
+	}
+
+	/// Scheduler の依存の時計をこの時計に替える。
+	fn install(&self, deps: &mut SchedulerDeps) {
+		let clock = self.clone();
+		deps.clock = Arc::new(move || {
+			clock.reads.fetch_add(1, Ordering::SeqCst);
+			clock.now.lock().unwrap().clone()
+		});
+	}
+
+	/// 指す時刻を `now` に替える。
+	fn set(&self, now: &str) {
+		*self.now.lock().unwrap() = now.parse().unwrap();
+	}
+
+	/// これまでに読まれた回数。
+	fn reads(&self) -> usize {
+		self.reads.load(Ordering::SeqCst)
 	}
 }
 
@@ -381,7 +448,7 @@ async fn stop_during_update_ends_promptly() {
 	fixture.close().await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn stop_during_switch_waits_for_it() {
 	let fixture = Fixture::new();
 	let switch = Arc::new(FakeSwitch {
@@ -397,7 +464,8 @@ async fn stop_during_switch_waits_for_it() {
 	.await;
 
 	stop.send(true).unwrap();
-	tokio::time::sleep(Duration::from_millis(300)).await;
+	tokio::time::advance(SWITCH_WAIT).await;
+	settle().await;
 	assert!(!task.is_finished(), "入れ替えの途中では捨てずに待つ");
 
 	// プールの終了で入れ替えが Stopped を返したのと同じ状況にする
@@ -509,18 +577,28 @@ async fn insert_expired_search(fixture: &Fixture) {
 		.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn update_waits_for_startup_hold() {
 	let fixture = Fixture::new();
 	let switch = Arc::new(FakeSwitch::default());
 	let mut deps = fixture.deps(FIXED_NOW, Some(at(4, 0)), None, Arc::clone(&switch));
 	deps.startup_hold = TEST_HOLD;
+	let clock = ProbeClock::new(FIXED_NOW);
+	clock.install(&mut deps);
 	let (stop, stop_rx) = watch::channel(false);
 	let started = tokio::time::Instant::now();
 	let task = scheduler::spawn(deps, stop_rx);
-	tokio::time::sleep(TEST_HOLD / 2).await;
+	wait_until("猶予の中の 1 回目の判定", || {
+		clock.reads() >= FIRST_CHECK
+	})
+	.await;
+	// 猶予の終わりの直前まで進めても、毎日の処理 (掃除で時計を読む) を始めない
+	tokio::time::advance(TEST_HOLD - JUST_BEFORE).await;
+	settle().await;
+	assert_eq!(clock.reads(), FIRST_CHECK, "猶予の間は窓の中でも始めない");
 	assert!(fixture.calls().is_empty(), "猶予の間は窓の中でも更新しない");
 
+	tokio::time::advance(JUST_BEFORE).await;
 	wait_until("猶予の後の更新", || {
 		fixture.calls().contains(&"create".to_owned())
 	})
@@ -531,23 +609,29 @@ async fn update_waits_for_startup_hold() {
 	fixture.close().await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn window_passed_during_startup_hold_is_skipped() {
 	let fixture = Fixture::new();
 	let switch = Arc::new(FakeSwitch::default());
 	let mut deps = fixture.deps(WINDOW_END_NOW, Some(at(4, 0)), None, Arc::clone(&switch));
 	deps.startup_hold = TEST_HOLD;
-	let now: Arc<Mutex<jiff::ZonedDateTime>> =
-		Arc::new(Mutex::new(WINDOW_END_NOW.parse().unwrap()));
-	let clock = Arc::clone(&now);
-	deps.clock = Arc::new(move || clock.lock().unwrap().clone());
+	let clock = ProbeClock::new(WINDOW_END_NOW);
+	clock.install(&mut deps);
 	let (stop, stop_rx) = watch::channel(false);
 	let task = scheduler::spawn(deps, stop_rx);
-	tokio::time::sleep(TEST_HOLD / 2).await;
+	wait_until("猶予の中の 1 回目の判定", || {
+		clock.reads() >= FIRST_CHECK
+	})
+	.await;
+	tokio::time::advance(TEST_HOLD / 2).await;
 	// 猶予の間に窓を過ぎる
-	*now.lock().unwrap() = AFTER_WINDOW_NOW.parse().unwrap();
-	tokio::time::sleep(TEST_HOLD + SETTLE).await;
+	clock.set(AFTER_WINDOW_NOW);
+	tokio::time::advance(TEST_HOLD - TEST_HOLD / 2).await;
+	wait_until("猶予の後の判定", || clock.reads() > FIRST_CHECK).await;
+	settle().await;
 
+	// 毎日の処理を始めていれば、同じ判定の続きで掃除が時計を読む
+	assert_eq!(clock.reads(), FIRST_CHECK + 1, "窓を過ぎたら掃除も始めない");
 	assert!(fixture.calls().is_empty(), "窓を過ぎたら翌日に回す");
 	assert!(!switch.entered.load(Ordering::SeqCst));
 	stop_and_join(&stop, task).await;

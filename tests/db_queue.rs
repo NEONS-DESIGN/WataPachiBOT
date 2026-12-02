@@ -1,8 +1,6 @@
 //! キューと再生状態の操作の統合テスト。
 //! - 実 DB ではなくメモリ上の接続に移行 SQL を流して使う（関数は Connection 上で動くため）
 
-use std::time::Instant;
-
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 use rusqlite::Connection;
@@ -225,24 +223,25 @@ fn shuffle_is_deterministic_with_seeded_rng() {
 	assert_ne!(ids(&a, guild(1)), names(0..30));
 }
 
+/// 5000 件のキューでも、追加・末尾のページ・並べ替えの件数と並びが崩れないこと。
+/// - 速さは試験では見ない (機械の負荷で揺れるため)
 #[test]
-fn operations_are_fast_with_5000_items() {
+fn operations_keep_count_and_order_with_5000_items() {
 	let c = conn();
 	let all = items(0..5000);
-	let t = Instant::now();
 	let r = queue::append(&c, guild(1), &all, 10_000).unwrap();
 	assert_eq!(r.added, 5000);
-	assert!(t.elapsed().as_millis() < 200, "append {:?}", t.elapsed());
 
-	let t = Instant::now();
 	let page = queue::list(&c, guild(1), 4990, 10).unwrap();
-	assert_eq!(page.len(), 10);
-	assert!(t.elapsed().as_millis() < 200, "list {:?}", t.elapsed());
+	let page: Vec<String> = page.into_iter().map(|q| q.item.key.0).collect();
+	assert_eq!(page, names(4990..5000));
 
-	let t = Instant::now();
 	queue::shuffle(&c, guild(1), &mut StdRng::seed_from_u64(3)).unwrap();
-	assert!(t.elapsed().as_millis() < 200, "shuffle {:?}", t.elapsed());
 	assert_eq!(queue::count(&c, guild(1)).unwrap(), 5000);
+	let mut shuffled = ids(&c, guild(1));
+	assert_ne!(shuffled, names(0..5000), "並べ替わっていない");
+	shuffled.sort();
+	assert_eq!(shuffled, names(0..5000), "並べ替えで曲が増減した");
 }
 
 #[test]

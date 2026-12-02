@@ -71,10 +71,18 @@ fn fixture_path() -> String {
 		.into_owned()
 }
 
-/// 転送をたどらない、ring の暗号プロバイダを入れたクライアント (本番の組み立てと同じ設定)。
-fn client() -> reqwest::Client {
+/// ring の暗号プロバイダを入れる。クライアントを作る前に呼ぶ。
+///
+/// - 試験ごとに別のプロセスで走らせる実行 (nextest) でも、最初のクライアントの前に入るようにする
+/// - 呼び方: `install_crypto_provider();`
+fn install_crypto_provider() {
 	// 別の試験が先に入れていれば Err が返るが、入っていることに変わりはない
 	let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+/// 転送をたどらない、ring の暗号プロバイダを入れたクライアント (本番の組み立てと同じ設定)。
+fn client() -> reqwest::Client {
+	install_crypto_provider();
 	reqwest::Client::builder()
 		.redirect(reqwest::redirect::Policy::none())
 		.build()
@@ -321,6 +329,8 @@ impl SoundCloudEnv {
 
 	/// `[soundcloud]` の設定を変えて作る。
 	async fn with(change: impl FnOnce(&mut SoundCloudConfig)) -> Self {
+		// 下の guarded_client は client() より先にクライアントを作る
+		install_crypto_provider();
 		let mut config = soundcloud_config();
 		change(&mut config);
 		let server = HlsServer::start_fixture(&fixture_path(), Some(SEGMENT_EXPIRES)).await;

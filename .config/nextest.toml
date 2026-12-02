@@ -1,0 +1,14 @@
+# cargo nextest の設定。
+# - default: 手元の実行。15 秒ごとに SLOW と出し、8 回 (2 分) で打ち切る
+# - ci: CI の実行。1 回だけやり直し、失敗しても最後まで走らせ、結果を JUnit の形で書き出す
+
+[profile.default]
+slow-timeout = { period = "15s", terminate-after = 8 }
+
+[profile.ci]
+retries = 1
+fail-fast = false
+slow-timeout = { period = "30s", terminate-after = 10 }
+
+[profile.ci.junit]
+path = "junit.xml"

@@ -629,11 +629,12 @@ async fn single_worker_retry_uses_the_restarted_worker() {
 #[tokio::test]
 async fn retry_uses_the_restarted_worker_while_the_other_is_busy() {
 	within(async {
+		// 再起動 (Python の起動) の数倍の長さにする。終わりを待つ割り当てなら、再試行はこの後になる
+		const BUSY: &str = "slow:5";
 		let fixture = Fixture::start(config(2, 0, 60)).await;
-		// 再起動 (Python の起動) より十分に長くする。終わりを待つ割り当てなら、再試行はこの後になる
-		let busy = fixture.spawn("slow:20", Priority::Prefetch);
+		let busy = fixture.spawn(BUSY, Priority::Prefetch);
 		wait_until("長い要求の受け付け", || {
-			fixture.received().iter().any(|url| url == "slow:20")
+			fixture.received().iter().any(|url| url == BUSY)
 		})
 		.await;
 		let marker = fixture.dir.path().join("marker");

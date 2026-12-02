@@ -9,13 +9,15 @@ mod range_server;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use songbird::input::{AsyncAdapterStream, Compose};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use songbird::input::{AsyncAdapterStream, AsyncMediaSource, Compose};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, ReadBuf};
 use watapachi_bot::audio::chunked::{
 	ChunkConfig, ChunkError, ChunkedRequest, ChunkedStream, UrlRefresher, EXPIRY_RECHECK_INTERVAL,
 };
@@ -587,13 +589,71 @@ async fn hung_server_times_out() {
 	assert_eq!(server.ranges().len(), 2);
 }
 
+/// 内側のストリームが終端 (0 バイト) を返した回数を数える包み。
+///
+/// - AsyncAdapterStream の非同期側が終端に達した (ReadZero を送る) ことを、実時間の眠りなしで知るために使う
+/// - 呼び方: `let ends = Arc::new(AtomicU32::new(0)); let probe = EndProbe { inner: stream, ends: Arc::clone(&ends) };`
+struct EndProbe {
+	inner: ChunkedStream,
+	ends: Arc<AtomicU32>,
+}
+
+impl AsyncRead for EndProbe {
+	/// 内側の読み取りをそのまま返す。空きのあるバッファに 1 バイトも入らずに終われば終端として数える。
+	fn poll_read(
+		mut self: Pin<&mut Self>,
+		cx: &mut Context<'_>,
+		buf: &mut ReadBuf<'_>,
+	) -> Poll<std::io::Result<()>> {
+		let before = buf.filled().len();
+		let wanted = buf.remaining() > 0;
+		let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
+		if matches!(polled, Poll::Ready(Ok(()))) && wanted && buf.filled().len() == before {
+			self.ends.fetch_add(1, Ordering::SeqCst);
+		}
+		polled
+	}
+}
+
+impl AsyncSeek for EndProbe {
+	/// 内側のシークの開始をそのまま返す。
+	fn start_seek(mut self: Pin<&mut Self>, position: SeekFrom) -> std::io::Result<()> {
+		Pin::new(&mut self.inner).start_seek(position)
+	}
+
+	/// 内側のシークの完了をそのまま返す。
+	fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<u64>> {
+		Pin::new(&mut self.inner).poll_complete(cx)
+	}
+}
+
+#[async_trait]
+impl AsyncMediaSource for EndProbe {
+	/// 内側と同じ。
+	fn is_seekable(&self) -> bool {
+		self.inner.is_seekable()
+	}
+
+	/// 内側と同じ。
+	async fn byte_len(&self) -> Option<u64> {
+		self.inner.byte_len().await
+	}
+}
+
 /// 終端まで読んだ後の後方シーク。AsyncAdapterStream 経由。
 ///
 /// - 読み手が受け取っていない古い ReadZero がシーク中に処理され、`finalised` が立ったまま残ると
 ///   シーク後の最初の読み取りが 0 バイト (終端) を返す
 /// - シーク先のチャンクが取得に時間のかかる状態にして、空のバッファを読む状況を作る
+/// - 非同期側が終端に達したことは `EndProbe` で確かめてからシークする
 #[test]
 fn backward_seek_after_reaching_end_through_adapter() {
+	/// 非同期側が終端に達するのを待つ上限。
+	const END_LIMIT: Duration = Duration::from_secs(5);
+	/// 終端に達したかを見直す間隔。
+	const END_POLL: Duration = Duration::from_millis(5);
+	/// 終端の読み取りから ReadZero を送り終えるまでの猶予。
+	const SEND_GRACE: Duration = Duration::from_millis(50);
 	let runtime = tokio::runtime::Builder::new_multi_thread()
 		.worker_threads(2)
 		.enable_all()
@@ -608,13 +668,23 @@ fn backward_seek_after_reaching_end_through_adapter() {
 		FakeRefresher::new(None),
 		config(1000),
 	);
-	let mut adapter = AsyncAdapterStream::new(Box::new(stream), 64 * 1024);
+	let ends = Arc::new(AtomicU32::new(0));
+	let probe = EndProbe {
+		inner: stream,
+		ends: Arc::clone(&ends),
+	};
+	let mut adapter = AsyncAdapterStream::new(Box::new(probe), 64 * 1024);
 
 	let mut first = vec![0u8; 3000];
 	adapter.read_exact(&mut first).unwrap();
 	assert_eq!(first, bytes);
 	// 非同期側が終端に達して ReadZero を送るのを待つ
-	std::thread::sleep(Duration::from_millis(500));
+	let began = Instant::now();
+	while ends.load(Ordering::SeqCst) == 0 {
+		assert!(began.elapsed() < END_LIMIT, "非同期側が終端に達していない");
+		std::thread::sleep(END_POLL);
+	}
+	std::thread::sleep(SEND_GRACE);
 
 	let position = adapter.seek(SeekFrom::Start(0)).unwrap();
 	assert_eq!(position, 0);
