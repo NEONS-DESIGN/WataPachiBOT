@@ -3,6 +3,7 @@
 //! - 不正な設定を読み込み時に拒否すること
 //! - メッセージの必須キー検査と置換
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use watapachi_bot::audio::limits::VoiceLimits;
@@ -13,7 +14,7 @@ use watapachi_bot::config::{
 	MAX_RESTORE_STAGGER_MS, MAX_SHUTDOWN_TIMEOUT_SECS, MAX_WORKER_COUNT,
 };
 use watapachi_bot::lang::Lang;
-use watapachi_bot::messages::{Messages, NoticeColor, NOTICE_KEYS};
+use watapachi_bot::messages::{Messages, NoticeColor, FIELD_KEYS, NOTICE_KEYS, TEXT_KEYS};
 
 /// リポジトリ直下のパスを返す。
 fn root(rel: &str) -> PathBuf {
@@ -1024,5 +1025,293 @@ fn hls_source_config_is_built_from_either_section() {
 			nc.max_segments
 		),
 		(4096, 16, 15, 2000)
+	);
+}
+
+/// TOML の値を `節.キー.項目` の形の葉の表へ平らにする。
+///
+/// - 入れ子の表は `.` で、配列は `[番号]` でつなぐ
+/// - 文字列でない葉は、TOML の表記の文字列にして入れる
+///
+/// # 引数
+/// - `prefix`: ここまでのキーの道筋
+/// - `value`: 平らにする値
+/// - `out`: 葉の道筋と値の表 (結果をここへ足す)
+///
+/// # 例
+/// `flatten_toml("", &toml::Value::Table(root), &mut leaves);`
+fn flatten_toml(prefix: &str, value: &toml::Value, out: &mut BTreeMap<String, String>) {
+	match value {
+		toml::Value::Table(table) => {
+			for (key, inner) in table {
+				let path = if prefix.is_empty() {
+					key.clone()
+				} else {
+					format!("{prefix}.{key}")
+				};
+				flatten_toml(&path, inner, out);
+			}
+		}
+		toml::Value::Array(items) => {
+			for (index, inner) in items.iter().enumerate() {
+				flatten_toml(&format!("{prefix}[{index}]"), inner, out);
+			}
+		}
+		toml::Value::String(text) => {
+			out.insert(prefix.to_owned(), text.clone());
+		}
+		other => {
+			out.insert(prefix.to_owned(), other.to_string());
+		}
+	}
+}
+
+/// 文面のファイルを読み、平らにした葉の表を返す。
+///
+/// # 引数
+/// - `lang_code`: `ja` か `en`
+///
+/// # 戻り値
+/// `節.キー.項目` から文字列への表 (並びはキー順)
+///
+/// # 例
+/// `let ja = flat_messages("ja");`
+fn flat_messages(lang_code: &str) -> BTreeMap<String, String> {
+	let text = std::fs::read_to_string(root(&format!("messages/{lang_code}.toml"))).unwrap();
+	let table: toml::Table = toml::from_str(&text).unwrap();
+	let mut out = BTreeMap::new();
+	flatten_toml("", &toml::Value::Table(table), &mut out);
+	out
+}
+
+/// 文字列から `{name}` (name は小文字と `_`) の名前の集合を取る。
+///
+/// # 引数
+/// - `text`: 差し込みを含む文面
+///
+/// # 戻り値
+/// 名前の集合 (重複は 1 つにまとまる)
+///
+/// # 例
+/// `assert_eq!(placeholders("{a}{b}{a}").len(), 2);`
+fn placeholders(text: &str) -> BTreeSet<String> {
+	let mut names = BTreeSet::new();
+	let mut rest = text;
+	while let Some(start) = rest.find('{') {
+		let after = &rest[start + 1..];
+		match after.find('}') {
+			Some(end) => {
+				let name = &after[..end];
+				if !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+					names.insert(name.to_owned());
+				}
+				rest = &after[end + 1..];
+			}
+			None => break,
+		}
+	}
+	names
+}
+
+#[test]
+fn messages_have_same_keys_in_both_languages() {
+	let ja: BTreeSet<String> = flat_messages("ja").into_keys().collect();
+	let en: BTreeSet<String> = flat_messages("en").into_keys().collect();
+	let only_ja: Vec<_> = ja.difference(&en).collect();
+	let only_en: Vec<_> = en.difference(&ja).collect();
+	assert!(
+		only_ja.is_empty() && only_en.is_empty(),
+		"ja にだけある: {only_ja:?} / en にだけある: {only_en:?}"
+	);
+}
+
+#[test]
+fn messages_have_same_placeholders_per_key() {
+	let ja = flat_messages("ja");
+	let en = flat_messages("en");
+	let mut mismatches = Vec::new();
+	for (key, ja_text) in &ja {
+		let Some(en_text) = en.get(key) else {
+			continue;
+		};
+		let (ja_names, en_names) = (placeholders(ja_text), placeholders(en_text));
+		if ja_names != en_names {
+			mismatches.push(format!("{key}: ja={ja_names:?} en={en_names:?}"));
+		}
+	}
+	assert!(
+		mismatches.is_empty(),
+		"差し込みの名前が合わない:\n{}",
+		mismatches.join("\n")
+	);
+}
+
+/// Rust のソースから、文字列リテラルの中身を取り出す。
+///
+/// - 行コメントとブロックコメントは読み飛ばす (コメント中の引用符で数えが狂わない)
+/// - 通常の文字列は `\` の次の 1 文字を飛ばす。raw 文字列は `r#"` から対応する `"#` まで
+/// - 文字リテラル (引用符 1 文字のものなど) は文字列として数えない。ライフタイムは無視する
+///
+/// # 引数
+/// - `source`: .rs の本文
+///
+/// # 戻り値
+/// 文字列リテラルの中身 (エスケープは解かず、そのまま)
+///
+/// # 例
+/// `assert_eq!(string_literals("let a = \"x.y\";"), vec!["x.y"]);`
+fn string_literals(source: &str) -> Vec<String> {
+	let chars: Vec<char> = source.chars().collect();
+	let mut out = Vec::new();
+	let mut i = 0;
+	while i < chars.len() {
+		match chars[i] {
+			'/' if chars.get(i + 1) == Some(&'/') => {
+				while i < chars.len() && chars[i] != '\n' {
+					i += 1;
+				}
+			}
+			'/' if chars.get(i + 1) == Some(&'*') => {
+				let mut depth = 1;
+				i += 2;
+				while i < chars.len() && depth > 0 {
+					if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+						depth += 1;
+						i += 2;
+					} else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+						depth -= 1;
+						i += 2;
+					} else {
+						i += 1;
+					}
+				}
+			}
+			'\'' => {
+				// 文字リテラルなら閉じの引用符まで飛ばす。ライフタイムなら 1 文字だけ進める
+				if chars.get(i + 1) == Some(&'\\') && chars.get(i + 3) == Some(&'\'') {
+					i += 4;
+				} else if chars.get(i + 2) == Some(&'\'') {
+					i += 3;
+				} else {
+					i += 1;
+				}
+			}
+			'r' if matches!(chars.get(i + 1), Some('"' | '#'))
+				&& (i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_')) =>
+			{
+				let mut j = i + 1;
+				let mut hashes = 0;
+				while chars.get(j) == Some(&'#') {
+					hashes += 1;
+					j += 1;
+				}
+				if chars.get(j) != Some(&'"') {
+					i += 1;
+					continue;
+				}
+				j += 1;
+				let start = j;
+				let closing: Vec<char> = std::iter::once('"')
+					.chain(std::iter::repeat_n('#', hashes))
+					.collect();
+				while j < chars.len() && chars[j..].len() >= closing.len() {
+					if chars[j..j + closing.len()] == closing[..] {
+						break;
+					}
+					j += 1;
+				}
+				out.push(chars[start..j.min(chars.len())].iter().collect());
+				i = j + closing.len();
+			}
+			'"' => {
+				let mut j = i + 1;
+				let mut text = String::new();
+				while j < chars.len() && chars[j] != '"' {
+					if chars[j] == '\\' {
+						text.push(chars[j]);
+						j += 1;
+					}
+					if let Some(c) = chars.get(j) {
+						text.push(*c);
+					}
+					j += 1;
+				}
+				out.push(text);
+				i = j + 1;
+			}
+			_ => i += 1,
+		}
+	}
+	out
+}
+
+/// ディレクトリの下の `.rs` を再帰して集める。
+///
+/// # 引数
+/// - `dir`: 探す起点
+/// - `out`: 見つけたファイルのパス (結果をここへ足す)
+///
+/// # 例
+/// `collect_rs_files(&root("src"), &mut files);`
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+	for entry in std::fs::read_dir(dir).unwrap() {
+		let path = entry.unwrap().path();
+		if path.is_dir() {
+			collect_rs_files(&path, out);
+		} else if path.extension().is_some_and(|ext| ext == "rs") {
+			out.push(path);
+		}
+	}
+}
+
+#[test]
+fn code_message_keys_are_validated() {
+	// 節の名前は ja.toml の最上位の表から作る
+	let text = std::fs::read_to_string(root("messages/ja.toml")).unwrap();
+	let table: toml::Table = toml::from_str(&text).unwrap();
+	let sections: Vec<&str> = table.keys().map(String::as_str).collect();
+	let registered: BTreeSet<&str> = NOTICE_KEYS
+		.iter()
+		.chain(TEXT_KEYS)
+		.chain(FIELD_KEYS)
+		.copied()
+		.collect();
+
+	let mut files = Vec::new();
+	collect_rs_files(&root("src"), &mut files);
+	assert!(!files.is_empty());
+	let mut unknown = Vec::new();
+	let mut scanned = 0;
+	for file in &files {
+		// config.rs の `ui.xxx` は config.toml の [ui] の項目名で、文面のキーではない
+		if file.file_name().is_some_and(|name| name == "config.rs") {
+			continue;
+		}
+		let source = std::fs::read_to_string(file).unwrap();
+		for literal in string_literals(&source) {
+			let Some((section, key)) = literal.split_once('.') else {
+				continue;
+			};
+			let key_shape = !key.is_empty()
+				&& key.bytes().all(|b| {
+					b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.'
+				});
+			if !sections.contains(&section) || !key_shape {
+				continue;
+			}
+			scanned += 1;
+			if !registered.contains(literal.as_str()) {
+				unknown.push(format!("{}: \"{literal}\"", file.display()));
+			}
+		}
+	}
+	assert!(
+		scanned > 0,
+		"キーの形の文字列が 1 つも見つからない (走査が壊れている)"
+	);
+	assert!(
+		unknown.is_empty(),
+		"一覧にないキー:\n{}",
+		unknown.join("\n")
 	);
 }
