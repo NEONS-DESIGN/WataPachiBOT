@@ -216,6 +216,21 @@ pub fn set_child_class(class: u32) {
 	CHILD_CLASS.store(class, Ordering::Relaxed);
 }
 
+/// 子プロセスへ優先度クラスを渡す環境変数の名前。値は Win32 の優先度クラスの 10 進数。
+///
+/// - uv の venv の python.exe はランチャーで、本体の python を別のプロセスとして起動する。
+///   NORMAL 以上のクラスは子へ引き継がれないため、本体はこの値を読んで自分のクラスを変える
+pub const CHILD_PRIORITY_ENV: &str = "WATAPACHI_PRIORITY_CLASS";
+
+/// 子プロセスを起動するときの優先度クラスを返す。決めていなければ None。
+///
+/// # 例
+/// `if let Some(class) = priority::child_class() { command.env(priority::CHILD_PRIORITY_ENV, class.to_string()); }`
+pub fn child_class() -> Option<u32> {
+	let class = CHILD_CLASS.load(Ordering::Relaxed);
+	(class != 0).then_some(class)
+}
+
 /// 子プロセスの起動のフラグ (`CREATE_NO_WINDOW` と、決めてあれば優先度クラス) を返す。
 ///
 /// # 例

@@ -316,6 +316,8 @@ async fn spawner_sets_pythonutf8() {
 		let fixture = Fixture::start(config(1, 0, 30)).await;
 		let value = fixture.submit("env").await.expect("成功");
 		assert_eq!(value["pythonutf8"], "1");
+		// 子の優先度クラスを決めていなければ渡さない
+		assert!(value["priority"].is_null(), "{value}");
 		fixture.pool.shutdown().await;
 	})
 	.await;

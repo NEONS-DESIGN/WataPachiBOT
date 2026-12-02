@@ -30,6 +30,7 @@ import urllib.parse
 from collections.abc import Iterator
 from typing import Any, BinaryIO, Callable, NoReturn
 
+import process_priority
 import request_budget
 import speedups
 # 予備設定の記憶と失敗の型は別のモジュールに置く。従来どおり worker からも参照できるようにする
@@ -1693,6 +1694,8 @@ def main() -> None:
 	sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
 	out = take_protocol_output()
 	started = time.perf_counter()
+	# 常駐の Deno などを起動する前に、Bot が渡した優先度クラスを自分に当てる (子は起動時の親のクラスで決まる)
+	process_priority.apply_priority_from_env()
 	# 高速化はプロセス全体の差し替えを含むため、YoutubeDL の生成より前に適用する
 	config = speedups.SpeedupConfig(cookies=args.cookies, premium=args.premium)
 	applied = speedups.apply(config)

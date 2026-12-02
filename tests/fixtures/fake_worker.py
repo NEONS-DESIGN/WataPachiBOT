@@ -213,7 +213,10 @@ def handle(request: dict[str, Any], log: str | None) -> None:
 		sys.stderr.buffer.flush()
 		success(request_id, {"url": url})
 	elif url == "env":
-		success(request_id, {"pythonutf8": os.environ.get("PYTHONUTF8")})
+		success(request_id, {
+			"pythonutf8": os.environ.get("PYTHONUTF8"),
+			"priority": os.environ.get("WATAPACHI_PRIORITY_CLASS"),
+		})
 	else:
 		reply({"id": request_id, "ok": False, "error": {"code": "internal", "message": url}})
 

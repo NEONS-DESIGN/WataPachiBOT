@@ -83,6 +83,8 @@ impl WorkerProcess {
 	/// ワーカーを起動して Job に入れる。
 	///
 	/// - `PYTHONUTF8=1` を設定する
+	/// - 子の優先度クラスを決めてあれば、起動のフラグに付け、環境変数 `CHILD_PRIORITY_ENV` でも渡す
+	///   (venv のランチャーが起動する本体の python が、自分のクラスを変えるため)
 	/// - プール全体の Job の内側に、このワーカー専用の Job を入れ子にする
 	/// - Tokio のランタイムの中で呼ぶこと
 	///
@@ -100,7 +102,11 @@ impl WorkerProcess {
 	/// `let mut worker = WorkerProcess::spawn(&spec, &job)?;`
 	pub fn spawn(spec: &WorkerSpec, parent: &Job) -> io::Result<Self> {
 		let tree = Job::new()?;
-		let mut child = Command::new(&spec.python)
+		let mut command = Command::new(&spec.python);
+		if let Some(class) = priority::child_class() {
+			command.env(priority::CHILD_PRIORITY_ENV, class.to_string());
+		}
+		let mut child = command
 			.arg(&spec.script)
 			.args(&spec.args)
 			.env("PYTHONUTF8", "1")
