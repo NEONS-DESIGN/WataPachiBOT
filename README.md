@@ -303,6 +303,8 @@ cargo test --all-targets
 cargo test --doc
 # ワーカー
 cd worker; uv run --frozen pytest
+# 処理時間のベンチ (criterion。--quick で短く測る)
+cargo bench -- --quick
 ```
 * nextest の設定は `.config/nextest.toml` にあります。15 秒を超えた試験は `SLOW` と表示し、2 分で打ち切ります。
 * CI では `cargo nextest run --profile ci` を使います。失敗した試験を 1 回だけやり直し、結果を `target\nextest\ci\junit.xml` に書き出します。

@@ -8,10 +8,13 @@ publish = false
 [lib]
 name = "watapachi_bot"
 path = "src/lib.rs"
+# criterion のベンチだけを cargo bench で走らせる (ライブラリの試験の枠は引数を解せない)
+bench = false
 
 [[bin]]
 name = "watapachi-bot"
 path = "src/main.rs"
+bench = false
 
 # 手元の試作 (poc/、Git の管理外) をルートのワークスペースに取り込まない
 [workspace]
@@ -73,6 +76,20 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 tokio = { version = "1", features = ["test-util"] }
 # 多数の入力で性質を確かめる
 proptest = "1.12"
+# 処理時間のベンチ (cargo bench)。HTML の報告は使わない
+criterion = { version = "0.8.2", default-features = false }
+
+[[bench]]
+name = "hls"
+harness = false
+
+[[bench]]
+name = "text"
+harness = false
+
+[[bench]]
+name = "queue"
+harness = false
 
 # 本番のビルドは速度を優先する。panic は unwind のまま (DbWriter などの catch_unwind を効かせるため)
 [profile.release]
