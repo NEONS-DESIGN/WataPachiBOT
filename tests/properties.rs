@@ -11,7 +11,7 @@ use watapachi_bot::audio::hls::{
 use watapachi_bot::commands::parse;
 use watapachi_bot::config::LimitsConfig;
 use watapachi_bot::gateway::route::AttachmentSummary;
-use watapachi_bot::guild::query::classify;
+use watapachi_bot::guild::query::{classify, Query};
 
 /// 1 つの性質あたりの件数。
 const CASES: u32 = 256;
@@ -77,6 +77,21 @@ proptest! {
 		let _ = parse(PREFIX, &format!("{PREFIX}{content}"), &limits(), &AttachmentSummary::default());
 	}
 
+	/// 実在のコマンド名の後ろに任意の引数 (制御文字、巨大な数、全角を含む) が続いてもパニックしない。
+	#[test]
+	fn parser_never_panics_on_known_command_args(
+		index in 0..COMMAND_NAMES.len(),
+		args in any::<String>(),
+		separator in prop::sample::select(vec![" ", "\u{3000}", "\t", "\n"]),
+		digits in "[0-9\u{ff10}-\u{ff19}+ -]{0,40}",
+	) {
+		let name = COMMAND_NAMES[index];
+		for tail in [&args, &digits] {
+			let _ = parse(PREFIX, &format!("{PREFIX}{name}{separator}{tail}"), &limits(), &AttachmentSummary::default());
+			let _ = parse(PREFIX, &format!("{PREFIX}setting {name} {tail}"), &limits(), &AttachmentSummary::default());
+		}
+	}
+
 	/// 既知のコマンド名の大文字小文字を変えても結果が同じ。
 	#[test]
 	fn parser_ignores_command_case(
@@ -107,7 +122,7 @@ proptest! {
 		let cipher_text = cbc::Encryptor::<aes::Aes128>::new(&key.into(), &iv.into())
 			.encrypt_padded_vec::<Pkcs7>(&plain);
 		let cipher = SegmentCipher::new(key, KeyIv::Explicit(iv), 0);
-		prop_assert_eq!(cipher.decrypt_whole(0, &cipher_text).unwrap(), plain);
+		prop_assert_eq!(&cipher.decrypt_whole(0, &cipher_text).unwrap(), &plain);
 
 		let whole_blocks = cipher_text.len() / AES_BLOCK_BYTES;
 		let head = blocks.min(whole_blocks) * AES_BLOCK_BYTES;
@@ -115,6 +130,40 @@ proptest! {
 		// 埋め草を外す前の全体の復号
 		let whole = cipher.decrypt_prefix(0, &cipher_text).unwrap();
 		prop_assert_eq!(&prefix[..], &whole[..head]);
+		// 平文そのものとの突き合わせ (後ろの埋め草の分は平文に無いので、平文の長さまで)
+		let known = head.min(plain.len());
+		prop_assert_eq!(&prefix[..known], &plain[..known]);
+	}
+
+	/// IV を一覧の番号から決めるとき、`media_sequence + segment` を 128 ビットのビッグエンディアンにした IV で暗号化したものを戻せる。
+	#[test]
+	fn aes_sequence_iv_round_trip(
+		key in any::<[u8; AES_KEY_BYTES]>(),
+		media_sequence in 0..=u64::MAX / 2,
+		segment in 0..=u32::MAX,
+		plain in vec(any::<u8>(), 0..=MAX_PLAIN_BYTES),
+	) {
+		let number = u128::from(media_sequence) + u128::from(segment);
+		let iv = number.to_be_bytes();
+		let cipher_text = cbc::Encryptor::<aes::Aes128>::new(&key.into(), &iv.into())
+			.encrypt_padded_vec::<Pkcs7>(&plain);
+		let cipher = SegmentCipher::new(key, KeyIv::Sequence, media_sequence);
+		let segment = usize::try_from(segment).unwrap();
+		prop_assert_eq!(cipher.decrypt_whole(segment, &cipher_text).unwrap(), plain);
+	}
+
+	/// 番号が `u64` を超える断片は、IV を求められず失敗する。
+	#[test]
+	fn aes_sequence_iv_overflow_fails(
+		key in any::<[u8; AES_KEY_BYTES]>(),
+		headroom in 0u32..=1000,
+		excess in 1u32..=1000,
+	) {
+		let media_sequence = u64::MAX - u64::from(headroom);
+		let segment = usize::try_from(u64::from(headroom) + u64::from(excess)).unwrap();
+		let cipher = SegmentCipher::new(key, KeyIv::Sequence, media_sequence);
+		prop_assert!(cipher.iv_for(segment).is_err());
+		prop_assert!(cipher.decrypt_whole(segment, &[0u8; AES_BLOCK_BYTES]).is_err());
 	}
 
 	/// 属性の一覧のどこに `URI` を置いても、`EXT-X-MAP` の URI の値が保たれる。
@@ -182,6 +231,7 @@ proptest! {
 		let base = classify(&template.replace("{host}", &format!("www.{host}")));
 		let canonical = classify(&template.replace("{host}", host));
 		let varied = classify(&url_with_host(template, host, &flags, www_prefix && allows_www));
+		prop_assert_ne!(&canonical, &Query::Unsupported);
 		prop_assert_eq!(&varied, &canonical);
 		if allows_www {
 			prop_assert_eq!(&base, &canonical);
