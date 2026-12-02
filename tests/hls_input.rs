@@ -20,7 +20,7 @@ use symphonia::core::units::Time;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::runtime::Handle;
 use watapachi_bot::audio::chunked::ChunkError;
-use watapachi_bot::audio::hls::{HlsError, HlsRequest, HlsStream};
+use watapachi_bot::audio::hls::{parse_fragment, parse_init, HlsError, HlsRequest, HlsStream};
 use watapachi_bot::domain::{ResolveError, ResolveErrorCode};
 
 /// io::Error から ChunkError を取り出す。
@@ -536,7 +536,11 @@ async fn compose_path_reports_stalled_read() {
 			.is_some_and(|d| d >= Duration::from_millis(200))
 	})
 	.await;
-	assert!(stalled, "取得の待ちが見張りに見えない");
+	if !stalled {
+		// 読み取りが待たずに終わった理由 (取得の失敗など) を出す
+		let outcome = tokio::task::spawn_blocking(move || reader.join()).await;
+		panic!("取得の待ちが見張りに見えない: 読み取りの結果 {outcome:?}");
+	}
 	let out = tokio::task::spawn_blocking(move || reader.join().unwrap())
 		.await
 		.unwrap()
@@ -626,6 +630,85 @@ async fn encrypted_read_from_start() {
 		bytes == fixture.plain_bytes().await,
 		"暗号化しない読み取りと違う"
 	);
+}
+
+/// `moof` + `mdat` の組が 2 つある断片を、組の中身をつないだものとして読めること。
+///
+/// - 最後の断片と途中の断片を 2 組にする。頭からの読み取り、2 つ目の組の中へのシーク、組の境目をまたぐ読み取り
+#[tokio::test]
+async fn encrypted_multi_pair_segments_are_joined() {
+	let names = segment_names();
+	let last = names.last().unwrap().clone();
+	let middle = names[5].clone();
+	let overrides = [
+		(
+			last.as_str(),
+			doubled_fragment(&fixture_file(&last), &fixture_file(&names[0])),
+		),
+		(
+			middle.as_str(),
+			doubled_fragment(&fixture_file(&middle), &fixture_file(&names[1])),
+		),
+	];
+	let fixture = encrypted_only_fixture(&overrides).await;
+	let index = &fixture.index;
+	for i in [5, names.len() - 1] {
+		assert_eq!(index.segments()[i].parts().len(), 2, "断片 {i} の組の数");
+	}
+	let expected = expected_from_parts(index, &overrides);
+	assert_eq!(expected.len() as u64, index.total_len());
+	let bytes =
+		read_all(encrypted_request(&fixture, Arc::new(FailingRefresher)).into_stream()).await;
+	assert!(bytes == expected, "組をつないだ中身と違う");
+	for i in [5, names.len() - 1] {
+		let segment = &index.segments()[i];
+		let first_len = segment.parts()[0].len;
+		// 2 つ目の組の中と、組の境目をまたぐ位置
+		for pos in [
+			segment.virtual_offset() + first_len + 7,
+			segment.virtual_offset() + first_len - 5,
+		] {
+			let mut stream = encrypted_request(&fixture, Arc::new(FailingRefresher)).into_stream();
+			let got = read_at(&mut stream, pos, 64).await;
+			assert!(
+				got == expected[pos as usize..pos as usize + 64],
+				"位置 {pos} の読み取りが違う"
+			);
+		}
+	}
+}
+
+/// 組が 2 つの断片を含む仮想のファイルを symphonia が最後まで読め、パケットの数がサンプルの数と一致すること。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_multi_pair_segments_decode_to_the_end() {
+	let names = segment_names();
+	let last = names.last().unwrap().clone();
+	let overrides = [(
+		last.as_str(),
+		doubled_fragment(&fixture_file(&last), &fixture_file(&names[0])),
+	)];
+	let fixture = encrypted_only_fixture(&overrides).await;
+	let plain_packets = tokio::task::block_in_place(|| {
+		let (mut format, _) =
+			open_with_symphonia(fixture.plain_request(), fixture.plain_index.total_len());
+		std::iter::from_fn(|| format.next_packet().ok().flatten()).count()
+	});
+	let total = fixture.index.total_len();
+	let packets = tokio::task::block_in_place(|| {
+		let (mut format, _) = open_with_symphonia(
+			encrypted_request(&fixture, Arc::new(FailingRefresher)),
+			total,
+		);
+		std::iter::from_fn(|| format.next_packet().ok().flatten()).count()
+	});
+	let extra = parse_fragment(
+		&fixture_file(&names[0]),
+		&parse_init(&fixture_file("init.mp4")).unwrap(),
+	)
+	.unwrap()
+	.sample_sizes
+	.len();
+	assert_eq!(packets, plain_packets + extra);
 }
 
 #[tokio::test]

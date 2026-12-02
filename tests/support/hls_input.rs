@@ -378,6 +378,42 @@ pub fn fixture_file(name: &str) -> Vec<u8> {
 	std::fs::read(std::path::Path::new(&fixture_path()).join(name)).unwrap()
 }
 
+/// 断片 `first` の後ろに、断片 `second` の `moof` から後ろ (`moof` + `mdat` の組) を足した断片を作る。
+///
+/// - `trun` の `data_offset` は `moof` からの位置のため、組を動かしても中身の位置は正しいまま
+pub fn doubled_fragment(first: &[u8], second: &[u8]) -> Vec<u8> {
+	let mut out = first.to_vec();
+	out.extend_from_slice(&second[top_box_offset(second, b"moof")..]);
+	out
+}
+
+/// 断片の最上位の箱のうち、最初の `kind` の位置。
+pub fn top_box_offset(data: &[u8], kind: &[u8; 4]) -> usize {
+	let mut offset = 0;
+	while offset + 8 <= data.len() {
+		let size = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
+		if &data[offset + 4..offset + 8] == kind {
+			return offset;
+		}
+		assert!(size >= 8, "箱の大きさが不正");
+		offset += size;
+	}
+	panic!("箱が見つからない");
+}
+
+/// 目録の各断片の中身の部分を平文の断片から切り出してつないだ、仮想のファイルの期待値。
+pub fn expected_from_parts(index: &HlsIndex, overrides: &[(&str, Vec<u8>)]) -> Vec<u8> {
+	let mut out = index.head().to_vec();
+	for (segment, name) in index.segments().iter().zip(segment_names()) {
+		let plain = plain_file(&name, overrides);
+		for part in segment.parts() {
+			let start = part.start as usize;
+			out.extend_from_slice(&plain[start..start + part.len as usize]);
+		}
+	}
+	out
+}
+
 /// 試験の断片 `name` の平文 (`overrides` にあればその中身)。
 pub fn plain_file(name: &str, overrides: &[(&str, Vec<u8>)]) -> Vec<u8> {
 	overrides
@@ -461,8 +497,24 @@ impl EncryptedFixture {
 ///
 /// - 暗号化した配信の鍵は `TEST_COOKIE` が無ければ 403。鍵は目録を作るときに 1 回だけ取る
 pub async fn encrypted_fixture(overrides: &[(&str, Vec<u8>)]) -> EncryptedFixture {
+	encrypted_fixture_with_plain(overrides, overrides).await
+}
+
+/// 暗号化した配信だけに `overrides` を当てた組を作る。暗号化しない配信は差し替えない。
+///
+/// - 暗号化しない目録が受け付けない断片 (`moof` + `mdat` の組が 2 つの断片など) の試験に使う。
+///   暗号化しない側は比べる相手にならない
+pub async fn encrypted_only_fixture(overrides: &[(&str, Vec<u8>)]) -> EncryptedFixture {
+	encrypted_fixture_with_plain(overrides, &[]).await
+}
+
+/// 暗号化した配信に `overrides`、暗号化しない配信に `plain_overrides` を当てて組を作る。
+async fn encrypted_fixture_with_plain(
+	overrides: &[(&str, Vec<u8>)],
+	plain_overrides: &[(&str, Vec<u8>)],
+) -> EncryptedFixture {
 	let plain_server = HlsServer::start_fixture(&fixture_path(), None).await;
-	for (name, data) in overrides {
+	for (name, data) in plain_overrides {
 		plain_server.replace_file(&format!("/{name}"), data.clone());
 	}
 	let plain_index = build_index(

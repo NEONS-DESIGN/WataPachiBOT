@@ -306,7 +306,7 @@ impl ChunkError {
 	/// # 例
 	/// `let error = ChunkError::request(e);`
 	pub(crate) fn request(error: reqwest::Error) -> Self {
-		Self::Request(error.without_url().to_string())
+		Self::Request(crate::net::error_text::error_text(error))
 	}
 
 	/// 待てば直りうる一時的な失敗か。再試行するかの判定に使う。

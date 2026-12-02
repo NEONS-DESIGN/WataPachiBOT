@@ -156,17 +156,31 @@ impl InitInfo {
 	}
 }
 
+/// 断片のファイルの中の、中身の一部 (`mdat` 1 つの中身)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PayloadPart {
+	/// 断片のファイルの中の開始バイト
+	pub start: u64,
+	/// 大きさ
+	pub len: u64,
+}
+
 /// 断片 1 つから読んだサンプルの表と中身の位置。
+///
+/// - 断片に `moof` + `mdat` の組が複数あるとき (`parse_fragment_parts`)、サンプルの表は組の順につなぎ、
+///   中身は `parts` の順につないだものとして扱う
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FragmentInfo {
-	/// 断片のファイルの中での中身 (`mdat` の中身) の位置
+	/// 断片のファイルの中での中身 (最初の `mdat` の中身) の位置
 	pub payload_start: u64,
-	/// 中身の大きさ (サンプルの大きさの合計)
+	/// 中身の大きさ (サンプルの大きさの合計。組が複数なら全組の合計)
 	pub payload_len: u64,
 	/// サンプルごとの大きさ
 	pub sample_sizes: Vec<u32>,
 	/// サンプルごとの長さ (`mdhd` の時間の単位)
 	pub sample_durations: Vec<u32>,
+	/// 中身の部分 (組ごとの `mdat` の中身)。組が 1 つなら `payload_start` と `payload_len` の 1 件
+	pub parts: Vec<PayloadPart>,
 }
 
 /// 箱 1 つ (見出しを含む全体) への参照。
@@ -608,7 +622,80 @@ fn read_trex(raw: RawBox<'_>, track_id: u32) -> Result<Option<(u32, u32)>, &'sta
 /// }
 /// ```
 pub fn parse_fragment(head: &[u8], init: &InitInfo) -> Result<FragmentInfo, FragmentError> {
+	parse_pair(head, 0, init).map(|(info, _)| info)
+}
+
+/// 断片の全体から、`moof` + `mdat` の組をすべて読み、サンプルの表と中身の部分をつなぐ。
+///
+/// - 組は先頭から順にたどる。組の前の `styp`・`sidx` などは飛ばす
+/// - 最後の `mdat` の終わりが断片の終わりと一致すること (後ろに何も残らないこと)
+/// - 暗号化した断片を丸ごと解いた平文に使う (暗号化しない断片は先頭だけを Range で読むため使わない)
+///
+/// # 引数
+/// - `whole`: 断片の全体 (暗号化した断片は解いて埋め草を外したもの)
+/// - `init`: 初期化の断片から読んだ情報
+///
+/// # 戻り値
+/// 組をつないだサンプルの表と、組ごとの中身の部分
+///
+/// # エラー
+/// 組が 1 つも無い、組が途中で切れている (`Unexpected("truncated fragment")`)、組が想定の形から外れたとき `Unexpected`。
+/// `NeedMore` は返さない
+///
+/// # 呼び出し例
+/// `let info = parse_fragment_parts(&plain, &init)?;`
+pub fn parse_fragment_parts(whole: &[u8], init: &InitInfo) -> Result<FragmentInfo, FragmentError> {
 	let mut offset = 0usize;
+	let mut combined: Option<FragmentInfo> = None;
+	while offset < whole.len() {
+		let (info, end) = parse_pair(whole, offset, init).map_err(|error| match error {
+			FragmentError::NeedMore(_) => FragmentError::Unexpected("truncated fragment"),
+			other => other,
+		})?;
+		let end = usize::try_from(end).map_err(|_| FragmentError::Unexpected("box too large"))?;
+		if end > whole.len() {
+			return Err(FragmentError::Unexpected("truncated fragment"));
+		}
+		combined = Some(match combined {
+			None => info,
+			Some(mut total) => {
+				total.payload_len = total
+					.payload_len
+					.checked_add(info.payload_len)
+					.ok_or(FragmentError::Unexpected("payload too large"))?;
+				total.sample_sizes.extend(info.sample_sizes);
+				total.sample_durations.extend(info.sample_durations);
+				total.parts.extend(info.parts);
+				total
+			}
+		});
+		offset = end;
+	}
+	combined.ok_or(FragmentError::Unexpected("mdat before moof"))
+}
+
+/// `start` から 1 組の `moof` + `mdat` を読む。
+///
+/// # 引数
+/// - `data`: 断片の先頭の一部か全体
+/// - `start`: 読み始める位置 (箱の境目)
+/// - `init`: 初期化の断片から読んだ情報
+///
+/// # 戻り値
+/// (組のサンプルの表と中身の位置, `mdat` の終わりの位置)
+///
+/// # エラー
+/// `parse_fragment` と同じ
+///
+/// # 呼び出し例
+/// `let (info, end) = parse_pair(&whole, 0, &init)?;`
+fn parse_pair(
+	data: &[u8],
+	start: usize,
+	init: &InitInfo,
+) -> Result<(FragmentInfo, u64), FragmentError> {
+	let head = data;
+	let mut offset = start;
 	let mut moof: Option<(usize, RawBox<'_>)> = None;
 	let (mdat_body_start, mdat_body_len) = loop {
 		let (kind, header_len, size) = match read_header(head, offset) {
@@ -652,7 +739,10 @@ pub fn parse_fragment(head: &[u8], init: &InitInfo) -> Result<FragmentInfo, Frag
 	if info.payload_start != mdat_body_start || info.payload_len != mdat_body_len {
 		return Err(FragmentError::Unexpected("samples do not match mdat"));
 	}
-	Ok(info)
+	let end = mdat_body_start
+		.checked_add(mdat_body_len)
+		.ok_or(FragmentError::Unexpected("box too large"))?;
+	Ok((info, end))
 }
 
 /// `tfhd` から読む既定値。
@@ -846,6 +936,10 @@ fn read_trun(
 		payload_len,
 		sample_sizes,
 		sample_durations,
+		parts: vec![PayloadPart {
+			start: payload_start,
+			len: payload_len,
+		}],
 	})
 }
 

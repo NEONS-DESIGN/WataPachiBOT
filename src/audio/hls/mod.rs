@@ -22,7 +22,10 @@ pub use playlist::{
 	fetch_playlist, parse_playlist, Encryption, HlsKeyRef, HlsPlaylist, HostPolicy, KeyIv,
 	PlaylistSegment,
 };
-pub use remux::{parse_fragment, parse_init, remux_head, FragmentError, FragmentInfo, InitInfo};
+pub use remux::{
+	parse_fragment, parse_fragment_parts, parse_init, remux_head, FragmentError, FragmentInfo,
+	InitInfo, PayloadPart,
+};
 
 use std::fmt;
 
@@ -198,7 +201,7 @@ impl HlsError {
 		})
 	}
 
-	/// reqwest のエラーを URL を外して `Transport` に直す。
+	/// reqwest のエラーを URL を外して `Transport` に直す。文言は原因 (接続の失敗の理由など) までつなぐ。
 	///
 	/// # 引数
 	/// - `error`: reqwest のエラー
@@ -211,7 +214,7 @@ impl HlsError {
 	/// let response = request.send().await.map_err(HlsError::transport)?;
 	/// ```
 	pub(crate) fn transport(error: reqwest::Error) -> Self {
-		Self::Transport(error.without_url().to_string())
+		Self::Transport(crate::net::error_text::error_text(error))
 	}
 }
 

@@ -20,9 +20,9 @@ use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use url::Url;
 use watapachi_bot::audio::hls::{
-	build_index, expires_of, fetch_key, fetch_playlist, parse_fragment, parse_init, parse_playlist,
-	remux_head, Encryption, FragmentError, FragmentInfo, HlsError, HlsIndex, HostPolicy, InitInfo,
-	KeyIv, SegmentCipher,
+	build_index, expires_of, fetch_key, fetch_playlist, parse_fragment, parse_fragment_parts,
+	parse_init, parse_playlist, remux_head, Encryption, FragmentError, FragmentInfo, HlsError,
+	HlsIndex, HostPolicy, InitInfo, KeyIv, PayloadPart, SegmentCipher,
 };
 use watapachi_bot::config::{HlsSourceConfig, SoundCloudConfig};
 use watapachi_bot::domain::{ResolveError, ResolveErrorCode};
@@ -837,6 +837,104 @@ fn top_level_box_variants_have_expected_outcomes() {
 	);
 }
 
+/// 断片 `first` の後ろに、断片 `second` の `moof` + `mdat` の組を足す。(足した断片, 足した組の `first` の中の位置)
+fn doubled(first: &[u8], second: &[u8]) -> (Vec<u8>, u64) {
+	let nodes = parse_nodes(second);
+	let moof = top_position(&nodes, b"moof");
+	let skipped = serialize(&nodes[..moof]).len() as u64;
+	let mut out = first.to_vec();
+	out.extend_from_slice(&serialize(&nodes[moof..]));
+	(out, first.len() as u64 - skipped)
+}
+
+#[test]
+fn parse_fragment_parts_joins_pairs() {
+	let init = fixture_init();
+	let first = fixture_file("seg000.m4s");
+	let second = fixture_file("seg001.m4s");
+	let a = parse_fragment(&first, &init).unwrap();
+	let b = parse_fragment(&second, &init).unwrap();
+	// 組が 1 つなら parse_fragment と同じ
+	assert_eq!(parse_fragment_parts(&first, &init).unwrap(), a);
+	let (data, shift) = doubled(&first, &second);
+	let info = parse_fragment_parts(&data, &init).unwrap();
+	assert_eq!(
+		info.parts,
+		vec![
+			PayloadPart {
+				start: a.payload_start,
+				len: a.payload_len
+			},
+			PayloadPart {
+				start: b.payload_start + shift,
+				len: b.payload_len
+			},
+		]
+	);
+	assert_eq!(info.payload_start, a.payload_start);
+	assert_eq!(info.payload_len, a.payload_len + b.payload_len);
+	assert_eq!(info.sample_sizes, [a.sample_sizes, b.sample_sizes].concat());
+	assert_eq!(
+		info.sample_durations,
+		[a.sample_durations, b.sample_durations].concat()
+	);
+}
+
+#[test]
+fn parse_fragment_parts_rejects_garbage_and_truncation() {
+	let init = fixture_init();
+	let (data, _) = doubled(&fixture_file("seg000.m4s"), &fixture_file("seg001.m4s"));
+	let mut garbage = data.clone();
+	garbage.extend_from_slice(b"junk");
+	assert!(matches!(
+		parse_fragment_parts(&garbage, &init),
+		Err(FragmentError::Unexpected(_))
+	));
+	assert_eq!(
+		parse_fragment_parts(&data[..data.len() - 1], &init),
+		Err(FragmentError::Unexpected("truncated fragment"))
+	);
+}
+
+#[tokio::test]
+async fn encrypted_index_reads_multiple_pairs() {
+	// 暗号化した断片は、後ろに組が続けば全体を取って解き、組をすべて目録に入れる
+	let last = String::from_utf8(fixture_file("playlist.m3u8"))
+		.unwrap()
+		.lines()
+		.rfind(|line| !line.is_empty() && !line.starts_with('#'))
+		.unwrap()
+		.to_owned();
+	let (data, _) = doubled(&fixture_file(&last), &fixture_file("seg000.m4s"));
+	let overrides = [(last.as_str(), data)];
+	let plain = plain_server(&[]).await;
+	let plain_index = build_index(&client(), plain.playlist(), &config(4096, 16), None, None)
+		.await
+		.unwrap();
+	let (server, _dir) = encrypted_server(&overrides).await;
+	let index = encrypted_index(&server, 4096).await.unwrap();
+	let segments = index.segments();
+	let plain_segments = plain_index.segments();
+	let n = segments.len();
+	// サンプルの表が増えて見出しが長くなる分だけ、中身の位置がずれる
+	let shift = (index.head().len() - plain_index.head().len()) as u64;
+	assert!(shift > 0, "サンプルの表が増える");
+	let shifted: Vec<_> = layout(&plain_index)[..n - 1]
+		.iter()
+		.map(|&(start, len, offset, duration)| (start, len, offset + shift, duration))
+		.collect();
+	assert_eq!(layout(&index)[..n - 1], shifted[..]);
+	let extra = parse_fragment(&fixture_file("seg000.m4s"), &fixture_init())
+		.unwrap()
+		.payload_len;
+	assert_eq!(segments[n - 1].parts().len(), 2);
+	assert_eq!(
+		segments[n - 1].payload_len(),
+		plain_segments[n - 1].payload_len() + extra
+	);
+	assert_eq!(index.total_len(), plain_index.total_len() + extra + shift);
+}
+
 #[tokio::test]
 async fn rejects_trailing_data_after_mdat() {
 	// 2 つ目の moof と mdat を後ろに足した断片は、先頭の組だけを目録に入れると音が落ちるため断る
@@ -997,6 +1095,10 @@ fn remux_head_rejects_total_sample_count_over_cap() {
 		payload_len: per as u64,
 		sample_sizes: vec![1; per],
 		sample_durations: vec![1024; per],
+		parts: vec![PayloadPart {
+			start: 0,
+			len: per as u64,
+		}],
 	};
 	let fragments = vec![fragment; MAX_TOTAL_SAMPLES / per + 1];
 	assert_eq!(

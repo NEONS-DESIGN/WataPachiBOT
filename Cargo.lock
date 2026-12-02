@@ -4554,7 +4554,7 @@ dependencies = [
 
 [[package]]
 name = "watapachi-bot"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "aes 0.9.4",
  "anyhow",

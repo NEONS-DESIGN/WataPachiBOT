@@ -23,8 +23,8 @@ use url::Url;
 use super::crypto::{SegmentCipher, AES_BLOCK_BYTES};
 use super::playlist::{read_body_limited, HlsPlaylist, PlaylistSegment};
 use super::remux::{
-	parse_fragment, parse_init, remux_head, FragmentError, FragmentInfo, InitInfo,
-	MAX_TOTAL_SAMPLES, TOO_MANY_TOTAL_SAMPLES,
+	parse_fragment, parse_fragment_parts, parse_init, remux_head, FragmentError, FragmentInfo,
+	InitInfo, PayloadPart, MAX_TOTAL_SAMPLES, TOO_MANY_TOTAL_SAMPLES,
 };
 use super::{cookie_header, with_cookie, HlsError, RedactedUrl};
 use crate::audio::ranged;
@@ -62,6 +62,8 @@ pub struct IndexedSegment {
 	payload_start: u64,
 	/// 中身の大きさ
 	payload_len: u64,
+	/// 中身の部分 (組ごとの `mdat` の中身)。組が複数あるのは暗号化した断片だけ
+	parts: Vec<PayloadPart>,
 	/// 仮想のファイル (見出し + 各断片の中身) の中の中身の位置
 	virtual_offset: u64,
 	/// `EXTINF` の長さ
@@ -85,7 +87,10 @@ impl IndexedSegment {
 		self.file_len
 	}
 
-	/// 断片のファイルの中の中身 (`mdat` の中身) の開始の位置。
+	/// 断片のファイルの中の中身 (最初の `mdat` の中身) の開始の位置。
+	///
+	/// - 組が複数ある断片 (暗号化した断片だけ) では、中身は `parts` をつないだもの。
+	///   中身の中の位置 `offset` は `payload_start() + offset` の形で受け渡す (ファイルの中の位置とは限らない)
 	///
 	/// # 呼び出し例
 	/// `let file_start = segment.payload_start() + offset;`
@@ -99,6 +104,14 @@ impl IndexedSegment {
 	/// `let end = segment.virtual_offset() + segment.payload_len();`
 	pub fn payload_len(&self) -> u64 {
 		self.payload_len
+	}
+
+	/// 中身の部分 (組ごとの `mdat` の中身)。組が 1 つなら 1 件。
+	///
+	/// # 呼び出し例
+	/// `let multi = segment.parts().len() > 1;`
+	pub fn parts(&self) -> &[PayloadPart] {
+		&self.parts
 	}
 
 	/// 仮想のファイル (見出し + 各断片の中身) の中の中身の開始の位置。
@@ -190,6 +203,7 @@ impl fmt::Debug for IndexedSegment {
 			.field("file_len", &self.file_len)
 			.field("payload_start", &self.payload_start)
 			.field("payload_len", &self.payload_len)
+			.field("parts", &self.parts)
 			.field("virtual_offset", &self.virtual_offset)
 			.field("duration", &self.duration)
 			.finish()
@@ -379,6 +393,7 @@ fn assemble(
 			file_len,
 			payload_start: info.payload_start,
 			payload_len: info.payload_len,
+			parts: info.parts.clone(),
 			virtual_offset: offset,
 			duration,
 		});
@@ -641,7 +656,10 @@ async fn fetch_encrypted_fragment(
 				}
 				// PKCS#7 の埋め草は 1〜16 バイト。中身の終わりの次の区切りの終わりが暗号文の終わりと一致する
 				if (payload_end / BLOCK_LEN + 1) * BLOCK_LEN != file_len {
-					return Err(HlsError::UnexpectedShape("trailing data after mdat"));
+					// 後ろに続きがある。2 つ目以降の `moof` + `mdat` の組を読むため、断片の全体を取って解く
+					let info =
+						read_all_pairs(request, init, cipher, segment, head, file_len).await?;
+					return Ok(FetchedFragment { info, file_len });
 				}
 				return Ok(FetchedFragment { info, file_len });
 			}
@@ -665,6 +683,65 @@ async fn fetch_encrypted_fragment(
 			}
 		}
 	}
+}
+
+/// 暗号化した断片の残りを取って全体を解き、`moof` + `mdat` の組をすべて読む。
+///
+/// - 断片の全体は `MAX_ENCRYPTED_SEGMENT_BYTES` まで (実物は 70〜130KB)
+/// - 最後の組の中身の終わりが、埋め草を外した平文の終わりと一致すること
+///
+/// # 引数
+/// - `request`: 断片の URL・client・Cookie
+/// - `init`: 初期化の断片から読んだ情報
+/// - `cipher`: 復号の器
+/// - `segment`: 一覧の中の断片の順 (IV を決めるため)
+/// - `head`: 読み済みの先頭 (200 なら全体)
+/// - `file_len`: 暗号文の全長
+///
+/// # 戻り値
+/// 組をつないだ断片の情報
+///
+/// # エラー
+/// 断片が上限より大きい、残りの取得の失敗 (`fetch_range` と同じ)、埋め草が不正、組が想定の形から外れた、
+/// 中身の後ろに埋め草以外のデータがあるときは `UnexpectedShape` など
+///
+/// # 呼び出し例
+/// `let info = read_all_pairs(&request, &init, &cipher, 1012, head, file_len).await?;`
+async fn read_all_pairs(
+	request: &FragmentRequest<'_>,
+	init: &InitInfo,
+	cipher: &SegmentCipher,
+	segment: usize,
+	mut head: Vec<u8>,
+	file_len: u64,
+) -> Result<FragmentInfo, HlsError> {
+	if file_len > MAX_ENCRYPTED_SEGMENT_BYTES as u64 {
+		return Err(HlsError::UnexpectedShape("trailing data after mdat"));
+	}
+	let have = head.len() as u64;
+	if have < file_len {
+		let (rest, _) = fetch_range(request, have, file_len - have, Some(file_len)).await?;
+		head.extend_from_slice(&rest);
+	}
+	let whole = usize::try_from(file_len)
+		.ok()
+		.and_then(|len| head.get(..len))
+		.ok_or(HlsError::UnexpectedShape(
+			"fragment shorter than its length",
+		))?;
+	let plain = cipher.decrypt_whole(segment, whole)?;
+	let info = parse_fragment_parts(&plain, init).map_err(|error| match error {
+		FragmentError::Unexpected(reason) => HlsError::UnexpectedShape(reason),
+		FragmentError::NeedMore(_) => HlsError::UnexpectedShape("truncated fragment"),
+	})?;
+	let last_end = info
+		.parts
+		.last()
+		.and_then(|part| part.start.checked_add(part.len));
+	if last_end != Some(plain.len() as u64) {
+		return Err(HlsError::UnexpectedShape("trailing data after mdat"));
+	}
+	Ok(info)
 }
 
 /// 暗号化した断片の最初の取得を送る。206 なら範囲を、200 (Range の無視) なら本文の全体を読む。

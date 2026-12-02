@@ -24,7 +24,7 @@ use reqwest::{Client, StatusCode};
 use tokio::time::timeout;
 use url::Url;
 
-use super::{with_cookie, HlsError, HostPolicy, IndexedSegment, SegmentCipher};
+use super::{with_cookie, HlsError, HostPolicy, IndexedSegment, PayloadPart, SegmentCipher};
 use crate::audio::ranged::{read_exact_body, ChunkError};
 
 /// 解いた中身をメモリに持つ断片の数 (今の断片と、先読みした次の断片)。
@@ -164,8 +164,9 @@ pub(crate) struct WholeSegment<'a> {
 /// - 200 だけを受け付ける (3xx を含むほかの状態は `Status`)。403 は `Forbidden`。転送はたどらない
 /// - 本文 (暗号文) の大きさが目録の断片の全長 (`file_len`) と違えば `SegmentLengthChanged`
 ///   (`Content-Length` で分かれば本文を読む前に断る)
-/// - 解いて埋め草を外した大きさが、目録の中身の終わり (`payload_start + payload_len`) と違えば
+/// - 解いて埋め草を外した大きさが、目録の中身の終わり (最後の中身の部分の終わり) と違えば
 ///   `SegmentLengthChanged` (このときの `old`・`new` は平文の大きさ)
+/// - `moof` + `mdat` の組が複数ある断片は、組ごとの中身をつないで返す
 /// - 送信から本文の読み終わりまでを `fetch_timeout` で包む。復号は上限の外で行う (通信ではないため)
 ///
 /// # 引数
@@ -230,8 +231,12 @@ pub(crate) async fn fetch_payload(
 	.await
 	.map_err(|_| ChunkError::Timeout)??;
 	let plain = cipher.decrypt_whole(segment, &body)?;
-	let payload_start = indexed.payload_start();
-	let plain_end = payload_start.saturating_add(indexed.payload_len());
+	let plain_end = indexed
+		.parts()
+		.last()
+		.map_or(indexed.payload_start(), |part| {
+			part.start.saturating_add(part.len)
+		});
 	if plain.len() as u64 != plain_end {
 		return Err(ChunkError::SegmentLengthChanged {
 			segment,
@@ -239,12 +244,53 @@ pub(crate) async fn fetch_payload(
 			new: plain.len() as u64,
 		});
 	}
-	let start = usize::try_from(payload_start)
-		.map_err(|_| HlsError::UnexpectedShape("payload offset overflow"))?;
-	Ok(Bytes::from(plain).slice(start..))
+	join_parts(Bytes::from(plain), indexed.parts())
+}
+
+/// 解いた断片の全体から、中身の部分をつないで中身にする。部分が 1 つなら写さずに切り出す。
+///
+/// # 引数
+/// - `plain`: 解いて埋め草を外した断片の全体
+/// - `parts`: 中身の部分 (`IndexedSegment::parts`)
+///
+/// # 戻り値
+/// 中身 (部分を順につないだもの)
+///
+/// # エラー
+/// 部分が無い、部分が平文の外に出るとき `Source` (`HlsError::UnexpectedShape`)
+///
+/// # 例
+/// `let payload = join_parts(Bytes::from(plain), indexed.parts())?;`
+fn join_parts(plain: Bytes, parts: &[PayloadPart]) -> Result<Bytes, ChunkError> {
+	let outside = || ChunkError::from(HlsError::UnexpectedShape("payload part outside segment"));
+	let range = |part: &PayloadPart| -> Result<std::ops::Range<usize>, ChunkError> {
+		let start = usize::try_from(part.start).map_err(|_| outside())?;
+		let end = part
+			.start
+			.checked_add(part.len)
+			.and_then(|end| usize::try_from(end).ok())
+			.ok_or_else(outside)?;
+		if end > plain.len() {
+			return Err(outside());
+		}
+		Ok(start..end)
+	};
+	match parts {
+		[] => Err(outside()),
+		[only] => Ok(plain.slice(range(only)?)),
+		many => {
+			let mut joined = Vec::with_capacity(many.iter().map(|part| part.len as usize).sum());
+			for part in many {
+				joined.extend_from_slice(&plain[range(part)?]);
+			}
+			Ok(Bytes::from(joined))
+		}
+	}
 }
 
 /// 断片の中身から、断片のファイルの中の範囲を切り出す。写さずに中身を共有する。
+///
+/// - 位置は `payload_start() + 中身の中の位置` の形で受ける。組が複数ある断片では、中身は部分をつないだもの
 ///
 /// # 引数
 /// - `payload`: 断片の中身 (`fetch_payload` の戻り値)
