@@ -585,10 +585,11 @@ async fn connect(
 		bot_id,
 		Duration::from_secs(config.voice.access_check_timeout_secs),
 	));
+	let resolver = resolver as Arc<dyn Resolver>;
 	let registry = Arc::new(GuildRegistry::new(ActorDeps {
 		audio: audio as Arc<dyn AudioBackend>,
 		access: access as Arc<dyn VoiceAccess>,
-		resolver: resolver as Arc<dyn Resolver>,
+		resolver: Arc::clone(&resolver),
 		attachments,
 		notifier: Arc::clone(&notifier) as Arc<dyn Notifier>,
 		db: database.handles.clone(),
@@ -604,6 +605,7 @@ async fn connect(
 		catalog: Arc::clone(catalog),
 		langs,
 		bot_id,
+		resolver,
 	});
 
 	let (shard_stop, stop_receiver) = watch::channel(false);

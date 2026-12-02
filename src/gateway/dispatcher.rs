@@ -36,8 +36,8 @@ use super::page_timers::{Due, PageTimers, Settled};
 use super::permissions::is_server_admin;
 use super::ready::ReadyGate;
 use super::route::{
-	is_timed_out, page_build_budget, route, snowflake_unix_ms, unix_ms_now, AttachmentSummary,
-	IncomingMessage, Route, PAGE_BUILD_LIMIT,
+	is_timed_out, page_build_budget, route, snowflake_unix_ms, unix_ms_now, wants_warm,
+	AttachmentSummary, IncomingMessage, Route, PAGE_BUILD_LIMIT,
 };
 use crate::commands::admin::{SettingAuthor, SettingContext};
 use crate::commands::info::{help_page, history_page, queue_page, usage_text, Reply};
@@ -51,6 +51,7 @@ use crate::guild::registry::{GuildRegistry, SendError};
 use crate::guild::restore::restore_all;
 use crate::lang::GuildLangs;
 use crate::messages::{MessageCatalog, Messages};
+use crate::resolver::Resolver;
 use crate::ui::pagination::{decode, disable_all, is_expired, PageKind};
 
 /// ボイスの状態の変化をアクターへ送り直すまでの間隔。混雑時だけ使う。
@@ -85,6 +86,8 @@ pub struct DispatcherParts {
 	pub langs: Arc<GuildLangs>,
 	/// この Bot のユーザー ID
 	pub bot_id: UserId,
+	/// 解決器。Bot が待機中のギルドのボイスチャンネルに人が入ったときに、ワーカーを温めさせる
+	pub resolver: Arc<dyn Resolver>,
 }
 
 /// Gateway のイベントの振り分け役。
@@ -118,6 +121,7 @@ pub struct Dispatcher {
 	/// 聴者の数の送り直しをしているギルドと、送り直しに Bot 自身の更新が含まれるか。
 	/// 送り直しはギルドごとに 1 本にまとめる (混雑の間にボイスの更新が続いても、タスクとメールボックスの枠を増やさない)
 	voice_resends: Arc<VoiceResends>,
+	resolver: Arc<dyn Resolver>,
 }
 
 /// 聴者の数の送り直しの表。ギルドと、送り直しに Bot 自身の更新が含まれるか。
@@ -134,7 +138,7 @@ impl Dispatcher {
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// let dispatcher = Dispatcher::new(DispatcherParts { http, cache, notifier, registry, db, config, catalog, langs, bot_id });
+	/// let dispatcher = Dispatcher::new(DispatcherParts { http, cache, notifier, registry, db, config, catalog, langs, bot_id, resolver });
 	/// ```
 	pub fn new(parts: DispatcherParts) -> Arc<Self> {
 		let wait = Duration::from_secs(parts.config.gateway.ready_wait_secs);
@@ -156,6 +160,7 @@ impl Dispatcher {
 			ready: Mutex::new(ReadyGate::new(wait)),
 			mention_replies: Mutex::new(Cooldown::new(mention_interval)),
 			voice_resends: Arc::new(Mutex::new(HashMap::new())),
+			resolver: parts.resolver,
 		})
 	}
 
@@ -205,6 +210,9 @@ impl Dispatcher {
 			Event::VoiceStateUpdate(update) => {
 				if let Some(guild) = update.guild_id {
 					self.on_voice_state(guild, update.user_id);
+					let by_bot = update.user_id == self.bot_id
+						|| update.member.as_ref().is_some_and(|member| member.user.bot);
+					self.warm_if_idle(guild, update.channel_id.is_some(), by_bot);
 				}
 			}
 			_ => {}
@@ -838,6 +846,30 @@ impl Dispatcher {
 	/// ```
 	fn on_voice_state(self: &Arc<Self>, guild: GuildId, user: UserId) {
 		self.send_listeners(guild, user == self.bot_id);
+	}
+
+	/// ボイスの状態の更新を受けた。Bot 以外の利用者がボイスチャンネルに居て、Bot がそのギルドで待機中なら、ワーカーを温めさせる (`wants_warm`)。
+	///
+	/// - 人が VC に入った後の `?p` で、放置の後の接続の張り直しとプレイヤーの URL の取り直しを待たないようにする
+	/// - Bot がそのギルドのボイスチャンネルに居れば何もしない (再生中かキューを流し終えた後の待ちで、ワーカーは使われている)
+	/// - コマンドの受付の前 (起動の準備中) と終了の処理中は何もしない
+	/// - 待たない。間引き (短い間の重複、混んでいるとき) は解決器のプールが行う。ミュートなど同じチャンネルの中の更新でも呼ばれる
+	///
+	/// # 引数
+	/// - `guild`: 更新のあったギルド
+	/// - `in_channel`: 更新の後、その利用者がボイスチャンネルに居るか
+	/// - `by_bot`: 更新した利用者が Bot か
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// self.warm_if_idle(guild, update.channel_id.is_some(), by_bot);
+	/// ```
+	fn warm_if_idle(&self, guild: GuildId, in_channel: bool, by_bot: bool) {
+		let accepting = self.accepting.load(Ordering::SeqCst);
+		let bot_in_voice = self.cache.voice_state(self.bot_id, guild).is_some();
+		if wants_warm(in_channel, by_bot, accepting, bot_in_voice) {
+			self.resolver.warm_idle();
+		}
 	}
 
 	/// Bot がいるチャンネルの聴者の数をアクターへ送る。混んでいれば送り直しのタスクを起動する。

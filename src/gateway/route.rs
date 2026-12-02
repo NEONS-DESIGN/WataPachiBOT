@@ -2,6 +2,7 @@
 //! - `route` はメッセージを振り分ける。Bot、DM、起動の準備中、メンション、コマンドを見る
 //! - `setting_access` と `is_timed_out` は `?setting` を使えるかを決める
 //! - `page_build_budget` はボタンのページを作るのに使える時間を決める (snowflake の時刻を使う)
+//! - `wants_warm` はボイスの更新でワーカーを温めさせるかを決める
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -280,4 +281,21 @@ pub(crate) fn unix_ms_now() -> Option<u64> {
 pub fn page_build_budget(pressed_unix_ms: u64, received_unix_ms: u64) -> Duration {
 	let delay = Duration::from_millis(received_unix_ms.saturating_sub(pressed_unix_ms));
 	PAGE_BUILD_LIMIT.saturating_sub(delay.min(MAX_TRUSTED_EVENT_DELAY))
+}
+
+/// ボイスの状態の更新を受けて、ワーカーを温めさせるか (Bot が待機中のギルドの VC に人が入った)。
+///
+/// # 引数
+/// - `in_channel`: 更新の後、その利用者がボイスチャンネルに居るか
+/// - `by_bot`: 更新した利用者が Bot か (この Bot を含む)
+/// - `accepting`: コマンドを受け付けているか (起動の準備中と終了の処理中は false)
+/// - `bot_in_voice`: この Bot がそのギルドのボイスチャンネルに居るか
+///
+/// # 戻り値
+/// 受付中で、Bot 以外の利用者がボイスチャンネルに居て、この Bot がそのギルドで待機中なら true
+///
+/// # 例
+/// `if wants_warm(update.channel_id.is_some(), is_bot, accepting, bot_in_voice) { resolver.warm_idle(); }`
+pub fn wants_warm(in_channel: bool, by_bot: bool, accepting: bool, bot_in_voice: bool) -> bool {
+	in_channel && !by_bot && accepting && !bot_in_voice
 }

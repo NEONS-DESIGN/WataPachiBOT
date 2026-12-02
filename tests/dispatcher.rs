@@ -21,7 +21,7 @@ use watapachi_bot::gateway::page_timers::{Due, PageTimers, Settled};
 use watapachi_bot::gateway::ready::ReadyGate;
 use watapachi_bot::gateway::route::{
 	is_timed_out, page_build_budget, route, setting_access, snowflake_unix_ms, unix_secs,
-	AttachmentSummary, IncomingMessage, Route, SettingAccess, MAX_TRUSTED_EVENT_DELAY,
+	wants_warm, AttachmentSummary, IncomingMessage, Route, SettingAccess, MAX_TRUSTED_EVENT_DELAY,
 	PAGE_BUILD_LIMIT,
 };
 use watapachi_bot::guild::message::GuildCommand;
@@ -587,4 +587,16 @@ async fn page_timers_unknown_message_is_gone() {
 		timers.due(MessageId::new(9), 0, tokio::time::Instant::now()),
 		Due::Gone
 	));
+}
+
+/// Bot が待機中のギルドの VC に人が居るときだけ、ワーカーを温めさせること。
+#[test]
+fn warm_only_when_a_person_is_in_voice_and_the_bot_is_idle() {
+	// wants_warm(in_channel, by_bot, accepting, bot_in_voice)
+	assert!(wants_warm(true, false, true, false));
+	// 退出の更新、Bot の更新、起動の準備中・終了中、Bot がそのギルドの VC に居るときは温めない
+	assert!(!wants_warm(false, false, true, false));
+	assert!(!wants_warm(true, true, true, false));
+	assert!(!wants_warm(true, false, false, false));
+	assert!(!wants_warm(true, false, true, true));
 }
