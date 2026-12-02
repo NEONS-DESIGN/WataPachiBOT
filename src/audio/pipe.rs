@@ -227,7 +227,8 @@ struct PipeReader {
 	cancel: PipeCancel,
 	/// 標準出力の終わりを見て、終了コードの確認を始めたか
 	at_eof: bool,
-	/// 子の作業ディレクトリ。`container` (子の kill) より後に捨てるため最後に置く
+	/// 子の作業ディレクトリ。`container` (子の kill) より後に捨てるため最後に置く。
+	/// 子の終了は別スレッドで進むため、捨てたときに消せないことが多い (次の片付けで消える)
 	_work: Option<PipeWorkDir>,
 }
 
@@ -376,6 +377,29 @@ impl Read for PipeReader {
 	}
 }
 
+/// 子の実行ファイルのパスを、作業ディレクトリを変えても同じものを指す形にする。
+///
+/// - 親のある相対パス (`worker/envs/.../python.exe`) は、Bot の作業ディレクトリを基準に絶対パスにする
+/// - 区切りの無い名前 (`python`) は PATH から探すためそのまま。絶対パスにできなければそのまま
+///
+/// # 引数
+/// - `program`: 実行ファイルのパス
+///
+/// # 戻り値
+/// 起動に使うパス
+///
+/// # 例
+/// `let program = absolute_program(&spec.python);`
+fn absolute_program(program: &Path) -> PathBuf {
+	let has_parent = program
+		.parent()
+		.is_some_and(|parent| !parent.as_os_str().is_empty());
+	if !has_parent {
+		return program.to_path_buf();
+	}
+	std::path::absolute(program).unwrap_or_else(|_| program.to_path_buf())
+}
+
 /// 子の作業ディレクトリを作る。置き場が無ければ None。
 ///
 /// - 作れなければ警告を残して None を返す (再生は Bot の作業ディレクトリのまま続ける)
@@ -413,7 +437,7 @@ impl PipeInput {
 	/// - 標準入力は閉じ、標準出力はパイプにする。標準エラーは読み取りスレッドへ渡す
 	/// - `job` (Bot 全体) と子ごとの Job の両方に入れる。子ごとの Job は取り消しの口が持つ
 	/// - `spec.work` があれば子ごとの作業ディレクトリを作って子の作業ディレクトリにし、python のパスを絶対パスにする
-	///   (相対パスの解釈が作業ディレクトリで変わらないように)。作れなければ警告を残し、Bot の作業ディレクトリのまま起動する
+	///   (相対パスの解釈が作業ディレクトリで変わらないように。区切りの無い名前は PATH から探すためそのまま)。作れなければ警告を残し、Bot の作業ディレクトリのまま起動する
 	///
 	/// # 引数
 	/// - `spec`: 起動方法
@@ -433,9 +457,7 @@ impl PipeInput {
 		let work = acquire_work_dir(spec.work.as_ref());
 		let mut command = match &work {
 			Some(work) => {
-				let python =
-					std::path::absolute(&spec.python).unwrap_or_else(|_| spec.python.clone());
-				let mut command = Command::new(python);
+				let mut command = Command::new(absolute_program(&spec.python));
 				command.current_dir(work.path());
 				command
 			}

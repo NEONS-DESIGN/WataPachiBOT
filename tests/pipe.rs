@@ -193,10 +193,21 @@ fn child_runs_in_own_work_dir_and_leftovers_are_swept() {
 		assert!(Instant::now() < deadline, "5 秒以内に子が終わらない");
 		std::thread::sleep(Duration::from_millis(100));
 	}
-	// 捨てたときに消せなかった (子がまだ終わっていなかった) ものも、次の起動の前の片付けで消える
-	let next = dirs.acquire().unwrap();
-	assert!(!cwd.exists(), "前の子のディレクトリが残っている");
-	assert!(next.path().is_dir());
+	// 捨てたときに消せなかった (子がまだ終わっていなかった) ものも、次の起動の前の片付けで消える。
+	// ウイルス対策などが一瞬つかむことがあるため、期限まで片付けを繰り返す
+	let deadline = Instant::now() + Duration::from_secs(5);
+	loop {
+		let next = dirs.acquire().unwrap();
+		assert!(next.path().is_dir());
+		if !cwd.exists() {
+			break;
+		}
+		assert!(
+			Instant::now() < deadline,
+			"前の子のディレクトリが残っている"
+		);
+		std::thread::sleep(Duration::from_millis(100));
+	}
 }
 
 /// 取り消しで子が終わり、読み取りが終わること。取り消した子は失敗として記録しないこと。
@@ -291,6 +302,11 @@ fn spec_from_config_builds_ytdlp_args() {
 	assert_eq!(spec.python, python);
 	assert_eq!(&spec.args[..2], ["-m", "yt_dlp"]);
 	assert!(spec.args.windows(2).any(|w| w == ["-o", "-"]));
+	// 子の作業ディレクトリの置き場は paths.pipe_work
+	assert_eq!(
+		spec.work.as_ref().map(|work| work.root().to_path_buf()),
+		Some(config.paths.pipe_work.clone())
+	);
 	// Cookie の指定は別の欄に持ち、SoundCloud 用の写しでは外れる
 	assert_eq!(spec.cookie_args, ["--cookies-from-browser", "firefox"]);
 	assert!(!spec.args.contains(&"--cookies-from-browser".to_owned()));
