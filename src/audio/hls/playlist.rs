@@ -41,6 +41,8 @@ const TAG_SESSION_KEY: &str = "#EXT-X-SESSION-KEY:";
 const TAG_BYTERANGE: &str = "#EXT-X-BYTERANGE";
 /// 断片の並びの切れ目 (初期化の断片の切り替えなど)。
 const TAG_DISCONTINUITY: &str = "#EXT-X-DISCONTINUITY";
+/// 区切りの番号 (使わない印。`TAG_DISCONTINUITY` で始まるが断らない)。
+const TAG_DISCONTINUITY_SEQUENCE: &str = "#EXT-X-DISCONTINUITY-SEQUENCE:";
 /// 親の一覧 (画質ごとの一覧を指すもの)。
 const TAG_STREAM_INF: &str = "#EXT-X-STREAM-INF:";
 /// VOD の一覧の種類の値。
@@ -513,7 +515,9 @@ pub fn parse_playlist(
 			read_key_tag(value, is_session, &context, &mut key)?;
 		} else if line.starts_with(TAG_BYTERANGE) {
 			return Err(HlsError::ByteRange);
-		} else if line == TAG_DISCONTINUITY {
+		} else if line.starts_with(TAG_DISCONTINUITY)
+			&& !line.starts_with(TAG_DISCONTINUITY_SEQUENCE)
+		{
 			return Err(HlsError::UnexpectedShape("EXT-X-DISCONTINUITY"));
 		} else if line.starts_with(TAG_STREAM_INF) {
 			return Err(HlsError::UnexpectedShape("master playlist"));
@@ -804,15 +808,11 @@ mod tests {
 				)
 			})
 			.collect();
-		text.replacen(
-			"#EXT-X-TARGETDURATION:6
-",
-			&format!(
-				"#EXT-X-TARGETDURATION:6
-{extra}"
-			),
-			1,
-		)
+		let anchor = "#EXT-X-TARGETDURATION:6
+";
+		let result = text.replacen(anchor, &format!("{anchor}{extra}"), 1);
+		assert!(result.contains(&extra), "足す先の行が一覧に無い");
+		result
 	}
 
 	#[test]
@@ -837,12 +837,19 @@ mod tests {
 
 	#[test]
 	fn discontinuity_is_still_rejected() {
-		// 区切りの印そのものは、これまで通り断る
-		let text = with_extra_lines(&playlist_with(&[], false, None), &["#EXT-X-DISCONTINUITY"]);
-		assert_eq!(
-			parse_playlist(&text, &base(), &policy(), 2000, Encryption::Reject).unwrap_err(),
-			HlsError::UnexpectedShape("EXT-X-DISCONTINUITY")
-		);
+		// 区切りの印と、その印で始まる別の形は断る (SEQUENCE だけが読み飛ばせる)
+		for line in [
+			"#EXT-X-DISCONTINUITY",
+			"#EXT-X-DISCONTINUITY:",
+			"#EXT-X-DISCONTINUITYX",
+		] {
+			let text = with_extra_lines(&playlist_with(&[], false, None), &[line]);
+			assert_eq!(
+				parse_playlist(&text, &base(), &policy(), 2000, Encryption::Reject).unwrap_err(),
+				HlsError::UnexpectedShape("EXT-X-DISCONTINUITY"),
+				"{line}"
+			);
+		}
 	}
 
 	#[test]
