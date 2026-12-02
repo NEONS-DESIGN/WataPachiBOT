@@ -310,6 +310,33 @@ fn ready_gate_ignores_second_ready() {
 	assert!(!gate.poll(t1 + WAIT * 2));
 }
 
+/// 開いた後の `Ready` (再開できない再接続) では、載っていたギルドを作り直し中にし、
+/// そのギルドの `GuildCreate` か期限で外すこと。開く前は作り直し中にしないこと。
+#[test]
+fn ready_gate_marks_guilds_rebuilding_after_reconnect() {
+	let mut gate = ReadyGate::new(WAIT);
+	let t0 = Instant::now();
+	gate.on_ready([G1, G2], t0);
+	assert!(!gate.is_rebuilding(G1, t0), "開く前は作り直し中にしない");
+	gate.on_guild_create(G1);
+	gate.on_guild_create(G2);
+	assert!(gate.poll(t0));
+
+	let t1 = t0 + Duration::from_secs(60);
+	gate.on_ready([G1, G2], t1);
+	assert!(gate.is_rebuilding(G1, t1));
+	assert!(gate.is_rebuilding(G2, t1));
+	assert!(
+		!gate.is_rebuilding(G3, t1),
+		"載っていないギルドは作り直し中にしない"
+	);
+	gate.on_guild_create(G1);
+	assert!(!gate.is_rebuilding(G1, t1), "GuildCreate で外す");
+	assert!(gate.is_rebuilding(G2, t1 + WAIT - Duration::from_millis(1)));
+	assert!(!gate.is_rebuilding(G2, t1 + WAIT), "期限を過ぎたら外す");
+	assert!(!gate.poll(t1 + WAIT), "再接続では開き直さない (復元しない)");
+}
+
 #[test]
 fn ready_gate_second_ready_while_waiting_keeps_first_deadline() {
 	let mut gate = ReadyGate::new(WAIT);

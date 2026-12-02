@@ -1038,6 +1038,9 @@ pub enum ResolveError {
 	/// 利用できるワーカーが無い。
 	#[error("利用できるワーカーがありません")]
 	Unavailable,
+	/// 利用者が待つ解決の待ち行列が満杯で、要求を受け付けなかった。
+	#[error("解決の待ち行列が満杯です")]
+	Busy,
 	/// 回数制限のため、プール全体で解決を止めている。retry_at を過ぎたらやり直してよい
 	#[error("YouTube の利用制限のため解決を一時停止しています")]
 	Paused { retry_at: tokio::time::Instant },

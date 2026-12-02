@@ -14,6 +14,7 @@
 pub mod attachments;
 pub mod bot_permissions;
 pub mod cache_view;
+pub mod cooldown;
 pub mod dispatcher;
 pub mod notifier;
 pub mod page_timers;

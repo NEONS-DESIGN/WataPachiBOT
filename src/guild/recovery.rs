@@ -223,7 +223,10 @@ impl TrackAttempts {
 					notify: self.take_rate_limit_notice(),
 				};
 			}
-			ResolveError::Timeout | ResolveError::WorkerDied | ResolveError::Unavailable => {
+			ResolveError::Timeout
+			| ResolveError::WorkerDied
+			| ResolveError::Unavailable
+			| ResolveError::Busy => {
 				if self.resolve_retries >= policy.max_retries {
 					return ResolveAction::Skip(SkipReason::Other);
 				}
@@ -620,6 +623,7 @@ mod tests {
 			ResolveError::Timeout,
 			ResolveError::WorkerDied,
 			ResolveError::Unavailable,
+			ResolveError::Busy,
 		] {
 			let mut a = TrackAttempts::default();
 			let actions: Vec<ResolveAction> = (0..4)

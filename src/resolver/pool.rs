@@ -261,6 +261,8 @@ struct Manager {
 	interactive: VecDeque<Task>,
 	prefetch: VecDeque<Task>,
 	reserved: usize,
+	/// `interactive` の長さの上限 (`worker.interactive_queue_limit`)。
+	interactive_limit: usize,
 	stopping: bool,
 	stop_signal: watch::Sender<bool>,
 	shutdown_waiters: Vec<oneshot::Sender<()>>,
@@ -335,6 +337,8 @@ impl Manager {
 
 	/// 要求を待ち行列へ入れる。終了中なら失敗を返す。
 	///
+	/// - 新しい Interactive の要求は、待ち行列が上限 (`interactive_limit`) に達していれば `Busy` で断る。
+	///   取り下げた要求を先に外してから数える。再試行 (`front`) は先に受け付けた要求のため断らない
 	/// # 引数
 	/// - `task`: 要求
 	/// - `front`: 先頭へ入れるか。再試行は先に来た要求なので先頭へ戻す
@@ -345,6 +349,18 @@ impl Manager {
 		if self.stopping {
 			let _ = task.reply.send(Err(ResolveError::Unavailable));
 			return;
+		}
+		if task.priority == Priority::Interactive && !front {
+			self.interactive.retain(|queued| !queued.reply.is_closed());
+			if self.interactive.len() >= self.interactive_limit {
+				tracing::warn!(
+					queued = self.interactive.len(),
+					limit = self.interactive_limit,
+					"解決の待ち行列が満杯のため、要求を断ります"
+				);
+				let _ = task.reply.send(Err(ResolveError::Busy));
+				return;
+			}
 		}
 		let queue = self.queue_mut(task.priority);
 		if front {
@@ -830,8 +846,35 @@ enum Served {
 	Stop { force: bool },
 	/// ワーカーが使えなくなった。
 	Failed,
-	/// 入れ替えの指示を受けた。
-	Replace(ReplaceRequest),
+	/// 入れ替え先のワーカーが ping に答えた。古いものを閉じて、こちらへ切り替える。
+	Swap {
+		process: Box<WorkerProcess>,
+		generation: u64,
+		request: ReplaceRequest,
+	},
+}
+
+/// 入れ替え先のワーカーの確かめ (別のタスクで ping を待つ)。終われば、ワーカーと ping の結果を返す。
+type ReplacementCheck = tokio::task::JoinHandle<(WorkerProcess, Result<Value, CallError>)>;
+
+/// 入れ替えの途中の状態。入れ替え先を確かめている間も、古いワーカーで要求を受ける。
+struct Replacement {
+	check: ReplacementCheck,
+	generation: u64,
+	request: ReplaceRequest,
+}
+
+/// 入れ替え先の確かめが終わるのを待つ。入れ替えの途中でなければ終わらない (select の条件で除く)。
+///
+/// # 例
+/// `checked = wait_replacement(&mut replacement), if replacement.is_some() => { ... }`
+async fn wait_replacement(
+	replacement: &mut Option<Replacement>,
+) -> Result<(WorkerProcess, Result<Value, CallError>), tokio::task::JoinError> {
+	match replacement.as_mut() {
+		Some(replacement) => (&mut replacement.check).await,
+		None => std::future::pending().await,
+	}
 }
 
 /// 全体の終了の合図を待つ。
@@ -897,44 +940,51 @@ impl Slot {
 			events: self.events.clone(),
 		};
 		let mut delay = None;
+		// 入れ替え先へ切り替えるときの、serve の中で ping を確かめ済みのワーカーと依頼
+		let mut swapped: Option<(WorkerProcess, ReplaceRequest)> = None;
 		loop {
-			if let Some(delay) = delay.take() {
-				if !self.wait_backoff(delay).await {
-					return;
-				}
-			}
-			// 入れ替えで閉じた直後などに終了が始まっていれば、新しく起動しない。
-			// 値はすぐ写し取り、読み取りロックを await へ持ち越さない
-			let stop = *self.stop_signal.borrow();
-			if stop {
-				return;
-			}
-			let Some(mut process) = self.start_process() else {
-				delay = Some(self.backoff.advance());
-				continue;
-			};
-			let request = self.pending_replace.take();
-			// 準備を終えて ping に答えるまで受付に入れない。この間、要求は待ち行列で待つ
-			match self.verify(&mut process).await {
-				Verified::Answered => {}
-				Verified::Stopped => {
-					process.kill().await;
-					return;
-				}
-				Verified::NoAnswer => {
-					// 落としてから返す。返った後に依頼元が環境を消しても、使用中のファイルが無い
-					process.kill().await;
-					if request.is_some() {
-						self.notify(Event::Down(self.index));
-					} else {
-						// 起動の失敗と同じに扱う。動く台が無ければ待ち行列の要求を待たせ続けない
-						self.notify(Event::SpawnFailed(self.index));
+			let (mut process, request) = if let Some((process, request)) = swapped.take() {
+				(process, Some(request))
+			} else {
+				if let Some(delay) = delay.take() {
+					if !self.wait_backoff(delay).await {
+						return;
 					}
-					answer(request, ReplaceOutcome::Failed);
+				}
+				// 閉じた直後などに終了が始まっていれば、新しく起動しない。
+				// 値はすぐ写し取り、読み取りロックを await へ持ち越さない
+				let stop = *self.stop_signal.borrow();
+				if stop {
+					return;
+				}
+				let Some(mut process) = self.start_process() else {
 					delay = Some(self.backoff.advance());
 					continue;
+				};
+				let request = self.pending_replace.take();
+				// 準備を終えて ping に答えるまで受付に入れない。この間、要求は待ち行列で待つ
+				match self.verify(&mut process).await {
+					Verified::Answered => {}
+					Verified::Stopped => {
+						process.kill().await;
+						return;
+					}
+					Verified::NoAnswer => {
+						// 落としてから返す。返った後に依頼元が環境を消しても、使用中のファイルが無い
+						process.kill().await;
+						if request.is_some() {
+							self.notify(Event::Down(self.index));
+						} else {
+							// 起動の失敗と同じに扱う。動く台が無ければ待ち行列の要求を待たせ続けない
+							self.notify(Event::SpawnFailed(self.index));
+						}
+						answer(request, ReplaceOutcome::Failed);
+						delay = Some(self.backoff.advance());
+						continue;
+					}
 				}
-			}
+				(process, request)
+			};
 			self.notify(Event::Ready(self.index));
 			// Ready の後に返す。次の台の入れ替えが始まる時点でこの台が受付に戻っている
 			answer(request, ReplaceOutcome::Done);
@@ -955,9 +1005,15 @@ impl Slot {
 					process.kill().await;
 					delay = Some(self.backoff.advance());
 				}
-				Served::Replace(request) => {
-					process.close(EXIT_GRACE).await;
-					self.pending_replace = Some(request);
+				Served::Swap {
+					process: next,
+					generation,
+					request,
+				} => {
+					// 古いものは裏で閉じる (閉じる待ちの間も、新しいワーカーで要求を受ける)
+					tokio::spawn(process.close(EXIT_GRACE));
+					self.generation = Some(generation);
+					swapped = Some((*next, request));
 				}
 			}
 		}
@@ -1005,6 +1061,66 @@ impl Slot {
 				None
 			}
 		}
+	}
+
+	/// 入れ替え先のワーカーを、今の起動方法で起動する (古いワーカーは動かしたまま)。
+	///
+	/// - `start_process` と違い、失敗を管理タスクへ知らせない (古いワーカーで受付を続けるため)
+	///
+	/// # 戻り値
+	/// 起動したワーカーと、その起動方法の世代
+	///
+	/// # エラー
+	/// 起動できない場合
+	///
+	/// # 例
+	/// `let (process, generation) = self.spawn_replacement()?;`
+	fn spawn_replacement(&self) -> std::io::Result<(WorkerProcess, u64)> {
+		let current = self.current.load_full();
+		let mut spec = current.spec.clone();
+		spec.args.extend([
+			REQUEST_BUDGET_ARG.to_owned(),
+			self.request_budget_secs.to_string(),
+		]);
+		let process = WorkerProcess::spawn(&spec, &self.job)?;
+		Ok((process, current.generation))
+	}
+
+	/// 入れ替えの指示を受ける。入れ替え先を起動し、ping の確かめを別のタスクで始める。
+	///
+	/// - 確かめの間も古いワーカーで要求を受けるため、管理タスクへ `Ready` を返す
+	/// - 起動できなければ依頼に失敗を返す (古いワーカーはそのまま)
+	///
+	/// # 引数
+	/// - `request`: 入れ替えの依頼
+	///
+	/// # 戻り値
+	/// 始めた入れ替え。起動できなければ None
+	///
+	/// # 例
+	/// `replacement = self.begin_replacement(request);`
+	fn begin_replacement(&self, request: ReplaceRequest) -> Option<Replacement> {
+		let started = match self.spawn_replacement() {
+			Ok((mut process, generation)) => {
+				let limit = self.startup_timeout;
+				let check = tokio::spawn(async move {
+					let result = process.call(&WorkerRequest::Ping, limit).await;
+					(process, result)
+				});
+				Some(Replacement {
+					check,
+					generation,
+					request,
+				})
+			}
+			Err(error) => {
+				tracing::error!(slot = self.index, %error, "入れ替え先のワーカーを起動できません");
+				request.answer(ReplaceOutcome::Failed);
+				None
+			}
+		};
+		self.notify(Event::Ready(self.index));
+		started
 	}
 
 	/// 再起動の待ち時間を過ごす。
@@ -1108,38 +1224,68 @@ impl Slot {
 		let mut ping =
 			tokio::time::interval_at(Instant::now() + self.ping_interval, self.ping_interval);
 		ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
-		loop {
+		// 入れ替え先を確かめている間の状態。確かめの間も古いワーカーで要求を受ける
+		let mut replacement: Option<Replacement> = None;
+		let served = loop {
 			tokio::select! {
 				biased;
-				_ = stopped(&mut self.stop_signal) => return Served::Stop { force: false },
+				_ = stopped(&mut self.stop_signal) => break Served::Stop { force: false },
+				checked = wait_replacement(&mut replacement), if replacement.is_some() => {
+					let Some(done) = replacement.take() else {
+						continue;
+					};
+					match checked {
+						Ok((next, Ok(_))) => {
+							break Served::Swap {
+								process: Box::new(next),
+								generation: done.generation,
+								request: done.request,
+							};
+						}
+						Ok((next, Err(error))) => {
+							tracing::error!(slot = self.index, %error, "入れ替え先のワーカーが ping に答えません");
+							// 落としてから返す。返った後に依頼元が環境を消しても、使用中のファイルが無い
+							next.kill().await;
+							done.request.answer(ReplaceOutcome::Failed);
+						}
+						Err(error) => {
+							tracing::error!(slot = self.index, %error, "入れ替え先の確かめのタスクが異常終了しました");
+							done.request.answer(ReplaceOutcome::Failed);
+						}
+					}
+				}
 				command = self.commands.recv() => match command {
-					None => return Served::Stop { force: false },
+					None => break Served::Stop { force: false },
 					Some(SlotCommand::Replace(request)) => {
 						if self.generation == Some(request.target) {
 							// すでに目的の世代の起動方法で動いている (入れ替えの途中で再起動した台など)
 							self.notify(Event::Ready(self.index));
 							request.answer(ReplaceOutcome::Done);
+						} else if replacement.is_some() {
+							// 入れ替えは 1 台ずつ順に行うため、通常は来ない
+							self.notify(Event::Ready(self.index));
+							request.answer(ReplaceOutcome::Failed);
 						} else {
-							return Served::Replace(request);
+							replacement = self.begin_replacement(request);
 						}
 					}
 					Some(SlotCommand::Run(task)) => {
 						if let Some(served) = self.run_task(process, task).await {
-							return served;
+							break served;
 						}
 						ping.reset();
 					}
 					Some(SlotCommand::Ping) => {
 						let limit = self.ping_timeout;
 						match self.call(process, &WorkerRequest::Ping, limit).await {
-							None => return Served::Stop { force: true },
+							None => break Served::Stop { force: true },
 							Some(Ok(_)) | Some(Err(CallError::Rejected { .. })) => {
 								self.backoff.reset();
 								self.notify(Event::Ready(self.index));
 							}
 							Some(Err(error)) => {
 								tracing::warn!(%error, "ワーカーが ping に答えません");
-								return Served::Failed;
+								break Served::Failed;
 							}
 						}
 					}
@@ -1150,13 +1296,23 @@ impl Slot {
 						Ok(_) => tracing::warn!("ワーカーが要求の無い出力をしました"),
 						Err(error) => tracing::warn!(%error, "ワーカーの標準出力を読めません"),
 					}
-					return Served::Failed;
+					break Served::Failed;
 				}
 				// 自分で ping を始めない。空いていれば管理タスクが Busy にしてから Ping を返す。
 				// こうすると ping の間に要求が割り当てられず、利用者を待たせない
 				_ = ping.tick() => self.notify(Event::PingDue(self.index)),
 			}
+		};
+		// 入れ替えの途中で終わったら、入れ替え先を止めて依頼に返す (タスクの中止で入れ替え先は落ちる)
+		if let Some(pending) = replacement.take() {
+			pending.check.abort();
+			let outcome = match served {
+				Served::Stop { .. } => ReplaceOutcome::Stopped,
+				_ => ReplaceOutcome::Failed,
+			};
+			pending.request.answer(outcome);
 		}
+		served
 	}
 
 	/// 要求を 1 件実行し、結果を呼び出し元へ返す。
@@ -1304,6 +1460,8 @@ pub struct WorkerPool {
 	/// 完了の通知は全体の終了でも必ず返るため止まらない。
 	rolling: Mutex<()>,
 	pause: Arc<PauseGate>,
+	/// 1 つの要求の返事を待つ上限 (`worker.queue_wait_timeout_secs`)。
+	queue_wait: Duration,
 }
 
 impl WorkerPool {
@@ -1375,6 +1533,7 @@ impl WorkerPool {
 			interactive: VecDeque::new(),
 			prefetch: VecDeque::new(),
 			reserved: config.prefetch_reserved_workers as usize,
+			interactive_limit: (config.interactive_queue_limit as usize).max(1),
 			stopping: false,
 			stop_signal: stop_sender,
 			shutdown_waiters: Vec::new(),
@@ -1388,6 +1547,7 @@ impl WorkerPool {
 			worker_count,
 			rolling: Mutex::new(()),
 			pause,
+			queue_wait: Duration::from_secs(config.queue_wait_timeout_secs.max(1)),
 		}
 	}
 
@@ -1550,8 +1710,18 @@ impl WorkerClient for WorkerPool {
 		self.events
 			.send(Event::Submit(task))
 			.map_err(|_| ResolveError::Unavailable)?;
-		// 送信側の破棄は、実行タスクの消失か全体の終了を意味する
-		answer.await.unwrap_or(Err(ResolveError::Unavailable))
+		// 送信側の破棄は、実行タスクの消失か全体の終了を意味する。
+		// 上限を過ぎたら受け口を捨てる。待ち行列の要求は次の割り当てで外れ、実行中の要求の結果は捨てられる
+		match tokio::time::timeout(self.queue_wait, answer).await {
+			Ok(result) => result.unwrap_or(Err(ResolveError::Unavailable)),
+			Err(_) => {
+				tracing::warn!(
+					wait_secs = self.queue_wait.as_secs(),
+					"解決の返事を待つ上限を過ぎました"
+				);
+				Err(ResolveError::Timeout)
+			}
+		}
 	}
 }
 

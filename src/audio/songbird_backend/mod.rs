@@ -1314,6 +1314,15 @@ impl VoiceSession for SongbirdSession {
 		self.read_health()
 	}
 
+	/// 今の曲の入力の読み取りが `INPUT_STALL_GRACE` 以上続いていれば、取得を待って止まっているとみなす。
+	fn input_waiting(&self) -> bool {
+		self.current.as_ref().is_some_and(|slot| {
+			slot.activity
+				.reading_for()
+				.is_some_and(|reading| reading >= INPUT_STALL_GRACE)
+		})
+	}
+
 	/// 接続からアクターが受け取るまでに積んだイベントを送り始める (`EventSink::arm`)。
 	fn activate(&mut self) {
 		self.sink.arm();

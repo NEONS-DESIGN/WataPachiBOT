@@ -27,6 +27,7 @@ use tokio::process::Command;
 
 use crate::config::Config;
 use crate::platform::job::Job;
+use crate::platform::suspended::{self, CREATE_SUSPENDED};
 use crate::platform::CREATE_NO_WINDOW;
 use crate::resolver::process::{WorkerProcess, WorkerSpec};
 use crate::resolver::protocol::WorkerRequest;
@@ -125,16 +126,21 @@ impl UvTools {
 			.stdout(Stdio::piped())
 			.stderr(Stdio::piped())
 			.kill_on_drop(true)
-			.creation_flags(CREATE_NO_WINDOW)
+			.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
 			.spawn()
 			.map_err(|error| {
 				command_error(format!("{} を起動できません: {error}", program.display()))
 			})?;
-		// 起動直後に入れる。孫が先に作られると Job から漏れる
+		// 止めた状態で起動し、Job に入れてから動かす。孫が先に作られると Job から漏れるため
+		let pid = child
+			.id()
+			.ok_or_else(|| command_error("起動したプロセスの番号がありません".to_owned()))?;
 		self.job
 			.assign(&child)
 			.and_then(|()| tree.assign(&child))
 			.map_err(|error| command_error(format!("Job へ入れられません: {error}")))?;
+		suspended::resume_process(pid)
+			.map_err(|error| command_error(format!("起動したプロセスを動かせません: {error}")))?;
 
 		// 打ち切られると child が破棄されて終了し、tree の破棄で孫も終わる
 		let output = match tokio::time::timeout(limit, child.wait_with_output()).await {

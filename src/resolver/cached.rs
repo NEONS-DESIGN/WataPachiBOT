@@ -13,6 +13,8 @@
 //! - `filesize` が無い応答は `StreamLength` で全長を取る。`available_at` が先なら、その時刻
 //!   (今から `playback.available_wait_max_secs` までに抑える) まで待ってから取る。それまで URL は 403 で拒まれるため
 //! - ミスのときのキャッシュの保存は切り離して行い、結果を待たずに返す。保存の失敗は警告ログだけにする
+//! - `resolve_cache` を使う曲 (YouTube など) の同時の解決は 1 つにまとめる (`SingleFlight`。結果を使い回せるため)。
+//!   SoundCloud とニコニコ動画の曲はまとめない (ニコニコ動画の鍵は解決ごとに 1 回しか取れないため)
 //! - SoundCloud とニコニコ動画の曲は `resolve_cache` を読まず、書かない (一覧の URL が短い時間で切れ、目録も毎回作るため)。
 //!   題名・長さ・画像の `track_meta` だけを書く。進んだ取得の MP3 (`https`) の結果も同じに扱う
 //!
@@ -45,6 +47,7 @@ use crate::guild::query::{
 };
 use crate::resolver::pool::WorkerClient;
 use crate::resolver::protocol::WorkerRequest;
+use crate::resolver::single_flight::SingleFlight;
 use crate::resolver::Resolver;
 
 /// 動画 ID からワーカーへ渡す URL を作る接頭辞。YouTube 専用のため固定値にする。
@@ -804,6 +807,8 @@ pub struct CachedResolver {
 	playback: PlaybackConfig,
 	/// SoundCloud の曲の題名が分かるまでの仮の題名 (`play.title_loading`)
 	loading_title: String,
+	/// 処理中の解決 (同じ曲の同時の解決をまとめる)
+	flights: SingleFlight<TrackKey, Result<ResolvedStream, ResolveError>>,
 }
 
 impl CachedResolver {
@@ -831,6 +836,7 @@ impl CachedResolver {
 			cache,
 			playback,
 			loading_title,
+			flights: SingleFlight::new(),
 		}
 	}
 
@@ -974,7 +980,11 @@ impl Resolver for CachedResolver {
 			Ok(None) => {}
 			Err(e) => tracing::warn!("ストリームのキャッシュ読み取りに失敗: {e}"),
 		}
-		self.fetch_stream(key, None, priority).await
+		self.flights
+			.run(key.clone(), priority, || {
+				self.fetch_stream(key, None, priority)
+			})
+			.await
 	}
 
 	async fn refresh(

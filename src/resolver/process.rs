@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 use crate::domain::ResolveErrorCode;
 use crate::platform::job::Job;
 use crate::platform::priority;
+use crate::platform::suspended::{self, CREATE_SUSPENDED};
 use crate::resolver::protocol::{parse_response_bytes, WorkerRequest, WorkerResponse};
 
 /// 強制終了の後、プロセスの回収を待つ上限。Job で落としているため通常はすぐ終わる。
@@ -114,11 +115,16 @@ impl WorkerProcess {
 			.stdout(Stdio::piped())
 			.stderr(Stdio::piped())
 			.kill_on_drop(true)
-			.creation_flags(priority::child_creation_flags())
+			.creation_flags(priority::child_creation_flags() | CREATE_SUSPENDED)
 			.spawn()?;
-		// ランチャーが実体を起動する前に入れるため、他の処理を挟まない
+		// 止めた状態で起動し、Job に入れてから動かす (ランチャーが本体を起動する前に入れるため)。
+		// 失敗したら child の破棄 (kill_on_drop) で止めた子を終わらせる
 		parent.assign(&child)?;
 		tree.assign(&child)?;
+		let pid = child
+			.id()
+			.ok_or_else(|| io::Error::other("起動したワーカーの番号がありません"))?;
+		suspended::resume_process(pid)?;
 
 		let stdin = child.stdin.take().ok_or_else(|| missing_pipe("stdin"))?;
 		let stdout = child.stdout.take().ok_or_else(|| missing_pipe("stdout"))?;

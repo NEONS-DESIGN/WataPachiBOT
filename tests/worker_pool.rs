@@ -56,6 +56,8 @@ fn config(workers: u32, reserved: u32, timeout_secs: u64) -> WorkerConfig {
 		youtube_premium: "auto".to_string(),
 		user_agent: String::new(),
 		priority_class: ProcessPriority::Normal,
+		interactive_queue_limit: 32,
+		queue_wait_timeout_secs: 3600,
 	}
 }
 
@@ -422,6 +424,48 @@ async fn prefetch_leaves_reserved_worker_free() {
 	.await;
 }
 
+/// 利用者が待つ解決の待ち行列が上限に達したら、新しい要求を `Busy` で断ること。
+/// 実行中の要求と、待ち行列にある要求はそのまま終わること。
+#[tokio::test]
+async fn interactive_queue_limit_rejects_with_busy() {
+	within(async {
+		let mut limited = config(1, 0, 30);
+		limited.interactive_queue_limit = 1;
+		let fixture = Fixture::start(limited).await;
+		let running = fixture.spawn("slow:1", Priority::Interactive);
+		// 1 台が slow:1 を実行し始めるまで待つ
+		tokio::time::sleep(Duration::from_millis(300)).await;
+		let queued = fixture.spawn("ok", Priority::Interactive);
+		tokio::time::sleep(Duration::from_millis(200)).await;
+		let rejected = fixture.submit("ok").await;
+		assert!(matches!(rejected, Err(ResolveError::Busy)), "{rejected:?}");
+		running.await.expect("タスク").expect("成功");
+		queued.await.expect("タスク").expect("成功");
+		fixture.pool.shutdown().await;
+	})
+	.await;
+}
+
+/// 返事を待つ上限を過ぎたら時間切れにすること。
+#[tokio::test]
+async fn queue_wait_timeout_returns_timeout() {
+	within(async {
+		let mut short = config(1, 0, 30);
+		short.queue_wait_timeout_secs = 1;
+		let fixture = Fixture::start(short).await;
+		let began = Instant::now();
+		let reply = fixture.submit("slow:3").await;
+		assert!(matches!(reply, Err(ResolveError::Timeout)), "{reply:?}");
+		assert!(
+			began.elapsed() < Duration::from_secs(3),
+			"{:?}",
+			began.elapsed()
+		);
+		fixture.pool.shutdown().await;
+	})
+	.await;
+}
+
 #[tokio::test]
 async fn prefetch_is_rejected_when_reservation_cannot_be_met() {
 	within(async {
@@ -746,6 +790,43 @@ async fn ping_detects_a_hung_idle_worker() {
 	.await;
 }
 
+/// 入れ替え先の起動を待つ間も、古いワーカーで要求に答えること (台数を減らさない)。
+/// 入れ替え先が答えたら切り替え、古いワーカーは終わること。
+#[tokio::test]
+async fn rolling_restart_serves_with_the_old_worker_while_starting() {
+	/// 入れ替え先の起動にかける時間。
+	const START_DELAY_SECS: &str = "2";
+	/// 古いワーカーが答えるまでの上限 (入れ替え先の起動を待てば超える)。
+	const QUICK: Duration = Duration::from_millis(1000);
+	within(async {
+		let fixture = Fixture::start(config(1, 0, 30)).await;
+		let old = fixture.pids("start");
+		let mut slow = spec(python::test_python(), &fixture.log_path(), false);
+		slow.args
+			.extend(["--start-delay".to_string(), START_DELAY_SECS.to_string()]);
+		let pool = fixture.pool.clone();
+		let restart = tokio::spawn(async move { pool.rolling_restart(Some(slow)).await });
+		tokio::time::sleep(Duration::from_millis(200)).await;
+		assert!(!restart.is_finished(), "試験の前提: 入れ替え先はまだ起動中");
+
+		let began = Instant::now();
+		let value = fixture.submit("ok").await.expect("入れ替え中も成功");
+		assert!(began.elapsed() < QUICK, "{:?}", began.elapsed());
+		assert_eq!(pid_of(&value), u64::from(old[0]), "古いワーカーが答える");
+
+		restart.await.expect("タスク").expect("入れ替えに成功");
+		let value = fixture.submit("ok").await.expect("入れ替え後も成功");
+		assert_ne!(
+			pid_of(&value),
+			u64::from(old[0]),
+			"新しいワーカーへ切り替わる"
+		);
+		assert_all_gone(&old, &fixture.marker()).await;
+		fixture.pool.shutdown().await;
+	})
+	.await;
+}
+
 #[tokio::test]
 async fn rolling_restart_keeps_serving() {
 	within(async {
@@ -906,8 +987,8 @@ async fn rolling_restart_failure_keeps_the_old_spec() {
 			}
 		);
 		fixture.submit("ok").await.expect("残りのワーカーで成功");
-		// 失敗した台も旧環境で戻る
-		fixture.wait_for_starts(3).await;
+		// 入れ替え先を起動できなかった台は、古いワーカーのまま動き続ける (起動し直さない)
+		assert_eq!(fixture.pids("start").len(), 2);
 		fixture
 			.pool
 			.rolling_restart(None)

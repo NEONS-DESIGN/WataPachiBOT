@@ -23,6 +23,7 @@ pub mod pool;
 pub mod process;
 pub mod protocol;
 pub mod routing;
+pub mod single_flight;
 pub mod soundcloud;
 
 /// 短縮リンクを扱わない解決器が返すエラーの文言。

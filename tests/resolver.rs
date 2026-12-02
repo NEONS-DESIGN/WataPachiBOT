@@ -137,6 +137,11 @@ fn vid() -> TrackKey {
 	TrackKey("abcdefghijk".to_string())
 }
 
+/// 同時の解決を重ねる試験で、偽のワーカーが応答を返すまでの待ち。
+const OVERLAP: Duration = Duration::from_millis(300);
+/// 2 つ目の解決を始めるまでの待ち (1 つ目が処理中になってから合流させる)。
+const JOIN_AFTER: Duration = Duration::from_millis(50);
+
 /// 切り離したキャッシュの保存を待つ上限。
 const SETTLE_LIMIT: Duration = Duration::from_secs(5);
 /// 保存の終わりを確かめる間隔。
@@ -191,6 +196,54 @@ async fn second_resolve_uses_cache() {
 	assert_eq!(a.url, b.url);
 	assert_eq!(b.filesize, 1000);
 	assert_eq!(b.title, "song");
+}
+
+/// 同じ曲を同時に解決すると、ワーカーへの要求は 1 回にまとまり、両方に同じ結果が返ること。
+#[tokio::test]
+async fn concurrent_resolves_share_one_request() {
+	let f = fixture(vec![resolve_reply(3600, Some(1000))]);
+	f.client.set_delay(OVERLAP);
+	let key = vid();
+	let (a, b) = tokio::join!(f.resolver.resolve(&key, Priority::Interactive), async {
+		tokio::time::sleep(JOIN_AFTER).await;
+		f.resolver.resolve(&key, Priority::Interactive).await
+	});
+	assert_eq!(f.client.requests().len(), 1);
+	assert_eq!(a.unwrap().url, b.unwrap().url);
+}
+
+/// 先読みの解決には、利用者が待つ解決が合流せず自分で解決すること。逆は合流すること。
+#[tokio::test]
+async fn interactive_does_not_join_running_prefetch() {
+	let f = fixture(vec![
+		resolve_reply(3600, Some(1000)),
+		resolve_reply(3600, Some(1000)),
+	]);
+	f.client.set_delay(OVERLAP);
+	let key = vid();
+	let (a, b) = tokio::join!(f.resolver.resolve(&key, Priority::Prefetch), async {
+		tokio::time::sleep(JOIN_AFTER).await;
+		f.resolver.resolve(&key, Priority::Interactive).await
+	});
+	assert!(a.is_ok() && b.is_ok());
+	assert_eq!(
+		f.client.requests().len(),
+		2,
+		"利用者の解決は先読みを待たない"
+	);
+
+	let g = fixture(vec![resolve_reply(3600, Some(1000))]);
+	g.client.set_delay(OVERLAP);
+	let (a, b) = tokio::join!(g.resolver.resolve(&key, Priority::Interactive), async {
+		tokio::time::sleep(JOIN_AFTER).await;
+		g.resolver.resolve(&key, Priority::Prefetch).await
+	});
+	assert!(a.is_ok() && b.is_ok());
+	assert_eq!(
+		g.client.requests().len(),
+		1,
+		"先読みは利用者の解決に合流する"
+	);
 }
 
 #[tokio::test]

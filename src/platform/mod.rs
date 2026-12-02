@@ -6,6 +6,7 @@ pub mod priority;
 pub mod service;
 pub mod single_instance;
 pub mod stop_request;
+pub mod suspended;
 
 /// 子プロセスにコンソールを持たせない起動のフラグ (Win32 の `CREATE_NO_WINDOW`)。
 ///

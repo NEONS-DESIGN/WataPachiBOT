@@ -543,6 +543,8 @@ impl GuildActor {
 	/// - 再生中 (Playing) だけ標本を取る。それ以外では基準と回数を捨てる (一時停止や曲の切替の間は送信が無いため)
 	/// - 猶予は今の曲の開始 (`TrackStarted`) を受けた時刻から数える。まだ受けていなければ判定せず、
 	///   基準と回数を捨てる (入力の準備中は送信が無いため)
+	/// - 今の曲の入力が取得を待って止まっている間 (`VoiceSession::input_waiting`) は判定しない。
+	///   取得の詰まりでは送信が止まるが接続は正常なため、抜けて入り直さない (基準と回数は残す)
 	/// - 開始からの時間が `playback.skip_streak_reset_secs` 以上なら、判定の前に `skip_streak` を 0 に戻す。
 	///   起点は猶予と同じで、`?move` や聞き手が戻ったときに取り直した時刻から数える。
 	///   一時停止の間は確かめないが、時間には含める (再開の後の最初の確認で数え直す)
@@ -552,8 +554,8 @@ impl GuildActor {
 	/// self.check_health().await;
 	/// ```
 	pub(super) async fn check_health(&mut self) {
-		let sample = match (self.state, self.voice.as_ref()) {
-			(PlayerState::Playing, Some(voice)) => voice.health(),
+		let (sample, input_waiting) = match (self.state, self.voice.as_ref()) {
+			(PlayerState::Playing, Some(voice)) => (voice.health(), voice.input_waiting()),
 			_ => {
 				self.sup.judge.reset();
 				return;
@@ -571,6 +573,13 @@ impl GuildActor {
 				"曲が流れたため飛ばしの連続を数え直します"
 			);
 			self.sup.skip_streak = 0;
+		}
+		if input_waiting {
+			tracing::debug!(
+				guild = self.guild.get(),
+				"入力の取得を待っているため、健全性を判定しません"
+			);
+			return;
 		}
 		// 送信の状態を追うための記録 (毎秒出るため debug)。無音の原因を調べるときに使う
 		tracing::debug!(

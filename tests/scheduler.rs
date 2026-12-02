@@ -219,6 +219,8 @@ fn worker_config() -> WorkerConfig {
 		youtube_premium: "auto".to_owned(),
 		user_agent: String::new(),
 		priority_class: ProcessPriority::Normal,
+		interactive_queue_limit: 32,
+		queue_wait_timeout_secs: 3600,
 	}
 }
 

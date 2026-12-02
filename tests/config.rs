@@ -10,8 +10,10 @@ use watapachi_bot::audio::limits::VoiceLimits;
 use watapachi_bot::config::{
 	ActivityKind, Config, ConfigError, HlsSourceConfig, ProcessPriority,
 	DEFAULT_ACCESS_CHECK_TIMEOUT_SECS, DEFAULT_ACTIVITY_KIND, DEFAULT_BOT_PRIORITY,
-	DEFAULT_LEAVE_CONFIRM_TIMEOUT_MS, DEFAULT_PING_TIMEOUT_SECS, DEFAULT_SKIP_STREAK_RESET_SECS,
-	DEFAULT_WORKER_PRIORITY, MAX_DURATION_SECS, MAX_LEAVE_CONFIRM_TIMEOUT_MS,
+	DEFAULT_INTERACTIVE_QUEUE_LIMIT, DEFAULT_LEAVE_CONFIRM_TIMEOUT_MS,
+	DEFAULT_MENTION_REPLY_INTERVAL_SECS, DEFAULT_PING_TIMEOUT_SECS,
+	DEFAULT_QUEUE_WAIT_TIMEOUT_SECS, DEFAULT_SKIP_STREAK_RESET_SECS, DEFAULT_WORKER_PRIORITY,
+	MAX_DURATION_SECS, MAX_INTERACTIVE_QUEUE_LIMIT, MAX_LEAVE_CONFIRM_TIMEOUT_MS,
 	MAX_RESTORE_STAGGER_MS, MAX_SHUTDOWN_TIMEOUT_SECS, MAX_WORKER_COUNT,
 };
 use watapachi_bot::lang::Lang;
@@ -790,6 +792,54 @@ fn replace_priority(value: &str) -> String {
 		})
 		.collect::<Vec<_>>()
 		.join("\n")
+}
+
+/// メンションの案内の間隔は、省略すると既定値になり、0 を受け付けること。
+#[test]
+fn mention_reply_interval_defaults() {
+	let omitted = example_text()
+		.lines()
+		.filter(|line| !line.starts_with("mention_reply_interval_secs = "))
+		.collect::<Vec<_>>()
+		.join("\n");
+	let config = load_text(&omitted).unwrap();
+	assert_eq!(
+		config.gateway.mention_reply_interval_secs,
+		DEFAULT_MENTION_REPLY_INTERVAL_SECS
+	);
+	let zero = load_text(&replace_line("mention_reply_interval_secs", 0)).unwrap();
+	assert_eq!(zero.gateway.mention_reply_interval_secs, 0);
+}
+
+/// 解決の待ち行列の上限と返事を待つ上限は、省略すると既定値になり、範囲の外を断ること。
+#[test]
+fn queue_limits_default_and_range() {
+	let omitted = example_text()
+		.lines()
+		.filter(|line| {
+			!line.starts_with("interactive_queue_limit = ")
+				&& !line.starts_with("queue_wait_timeout_secs = ")
+		})
+		.collect::<Vec<_>>()
+		.join("\n");
+	let config = load_text(&omitted).unwrap();
+	assert_eq!(
+		config.worker.interactive_queue_limit,
+		DEFAULT_INTERACTIVE_QUEUE_LIMIT
+	);
+	assert_eq!(
+		config.worker.queue_wait_timeout_secs,
+		DEFAULT_QUEUE_WAIT_TIMEOUT_SECS
+	);
+	for value in [0, MAX_INTERACTIVE_QUEUE_LIMIT + 1] {
+		assert!(
+			load_text(&replace_line("interactive_queue_limit", value)).is_err(),
+			"{value}"
+		);
+	}
+	// resolve_timeout_secs (見本は 30) より短い上限は断る
+	assert!(load_text(&replace_line("queue_wait_timeout_secs", 29)).is_err());
+	assert!(load_text(&replace_line("queue_wait_timeout_secs", 30)).is_ok());
 }
 
 /// 優先度クラスは見本の値で読め、省略すると Bot は HIGH、ワーカーは ABOVE_NORMAL になること。

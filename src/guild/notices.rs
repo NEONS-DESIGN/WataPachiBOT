@@ -28,6 +28,7 @@ pub(super) mod keys {
 	pub const SOUNDCLOUD_UNSUPPORTED_URL: &str = "error.soundcloud_unsupported_url";
 	pub const NICONICO_UNSUPPORTED_URL: &str = "error.niconico_unsupported_url";
 	pub const LOOKUP_FAILED: &str = "error.lookup_failed";
+	pub const BUSY: &str = "error.busy";
 	pub const LOOKUP_SEARCH_EMPTY: &str = "error.lookup_search_empty";
 	pub const LOOKUP_NOT_FOUND: &str = "error.lookup_not_found";
 	pub const LOOKUP_PRIVATE: &str = "error.lookup_private";
@@ -284,6 +285,7 @@ pub(super) fn lookup_failure_key(error: &ResolveError, kind: LookupKind) -> &'st
 		ResolveError::Paused { .. } => return keys::RATE_LIMITED_LOOKUP,
 		ResolveError::Timeout => return keys::LOOKUP_TIMEOUT,
 		ResolveError::WorkerDied | ResolveError::Unavailable => return keys::LOOKUP_FAILED,
+		ResolveError::Busy => return keys::BUSY,
 		ResolveError::Worker { code, .. } => *code,
 	};
 	match (code, kind) {

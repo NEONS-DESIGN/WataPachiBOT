@@ -53,6 +53,7 @@ use crate::audio::watch::{ReadActivity, WatchedSource};
 use crate::config::Config;
 use crate::platform::job::Job;
 use crate::platform::priority;
+use crate::platform::suspended::{self, CREATE_SUSPENDED};
 
 /// 標準エラーの 1 行に含まれる URL の置き換え先。
 const URL_PLACEHOLDER: &str = "<url>";
@@ -471,13 +472,14 @@ impl PipeInput {
 			.stdin(Stdio::null())
 			.stdout(Stdio::piped())
 			.stderr(Stdio::piped())
-			.creation_flags(priority::child_creation_flags())
+			.creation_flags(priority::child_creation_flags() | CREATE_SUSPENDED)
 			.spawn()
 			.map_err(|error| AudioError::Failed(format!("yt-dlp を起動できません: {error}")))?;
-		// ランチャーが実体を起動する前に入れるため、他の処理を挟まない
+		// 止めた状態で起動し、Job に入れてから動かす (ランチャーが本体を起動する前に入れるため)
 		if let Err(error) = job
 			.assign_std(&child)
 			.and_then(|()| tree.assign_std(&child))
+			.and_then(|()| suspended::resume_process(child.id()).map(|_| ()))
 		{
 			let _ = child.kill();
 			let _ = child.wait();

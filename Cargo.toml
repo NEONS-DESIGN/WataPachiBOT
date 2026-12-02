@@ -1,6 +1,6 @@
 [package]
 name = "watapachi-bot"
-version = "1.10.4"
+version = "1.11.0"
 edition = "2021"
 rust-version = "1.89"
 publish = false
@@ -40,7 +40,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "time"] }
 tracing-appender = "0.2"
 time = { version = "0.3", features = ["local-offset", "macros", "formatting"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Security", "Win32_Security_Authentication_Identity"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Security", "Win32_Security_Authentication_Identity", "Win32_System_Diagnostics_ToolHelp"] }
 windows-service = "0.8.1"
 rpassword = "7.5.5"
 async-trait = "0.1"

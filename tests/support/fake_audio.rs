@@ -71,6 +71,8 @@ struct State {
 	health_total: VoiceHealth,
 	/// `connect` が結果を返さずに panic する残りの回数。
 	connect_panics: usize,
+	/// `input_waiting` が返す値 (入力が取得を待って止まっているか)。
+	input_waiting: bool,
 }
 
 impl State {
@@ -175,6 +177,13 @@ impl FakeAudio {
 	}
 
 	/// `health` が 1 回ごとに足す量を指定する。`dave_version` はそのまま返す値になる。
+	/// `input_waiting` が返す値を決める (入力が取得を待って止まっている状態の再現)。
+	pub fn set_input_waiting(&self, waiting: bool) {
+		if let Ok(mut s) = self.state.lock() {
+			s.input_waiting = waiting;
+		}
+	}
+
 	pub fn set_health_step(&self, step: VoiceHealth) {
 		if let Ok(mut s) = self.state.lock() {
 			s.health_step = Some(step);
@@ -376,5 +385,9 @@ impl VoiceSession for FakeSession {
 			.lock()
 			.map(|mut s| s.next_health())
 			.unwrap_or_default()
+	}
+
+	fn input_waiting(&self) -> bool {
+		self.state.lock().map(|s| s.input_waiting).unwrap_or(false)
 	}
 }

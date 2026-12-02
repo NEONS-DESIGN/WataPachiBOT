@@ -76,6 +76,24 @@ fn default_ping_timeout() -> u64 {
 	DEFAULT_PING_TIMEOUT_SECS
 }
 
+/// `worker.interactive_queue_limit` の省略時の値。利用者が待つ解決の待ち行列の長さの上限
+/// (10 サーバーの `?p` が同時に重なっても余る長さ)。
+pub const DEFAULT_INTERACTIVE_QUEUE_LIMIT: u32 = 32;
+/// `worker.interactive_queue_limit` の上限 (誤設定で待ち行列が際限なく伸びないように)。
+pub const MAX_INTERACTIVE_QUEUE_LIMIT: u32 = 1000;
+/// `worker.queue_wait_timeout_secs` の省略時の値 (秒)。解決 1 回の上限 (30 秒) の 3 回分
+pub const DEFAULT_QUEUE_WAIT_TIMEOUT_SECS: u64 = 90;
+
+/// serde の既定値。`DEFAULT_INTERACTIVE_QUEUE_LIMIT` を返す。
+fn default_interactive_queue_limit() -> u32 {
+	DEFAULT_INTERACTIVE_QUEUE_LIMIT
+}
+
+/// serde の既定値。`DEFAULT_QUEUE_WAIT_TIMEOUT_SECS` を返す。
+fn default_queue_wait_timeout() -> u64 {
+	DEFAULT_QUEUE_WAIT_TIMEOUT_SECS
+}
+
 /// `ui.user_avatar_url` の既定値 (Discord の CDN)。
 pub const DEFAULT_USER_AVATAR_URL: &str = "https://cdn.discordapp.com/avatars/{user}/{hash}.png";
 /// `ui.member_avatar_url` の既定値 (Discord の CDN)。
@@ -613,6 +631,14 @@ pub struct WorkerConfig {
 	/// 省略時は `DEFAULT_PING_TIMEOUT_SECS` (この項目より前に作った `config.toml` を読めるようにする)
 	#[serde(default = "default_ping_timeout")]
 	pub ping_timeout_secs: u64,
+	/// 利用者が待つ解決 (`Priority::Interactive`) の待ち行列の長さの上限。満杯なら新しい要求を混雑中で断る。
+	/// 省略時は `DEFAULT_INTERACTIVE_QUEUE_LIMIT`
+	#[serde(default = "default_interactive_queue_limit")]
+	pub interactive_queue_limit: u32,
+	/// 1 つの解決の要求が、待ち行列に並んでから返事を受け取るまでの上限 (秒)。超えたら時間切れにする。
+	/// `resolve_timeout_secs` 以上。省略時は `DEFAULT_QUEUE_WAIT_TIMEOUT_SECS`
+	#[serde(default = "default_queue_wait_timeout")]
+	pub queue_wait_timeout_secs: u64,
 	pub max_retries: u32,
 	/// `rate_limited` で解決をやり直すまでの最初の待ち時間 (秒)。やり直すたびに倍にする。
 	pub rate_limit_backoff_secs: u64,
@@ -772,6 +798,18 @@ pub struct GatewayConfig {
 	pub ready_wait_secs: u64,
 	/// ボイスの状態の変化をアクターへ届けるまで、混雑時にやり直す上限 (秒)。
 	pub event_send_timeout_secs: u64,
+	/// Bot へのメンションに案内を返した後、同じチャンネルへ次に返すまでの間隔 (秒)。0 なら毎回返す。
+	/// 省略時は `DEFAULT_MENTION_REPLY_INTERVAL_SECS`
+	#[serde(default = "default_mention_reply_interval")]
+	pub mention_reply_interval_secs: u64,
+}
+
+/// `gateway.mention_reply_interval_secs` の省略時の値 (秒)。
+pub const DEFAULT_MENTION_REPLY_INTERVAL_SECS: u64 = 10;
+
+/// serde の既定値。`DEFAULT_MENTION_REPLY_INTERVAL_SECS` を返す。
+fn default_mention_reply_interval() -> u64 {
+	DEFAULT_MENTION_REPLY_INTERVAL_SECS
 }
 
 impl Config {
@@ -893,6 +931,17 @@ impl Config {
 		check_secs(w.startup_timeout_secs, 1, "worker.startup_timeout_secs")?;
 		check_secs(w.ping_interval_secs, 1, "worker.ping_interval_secs")?;
 		check_secs(w.ping_timeout_secs, 1, "worker.ping_timeout_secs")?;
+		check(
+			(1..=MAX_INTERACTIVE_QUEUE_LIMIT).contains(&w.interactive_queue_limit),
+			"worker.interactive_queue_limit",
+			&format!("1 以上 {MAX_INTERACTIVE_QUEUE_LIMIT} 以下"),
+		)?;
+		check(
+			w.queue_wait_timeout_secs >= w.resolve_timeout_secs
+				&& w.queue_wait_timeout_secs <= MAX_DURATION_SECS,
+			"worker.queue_wait_timeout_secs",
+			&format!("worker.resolve_timeout_secs 以上 {MAX_DURATION_SECS} 以下"),
+		)?;
 		check_secs(
 			w.rate_limit_backoff_secs,
 			1,
@@ -1144,6 +1193,11 @@ impl Config {
 
 		let g = &self.gateway;
 		check_secs(g.ready_wait_secs, 1, "gateway.ready_wait_secs")?;
+		check(
+			g.mention_reply_interval_secs <= MAX_DURATION_SECS,
+			"gateway.mention_reply_interval_secs",
+			&format!("0 以上 {MAX_DURATION_SECS} 以下"),
+		)?;
 		check_secs(
 			g.event_send_timeout_secs,
 			1,

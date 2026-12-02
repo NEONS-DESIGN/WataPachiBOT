@@ -41,6 +41,8 @@ resolve_timeout_secs = 30     # ワーカーへ渡す 1 要求の持ち時間は
 startup_timeout_secs = 60     # 起動 (再起動) したワーカーが最初の ping に答えるまでの上限。超えたら起動の失敗として扱う
 ping_interval_secs = 30
 ping_timeout_secs = 10        # 待機中のワーカーへの ping の応答を待つ上限。超えたら再起動する (resolve_timeout_secs より長ければそちら)。省略時 10
+interactive_queue_limit = 32  # 利用者が待つ解決の待ち行列の長さの上限。満杯なら「混み合っています」で断る。1 から 1000。省略時 32
+queue_wait_timeout_secs = 90  # 1 つの解決の要求が返事を受け取るまでの上限 (待ち行列の待ちを含む)。resolve_timeout_secs 以上。省略時 90
 max_retries = 3
 rate_limit_backoff_secs = 5   # rate_limited の最初の待ち時間。やり直すたびに倍にする
 rate_limit_backoff_max_secs = 60
@@ -141,3 +143,4 @@ max_segments = 2000  # 1 曲で扱う断片の数の上限 (1〜10000)。超え�
 [gateway]
 ready_wait_secs = 30  # Ready の後、全ギルドの情報を待つ上限。過ぎたら復元とコマンドの受付を始める
 event_send_timeout_secs = 5  # ボイスの状態の変化をアクターへ届けるまで、混雑時にやり直す上限
+mention_reply_interval_secs = 10  # Bot へのメンションに案内を返した後、同じチャンネルへ次に返すまでの間隔。0 で毎回返す。省略時 10

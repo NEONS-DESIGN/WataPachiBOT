@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -17,6 +17,8 @@ use watapachi_bot::resolver::protocol::WorkerRequest;
 pub struct FakeWorkerClient {
 	replies: Mutex<VecDeque<Result<Value, ResolveError>>>,
 	requests: Mutex<Vec<WorkerRequest>>,
+	/// 応答を返すまでの待ち (同時の要求を重ねる試験のため)。既定は 0
+	delay: Mutex<Duration>,
 }
 
 impl FakeWorkerClient {
@@ -25,7 +27,13 @@ impl FakeWorkerClient {
 		Self {
 			replies: Mutex::new(replies.into()),
 			requests: Mutex::new(Vec::new()),
+			delay: Mutex::new(Duration::ZERO),
 		}
+	}
+
+	/// 応答を返すまでの待ちを決める。
+	pub fn set_delay(&self, delay: Duration) {
+		*self.delay.lock().unwrap() = delay;
 	}
 
 	/// これまでに受けた要求。
@@ -42,6 +50,10 @@ impl WorkerClient for FakeWorkerClient {
 		_priority: Priority,
 	) -> Result<Value, ResolveError> {
 		self.requests.lock().unwrap().push(request);
+		let delay = *self.delay.lock().unwrap();
+		if !delay.is_zero() {
+			tokio::time::sleep(delay).await;
+		}
 		self.replies
 			.lock()
 			.unwrap()

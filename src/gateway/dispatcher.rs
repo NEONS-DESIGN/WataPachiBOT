@@ -30,6 +30,7 @@ use super::cache_view::{
 	guild_permission_data, listeners_in_channel, restore_listeners, voice_channel_of,
 	GuildPermissionData,
 };
+use super::cooldown::Cooldown;
 use super::notifier::{within_send_timeout, DiscordNotifier};
 use super::page_timers::{Due, PageTimers, Settled};
 use super::permissions::is_server_admin;
@@ -112,6 +113,8 @@ pub struct Dispatcher {
 	/// 終了の処理に入ったか。以後はメッセージとボタンに応答しない
 	stopped: AtomicBool,
 	ready: Mutex<ReadyGate>,
+	/// メンションへの案内の間隔 (チャンネルごと)。連打で同じ案内を並べない
+	mention_replies: Mutex<Cooldown<ChannelId>>,
 	/// 聴者の数の送り直しをしているギルドと、送り直しに Bot 自身の更新が含まれるか。
 	/// 送り直しはギルドごとに 1 本にまとめる (混雑の間にボイスの更新が続いても、タスクとメールボックスの枠を増やさない)
 	voice_resends: Arc<VoiceResends>,
@@ -135,6 +138,8 @@ impl Dispatcher {
 	/// ```
 	pub fn new(parts: DispatcherParts) -> Arc<Self> {
 		let wait = Duration::from_secs(parts.config.gateway.ready_wait_secs);
+		let mention_interval =
+			Duration::from_secs(parts.config.gateway.mention_reply_interval_secs);
 		Arc::new(Self {
 			http: parts.http,
 			cache: parts.cache,
@@ -149,6 +154,7 @@ impl Dispatcher {
 			accepting: AtomicBool::new(false),
 			stopped: AtomicBool::new(false),
 			ready: Mutex::new(ReadyGate::new(wait)),
+			mention_replies: Mutex::new(Cooldown::new(mention_interval)),
 			voice_resends: Arc::new(Mutex::new(HashMap::new())),
 		})
 	}
@@ -172,7 +178,9 @@ impl Dispatcher {
 			Event::Ready(ready) => {
 				let guilds: Vec<GuildId> = ready.guilds.iter().map(|guild| guild.id).collect();
 				tracing::info!(guilds = guilds.len(), "Gateway の準備ができました");
-				tokio::spawn(Arc::clone(self).on_ready(guilds));
+				// 門への登録は受信の順にその場で行う (直後の GuildCreate より先に登録するため)
+				self.lock_ready().on_ready(guilds, Instant::now());
+				tokio::spawn(Arc::clone(self).on_ready());
 			}
 			Event::GuildCreate(guild) => {
 				let guild = guild.id();
@@ -225,19 +233,16 @@ impl Dispatcher {
 		self.ready.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 
-	/// `Ready` を受けた。門に渡し、期限の確認を予約する。
+	/// `Ready` を門に渡した後、期限の確認を予約する。
 	///
-	/// - 2 回目以降 (再接続) は門が無視する。予約した確認も門が開かないので何もしない
-	///
-	/// # 引数
-	/// - `guilds`: `Ready` に載っていたギルド
+	/// - 門への登録は `dispatch` がその場で済ませる
+	/// - 開いた後 (再接続) は、予約した確認も門が開かないので何もしない
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// tokio::spawn(Arc::clone(self).on_ready(guilds));
+	/// tokio::spawn(Arc::clone(self).on_ready());
 	/// ```
-	async fn on_ready(self: Arc<Self>, guilds: Vec<GuildId>) {
-		self.lock_ready().on_ready(guilds, Instant::now());
+	async fn on_ready(self: Arc<Self>) {
 		let wait = Duration::from_secs(self.config.gateway.ready_wait_secs);
 		let this = Arc::clone(&self);
 		tokio::spawn(async move {
@@ -355,7 +360,12 @@ impl Dispatcher {
 				&message.attachments,
 			),
 		};
-		let accepting = self.accepting.load(Ordering::SeqCst);
+		// 再開できない再接続の後、そのギルドの情報が届くまでは、起動の前と同じく受け付けない
+		// (キャッシュが空で、ボイスの状態や役職で正しく判定できないため)
+		let rebuilding = incoming
+			.guild_id
+			.is_some_and(|guild| self.lock_ready().is_rebuilding(guild, Instant::now()));
+		let accepting = self.accepting.load(Ordering::SeqCst) && !rebuilding;
 		let routed = route(
 			&self.config.bot.prefix,
 			&self.config.limits,
@@ -374,9 +384,16 @@ impl Dispatcher {
 				});
 			}
 			Route::Mention => {
-				tokio::spawn(
-					async move { this.reply(guild, channel, keys::MENTION, Vec::new()).await },
-				);
+				let allowed = self
+					.mention_replies
+					.lock()
+					.unwrap_or_else(PoisonError::into_inner)
+					.try_take(channel, Instant::now());
+				if allowed {
+					tokio::spawn(async move {
+						this.reply(guild, channel, keys::MENTION, Vec::new()).await
+					});
+				}
 			}
 			Route::ParseError(error) => {
 				let guild = incoming.guild_id;

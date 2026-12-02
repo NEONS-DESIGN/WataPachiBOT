@@ -589,6 +589,43 @@ async fn unhealthy_verdict_triggers_rejoin() {
 	assert_eq!(last_play(&env.audio), expected);
 }
 
+/// 入力が取得を待って止まっている間の送信なしは、接続の異常として数えず回復しないこと。
+/// 待ちが終わっても送信が無ければ、そこから数えて回復すること。
+#[tokio::test(start_paused = true)]
+async fn no_frames_while_input_waiting_is_not_unhealthy() {
+	let env = Env::new();
+	let a = vid('a');
+	play_one(&env, &a).await;
+	start_track(&env, &a).await;
+	env.audio.set_position(LOST_AT);
+	send_no_frames(&env);
+	env.audio.set_input_waiting(true);
+	let health = &env.config.health;
+	let interval = Duration::from_secs(health.check_interval_secs);
+	let ticks =
+		health.dave_grace_secs / health.check_interval_secs + u64::from(health.unhealthy_checks);
+
+	// 回復に足りる回数の 2 倍を待っても、取得の待ちの間は回復しない
+	for _ in 0..ticks * 2 {
+		tokio::time::advance(interval).await;
+		settle().await;
+		env.barrier().await;
+	}
+	assert_eq!(connects(&env.audio), 1, "取得の待ちの間に回復した");
+
+	// 待ちが終わっても送信が無ければ、異常が続く回数で回復する
+	// (待ちの間は標本を判定に渡さないため、待ちの後の最初の確認は基準を取るだけで数えない)
+	env.audio.set_input_waiting(false);
+	for _ in 0..u64::from(health.unhealthy_checks) {
+		tokio::time::advance(interval).await;
+		settle().await;
+		env.barrier().await;
+		assert_eq!(connects(&env.audio), 1);
+	}
+	tokio::time::advance(interval).await;
+	wait_rejoined(&env, 2, 2).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn health_is_not_judged_until_track_started() {
 	let env = Env::new();
