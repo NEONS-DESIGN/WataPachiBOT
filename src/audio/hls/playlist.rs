@@ -852,6 +852,118 @@ mod tests {
 		}
 	}
 
+	/// 暗号化を断る設定 (SoundCloud) で読む。
+	fn parse_rejecting(text: &str) -> Result<HlsPlaylist, HlsError> {
+		parse_playlist(text, &base(), &policy(), 2000, Encryption::Reject)
+	}
+
+	/// 暗号化の無い一覧の `EXT-X-MAP` の行。
+	fn map_line() -> String {
+		format!("#EXT-X-MAP:URI=\"https://{ASSET}/x/init.cmfa?Policy=p\"")
+	}
+
+	#[test]
+	fn rejects_unexpected_shapes() {
+		// 受け付けない形の一覧ごとに、返す誤りを並べる
+		let plain = playlist_with(&[], false, None);
+		let first_extinf = "#EXTINF:6.000,\n";
+		let mut no_segments = plain.clone();
+		for i in 1..=3 {
+			no_segments = no_segments.replace(
+				&format!("#EXTINF:6.000,\nhttps://{ASSET}/x/{i}.cmfa?Policy=p&Signature=s\n"),
+				"",
+			);
+		}
+		let with_extinf = |value: &str| plain.replacen(first_extinf, &format!("{value}\n"), 1);
+		let cases: Vec<(&str, String, HlsError)> = vec![
+			(
+				"EXT-X-MAP が 2 つ",
+				with_extra_lines(&plain, &[&map_line()]),
+				HlsError::UnexpectedShape("multiple EXT-X-MAP"),
+			),
+			(
+				"URI の無い EXT-X-MAP",
+				plain.replace(&map_line(), "#EXT-X-MAP:X-OTHER=1"),
+				HlsError::MissingMap,
+			),
+			(
+				"BYTERANGE のある EXT-X-MAP",
+				plain.replace(&map_line(), &format!("{},BYTERANGE=\"720@0\"", map_line())),
+				HlsError::ByteRange,
+			),
+			(
+				"EXTINF の無い断片",
+				plain.replacen(first_extinf, "", 1),
+				HlsError::UnexpectedShape("segment without EXTINF"),
+			),
+			(
+				"断片 0 件",
+				no_segments,
+				HlsError::UnexpectedShape("no segments"),
+			),
+			(
+				"負の EXTINF",
+				with_extinf("#EXTINF:-1,"),
+				HlsError::UnexpectedShape("invalid EXTINF"),
+			),
+			(
+				"NaN の EXTINF",
+				with_extinf("#EXTINF:nan,"),
+				HlsError::UnexpectedShape("invalid EXTINF"),
+			),
+			(
+				"無限の EXTINF",
+				with_extinf("#EXTINF:inf,"),
+				HlsError::UnexpectedShape("invalid EXTINF"),
+			),
+			(
+				"空の EXTINF",
+				with_extinf("#EXTINF:,"),
+				HlsError::UnexpectedShape("invalid EXTINF"),
+			),
+			(
+				"親の一覧",
+				with_extra_lines(&plain, &["#EXT-X-STREAM-INF:BANDWIDTH=128000"]),
+				HlsError::UnexpectedShape("master playlist"),
+			),
+		];
+		// 置き換えが効いていなければ、元の一覧のまま通ってしまう
+		assert!(parse_rejecting(&plain).is_ok());
+		for (label, text, expected) in cases {
+			assert_ne!(text, plain, "{label}: 一覧を書き換えていない");
+			assert_eq!(parse_rejecting(&text).unwrap_err(), expected, "{label}");
+		}
+	}
+
+	#[test]
+	fn accepts_harmless_variants() {
+		// 改行が CRLF、引用符の中の `,`、`,` の後の空白は、どれも元の一覧と同じに読む
+		let plain = playlist_with(&[], false, None);
+		let expected = parse_rejecting(&plain).unwrap();
+		let crlf = parse_rejecting(&plain.replace('\n', "\r\n")).unwrap();
+		assert_eq!(crlf.init_url(), expected.init_url());
+		assert_eq!(crlf.segments(), expected.segments());
+
+		let comma =
+			parse_rejecting(&plain.replace(&map_line(), "#EXT-X-MAP:URI=\"a,b.mp4\"")).unwrap();
+		assert_eq!(
+			comma.init_url().as_str(),
+			"https://delivery.domand.nicovideo.jp/hlsbid/x/playlists/a,b.mp4"
+		);
+
+		let spaced = plain
+			.replace(
+				&map_line(),
+				&format!(
+					"#EXT-X-MAP:X-OTHER=1, URI=\"https://{ASSET}/x/init.cmfa?Policy=p\", X-LAST=\"z\""
+				),
+			)
+			.replace("#EXTINF:6.000,", "#EXTINF:6.000, title");
+		let spaced = parse_rejecting(&spaced).unwrap();
+		assert_eq!(spaced.init_url(), expected.init_url());
+		assert_eq!(spaced.segments(), expected.segments());
+	}
+
 	#[test]
 	fn aes_playlist_accepted() {
 		let playlist = parse_allowing(&playlist_with(&[aes_line()], false, Some(1))).unwrap();
