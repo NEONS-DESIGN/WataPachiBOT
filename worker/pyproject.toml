@@ -7,7 +7,7 @@ requires-python = ">=3.11"
 dependencies = []
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "ruff"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
@@ -18,3 +18,8 @@ addopts = ["-m", "not network"]
 
 [tool.uv]
 package = false
+
+[tool.ruff]
+[tool.ruff.lint]
+# 構文エラーと、未使用・未定義の名前などの Pyflakes の検査だけを行う (書式は検査しない)
+select = ["E9", "F"]
