@@ -562,29 +562,74 @@ async fn restart_round_trip() {
 	wait_until("2 曲目の再生", || started(&env.audio, &b)).await;
 }
 
+/// 起動時に読み込んだ行の復元が、`?p` のセッションの接続を待つ間 (最初の曲を取り出す前) に届いたら、
+/// 2 つ目のセッションを始めず、曲をキューの先頭へ戻して行を消すこと。
+/// 接続の後の最初の取り出しは、行が無いため曲を重ねずに戻した曲から再生する。
 #[tokio::test]
-async fn restore_while_session_active_requeues_track() {
+async fn restore_while_session_connecting_requeues_track_once() {
 	let env = Env::new();
-	let (a, b, c) = (vid('a'), vid('b'), vid('c'));
-	env.set_videos(&[&a, &c]);
-	play_one(&env, &b).await;
-	enqueue(&env, guild(), &[&c]).await;
+	let (a, b) = (vid('a'), vid('b'));
+	env.set_videos(&[&a, &b]);
+	let saved = saved_state(guild(), &a, SAVED_AT, false);
+	save_state(&env, saved.clone()).await;
+	env.audio.hold_connect();
 
-	// 再生中のアクターへ復元が届いたら、2 つ目のセッションを始めず、曲をキューの先頭へ戻す
+	env.play(&watch_url(&b));
+	wait_until("接続の開始", || connects(&env.audio) == 1).await;
+	wait_until("曲の追加", || env.queue_ids() == vec![b.clone()]).await;
 	env.handle()
 		.try_send(GuildMessage::Restore(RestoreRequest {
-			state: saved_state(guild(), &a, SAVED_AT, false),
+			state: saved,
 			listeners: 1,
 		}))
 		.unwrap();
 	wait_until("キューの先頭への追加", || {
-		env.queue_ids() == vec![a.clone(), c.clone()]
+		env.queue_ids() == vec![a.clone(), b.clone()]
 	})
 	.await;
 	env.barrier().await;
+	assert!(env.playback().is_empty());
+
+	env.audio.release_connect();
+	wait_until("戻した曲の再生", || started(&env.audio, &a)).await;
+	env.barrier().await;
+	assert_eq!(env.queue_ids(), vec![b]);
 	assert_eq!(connects(&env.audio), 1);
 	assert_eq!(plays(&env.audio).len(), 1);
-	assert_eq!(env.playback()[0].item.key, b);
+	assert_eq!(env.playback()[0].item.key, a);
+}
+
+/// 起動時に読み込んだ行の復元が届く前に `?p` のセッションが最初の曲を取り出したら、その取り出しが残っていた
+/// 曲をキューの先頭へ戻して最初に再生し、後から届いた復元は曲を重ねて入れないこと。
+/// 再生中のセッションの行も消さない。
+#[tokio::test]
+async fn restore_after_session_took_leftover_does_not_duplicate() {
+	let env = Env::new();
+	let (a, b) = (vid('a'), vid('b'));
+	env.set_videos(&[&a, &b]);
+	let saved = saved_state(guild(), &a, SAVED_AT, false);
+	save_state(&env, saved.clone()).await;
+
+	env.play(&watch_url(&b));
+	wait_until("残っていた曲の再生", || started(&env.audio, &a)).await;
+	wait_until("曲の追加", || env.queue_ids() == vec![b.clone()]).await;
+	env.barrier().await;
+	env.handle()
+		.try_send(GuildMessage::Restore(RestoreRequest {
+			state: saved,
+			listeners: 1,
+		}))
+		.unwrap();
+	env.barrier().await;
+
+	assert_eq!(env.queue_ids(), vec![b]);
+	assert_eq!(connects(&env.audio), 1);
+	assert_eq!(plays(&env.audio).len(), 1);
+	assert_eq!(plays(&env.audio)[0].key, a);
+	let states = env.playback();
+	assert_eq!(states.len(), 1);
+	assert_eq!(states[0].item.key, a);
+	assert_eq!(states[0].text_channel_id, text());
 }
 
 /// 再生中に届いた復元 (別のチャンネル、聞き手 0 人) の聴者の数で、今のセッションの聴者の数を上書きしないこと。

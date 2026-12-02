@@ -166,6 +166,71 @@ pub(super) fn pop_next(
 	Ok(Some(popped.item))
 }
 
+/// 新しいセッションの最初の曲を取り出す。残っている `playback_state` の曲を先にキューの先頭へ戻す。
+///
+/// - 前のセッションで今の曲をキューへ戻す書き込みに失敗すると、曲は `playback_state` にだけ残る。
+///   そのまま `pop_next` で上書きすると曲が失われるため、取り出しの前に戻す (`requeue_leftover`)
+/// - 戻しと取り出しを 1 トランザクションで行う。戻した曲は最初に再生される
+/// - セッションの途中の取り出し (`pop_next`、`finish_and_pop_next`) には使わない。
+///   そこでの行は終わった今の曲のもので、戻すと曲が二重になる
+///
+/// # 引数
+/// - `c`: 書き込み接続
+/// - `guild`: 対象のギルド
+/// - `channels`: 再生のセッションの宛先
+///
+/// # 戻り値
+/// 取り出した曲。キューが空で、戻す曲も無ければ None
+///
+/// # エラー
+/// SQLite のエラー
+///
+/// # 呼び出し例
+/// ```ignore
+/// let first = writer.run(move |c| pop_session_first(c, guild, channels)).await?;
+/// ```
+pub(super) fn pop_session_first(
+	c: &Connection,
+	guild: GuildId,
+	channels: SessionChannels,
+) -> Result<Option<NewQueueItem>, DbError> {
+	if requeue_leftover(c, guild)? {
+		tracing::warn!(
+			guild = guild.get(),
+			"前のセッションでキューへ戻せなかった曲を、キューの先頭へ戻しました"
+		);
+	}
+	pop_next(c, guild, channels)
+}
+
+/// 残っている `playback_state` の曲をキューの先頭へ戻し、行を消す。
+///
+/// - 行が無ければ何もしない
+/// - キューの上限は確かめない (再生中だった曲をキューへ戻すだけで、曲は増えないため)
+///
+/// # 引数
+/// - `c`: 書き込み接続
+/// - `guild`: 対象のギルド
+///
+/// # 戻り値
+/// 戻して消したら true。行が無ければ false
+///
+/// # エラー
+/// SQLite のエラー
+///
+/// # 呼び出し例
+/// ```ignore
+/// let requeued = requeue_leftover(c, guild)?;
+/// ```
+pub(super) fn requeue_leftover(c: &Connection, guild: GuildId) -> Result<bool, DbError> {
+	let Some(leftover) = playback::load(c, guild)? else {
+		return Ok(false);
+	};
+	queue::push_front(c, guild, &leftover.item)?;
+	playback::delete(c, guild)?;
+	Ok(true)
+}
+
 /// 今の曲として `playback_state` に書く (先頭から再生する状態)。
 ///
 /// # 引数
@@ -569,6 +634,58 @@ mod tests {
 			.expect("記録の失敗で取り出しまで失敗した");
 		assert_eq!(next, Some(item(2)));
 		// 記録 (履歴とループの戻し) は巻き戻る
+		assert_eq!(queue::count(&c, guild()).expect("件数"), 0);
+	}
+
+	#[test]
+	fn session_first_pop_requeues_leftover_once() {
+		let c = conn();
+		save_current(&c, guild(), channels(), &item(1)).expect("再生状態の保存");
+		queue::append(&c, guild(), &[item(2)], 10).expect("追加");
+
+		// 残っていた曲を先頭へ戻してから取り出す (上書きで失わない)
+		let first = pop_session_first(&c, guild(), channels()).expect("最初の取り出し");
+		assert_eq!(first, Some(item(1)));
+		let saved = playback::load(&c, guild()).expect("再生状態");
+		assert_eq!(saved.map(|s| s.item), Some(item(1)));
+		let rest: Vec<NewQueueItem> = queue::list(&c, guild(), 0, 10)
+			.expect("一覧")
+			.into_iter()
+			.map(|q| q.item)
+			.collect();
+		// 戻した曲はキューに重ねて残らない
+		assert_eq!(rest, vec![item(2)]);
+	}
+
+	#[test]
+	fn requeue_leftover_moves_row_to_front_once() {
+		let c = conn();
+		queue::append(&c, guild(), &[item(2)], 10).expect("追加");
+		save_current(&c, guild(), channels(), &item(1)).expect("再生状態の保存");
+
+		assert!(requeue_leftover(&c, guild()).expect("1 回目の戻し"));
+		assert!(!requeue_leftover(&c, guild()).expect("2 回目の戻し"));
+		let keys: Vec<NewQueueItem> = queue::list(&c, guild(), 0, 10)
+			.expect("一覧")
+			.into_iter()
+			.map(|q| q.item)
+			.collect();
+		assert_eq!(keys, vec![item(1), item(2)]);
+		assert!(playback::load(&c, guild()).expect("再生状態").is_none());
+	}
+
+	#[test]
+	fn session_first_pop_without_leftover_is_plain_pop() {
+		let c = conn();
+		assert_eq!(
+			pop_session_first(&c, guild(), channels()).expect("空のキュー"),
+			None
+		);
+		queue::append(&c, guild(), &[item(2)], 10).expect("追加");
+		assert_eq!(
+			pop_session_first(&c, guild(), channels()).expect("取り出し"),
+			Some(item(2))
+		);
 		assert_eq!(queue::count(&c, guild()).expect("件数"), 0);
 	}
 

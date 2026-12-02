@@ -1079,7 +1079,8 @@ impl GuildActor {
 	/// キューの先頭を次の曲にして再生を始める。
 	///
 	/// - 取り出しと `playback_state` の書き込みは 1 トランザクション
-	/// - 取り出しに失敗したら、終わった曲の `playback_state` を消す (次の起動で再生し直さないため)
+	/// - 取り出しに失敗したら、終わった曲の `playback_state` を消す (次の起動で再生し直さないため)。
+	///   セッションでまだ曲を今の曲にしていなければ、行は前のセッションの曲なので消さない
 	/// - 再生に失敗した曲は通知して飛ばし、次の曲へ進む
 	/// - キューが空なら、問い合わせ待ちがあれば待ち、無ければ退出する
 	///
@@ -1098,6 +1099,9 @@ impl GuildActor {
 	/// キューの先頭を取り出し、`playback_state` を書く (1 トランザクション。`store::pop_next`)。
 	///
 	/// - アクターを借りない future を返す (`write` が返すもの)
+	/// - セッションでまだ曲を今の曲にしていなければ (新しいセッションの最初の取り出し)、残っている
+	///   `playback_state` の曲を先にキューの先頭へ戻してから取り出す (`store::pop_session_first`)。
+	///   前のセッションでキューへ戻す書き込みに失敗した曲を、上書きで失わないため
 	///
 	/// # 引数
 	/// - `channels`: `playback_state` に書くセッションの宛先
@@ -1117,7 +1121,14 @@ impl GuildActor {
 		channels: SessionChannels,
 	) -> impl Future<Output = Result<Option<NewQueueItem>, DbError>> + Send + 'static {
 		let guild = self.guild;
-		self.write(move |c| store::pop_next(c, guild, channels))
+		let first_of_session = !self.played_in_session;
+		self.write(move |c| {
+			if first_of_session {
+				store::pop_session_first(c, guild, channels)
+			} else {
+				store::pop_next(c, guild, channels)
+			}
+		})
 	}
 
 	/// 終えた曲の記録に要る値を集める (ギルドの設定のループの上限を読む)。
@@ -1176,7 +1187,8 @@ impl GuildActor {
 
 	/// 取り出した曲で再生を始める。曲を飛ばしたら、次の曲を取り出して繰り返す。
 	///
-	/// - 取り出しに失敗したら、終わった曲の `playback_state` を消す (次の起動で再生し直さないため)
+	/// - 取り出しに失敗したら、終わった曲の `playback_state` を消す (次の起動で再生し直さないため)。
+	///   セッションでまだ曲を今の曲にしていなければ、行は前のセッションの曲なので消さない
 	/// - キューが空なら、問い合わせ待ちがあれば待ち、無ければ退出する
 	///
 	/// # 引数
@@ -1196,7 +1208,10 @@ impl GuildActor {
 				}
 				Err(error) => {
 					tracing::error!(guild = self.guild.get(), %error, "次の曲を取り出せません");
-					self.discard_saved_state().await;
+					// 曲を今の曲にする前の行は前のセッションの曲 (戻せなかった曲) のため消さない
+					if self.played_in_session {
+						self.discard_saved_state().await;
+					}
 					self.wait_or_leave(false).await;
 					return;
 				}

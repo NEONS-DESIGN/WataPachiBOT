@@ -1931,8 +1931,63 @@ async fn fail_playback_delete(env: &Env) {
 	.await;
 }
 
+/// `fail_playback_delete` で作った失敗を取り除く (DB が直った状態の再現)。
+async fn allow_playback_delete(env: &Env) {
+	env.write(|c| {
+		c.execute_batch("DROP TRIGGER fail_playback_delete")?;
+		Ok(())
+	})
+	.await;
+}
+
+/// キューへ戻す書き込みに失敗して止めた後の状態を確かめ、DB が直ってから `?p` で新しい曲を足すと、
+/// `playback_state` に残っていた曲を最初に再生し、どの曲も失わないことを確かめる。
+///
+/// - 失敗の直後: 書き込みごと取り消されるため、止めた曲はキューへ戻らず `playback_state` に残る。
+///   `error.save_failed` はセッションのテキストチャンネルへ送り、切断は済ませる
+/// - 次のセッションの最初の取り出しが、残っていた曲をキューの先頭へ戻してから取り出す
+///
+/// # 引数
+/// - `leftover`: 止めたときの今の曲
+/// - `rest`: 止めたときのキューの残り (順に)
+///
+/// # 例
+/// `assert_leftover_plays_first(&env, &a, &[b.clone()]).await;`
+async fn assert_leftover_plays_first(env: &Env, leftover: &TrackKey, rest: &[TrackKey]) {
+	let channel = env
+		.notices()
+		.into_iter()
+		.find(|(_, n)| n.key == "error.save_failed")
+		.map(|(channel, _)| channel);
+	assert_eq!(channel, Some(text()));
+	assert!(disconnected(&env.audio));
+	assert_eq!(env.queue_ids(), rest.to_vec());
+	let states = env.playback();
+	assert_eq!(states.len(), 1);
+	assert_eq!(states[0].item.key, *leftover);
+
+	allow_playback_delete(env).await;
+	let fresh = vid('n');
+	env.set_videos(&[leftover, &fresh]);
+	let plays_before = plays(&env.audio).len();
+	env.play(&watch_url(&fresh));
+	wait_until("残っていた曲の再生", || {
+		plays(&env.audio).len() > plays_before
+	})
+	.await;
+	wait_until("新しい曲の追加", || env.queue_ids().contains(&fresh)).await;
+	env.barrier().await;
+
+	assert_eq!(plays(&env.audio)[plays_before].key, *leftover);
+	let mut expected = rest.to_vec();
+	expected.push(fresh);
+	assert_eq!(env.queue_ids(), expected);
+	assert_eq!(env.playback()[0].item.key, *leftover);
+}
+
 /// 取得の不調で再生を止めるとき、今の曲をキューへ戻す書き込みに失敗したら、`error.fetch_stopped` の
 /// 代わりに `error.save_failed` を 1 回だけ知らせること (退出は済ませる)。
+/// DB が直った後の次の `?p` では、戻せなかった曲を最初に再生し、曲を失わない。
 ///
 /// - 1 回の取得の不調で止めるため、やり直しの回数を 0、連続の上限を 1 にする
 #[tokio::test]
@@ -1954,24 +2009,14 @@ async fn save_failure_on_fetch_stop_reports_save_failed() {
 	env.barrier().await;
 
 	assert_eq!(error_keys(&env), vec!["error.save_failed"]);
-	let channel = env
-		.notices()
-		.into_iter()
-		.find(|(_, n)| n.key == "error.save_failed")
-		.map(|(channel, _)| channel);
-	assert_eq!(channel, Some(text()));
-	assert!(disconnected(&env.audio));
 	assert!(plays(&env.audio).is_empty());
 	assert_eq!(env.resolver.resolve_count(&b), 0, "次の曲へ進まない");
-	// 書き込みごと取り消されるため、今の曲はキューへ戻らず、再生状態に残る
-	assert_eq!(env.queue_ids(), vec![b]);
-	let states = env.playback();
-	assert_eq!(states.len(), 1);
-	assert_eq!(states[0].item.key, a);
+	assert_leftover_plays_first(&env, &a, &[b]).await;
 }
 
 /// 回復の再接続に失敗したとき、今の曲をキューへ戻す書き込みに失敗したら、`error.rejoin_failed` の
 /// 代わりに `error.save_failed` を知らせること。
+/// DB が直った後の次の `?p` では、戻せなかった曲を最初に再生し、曲を失わない。
 #[tokio::test]
 async fn save_failure_on_rejoin_failure_reports_save_failed() {
 	let env = Env::new();
@@ -1993,4 +2038,5 @@ async fn save_failure_on_rejoin_failure_reports_save_failed() {
 
 	assert_eq!(error_keys(&env), vec!["error.save_failed"]);
 	assert_eq!(connects(&env.audio), 2);
+	assert_leftover_plays_first(&env, &a, &[b]).await;
 }

@@ -25,7 +25,7 @@ use tokio::time::Instant;
 
 use super::GuildActor;
 use crate::db::playback::{self, PlaybackState};
-use crate::db::queue::{self, NewQueueItem};
+use crate::db::queue::NewQueueItem;
 use crate::db::DbError;
 use crate::guild::message::RestoreRequest;
 use crate::guild::notices::{keys, plain, titled, with_args};
@@ -127,8 +127,9 @@ impl GuildActor {
 
 	/// 起動時の復元の要求を受ける。
 	///
-	/// - Idle 以外なら復元しない (セッションを二重に始めない)。`playback_state` は今のセッションの行なので消さない。
-	///   曲が今のセッションの曲 (読み込みが今のセッションの書き込みの後だった) でなければ、キューの先頭へ戻す。
+	/// - Idle 以外なら復元しない (セッションを二重に始めない)。曲が今のセッションの曲 (読み込みが今のセッションの
+	///   書き込みの後だった) でなければ、行が読み込んだときと同じときだけ曲をキューの先頭へ戻して行を消す
+	///   (`requeue_restored`)。今のセッションの行は消さない。
 	///   聴者の数も今のセッションのチャンネルのものを残す (復元の聴者の数で上書きしない)
 	/// - Idle で聞き手が 0 人 (チャンネルが無い場合を含む) なら再参加しない。
 	///   行が読み込んだときと同じなら、曲をキューの先頭へ戻して `playback_state` を消す (1 トランザクション)
@@ -163,7 +164,7 @@ impl GuildActor {
 				state = ?self.state,
 				"セッション中のため復元せず、曲をキューの先頭へ戻します"
 			);
-			self.requeue_restored(saved.item).await;
+			self.requeue_restored(saved).await;
 			return;
 		}
 		// 聴者の数は復元するチャンネルのもの。セッション中 (別のチャンネルの再生中もある) には上書きしない
@@ -215,7 +216,7 @@ impl GuildActor {
 	}
 
 	/// 再生しない復元の曲をキューの先頭へ戻し、`playback_state` を消す
-	/// (Idle で聞き手が 0 人のとき、復元の接続に失敗したとき)。
+	/// (Idle で聞き手が 0 人のとき、復元の接続に失敗したとき、セッション中に復元が届いたとき)。
 	///
 	/// - 行が読み込んだときと同じときだけ行う (`store::requeue_saved`)。変わっていればログに残すだけ
 	/// - 失敗は 1 回やり直してからログに残す
@@ -379,25 +380,22 @@ impl GuildActor {
 
 	/// 復元しない曲をキューの先頭へ戻す (セッション中に、今のセッションの曲でない復元が届いたとき)。
 	///
-	/// - `playback_state` は今のセッションのものなので消さない
+	/// - 行が読み込んだときと同じときだけ、曲を戻して行を消す (`requeue_saved_state`)。
+	///   セッションがまだ最初の曲を取り出していなければ行は残っており、ここで戻す。
+	///   取り出した後なら、最初の取り出しが残っていた行の曲をすでに戻している (`store::pop_session_first`) ため、
+	///   行は今のセッションのものに変わっており、何もしない (曲を二重にしない。今のセッションの行も消さない)
 	/// - 失敗は 1 回やり直してからログに残す
-	/// - 準備済みの次の曲が次の曲でなくなるため、先読みを見直す
+	/// - 準備済みの次の曲が次の曲でなくなりうるため、先読みを見直す
 	///
 	/// # 引数
-	/// - `item`: 復元しない曲
+	/// - `saved`: 読み込んだときの再生状態
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// self.requeue_restored(saved.item).await;
+	/// self.requeue_restored(saved).await;
 	/// ```
-	async fn requeue_restored(&mut self, item: NewQueueItem) {
-		let guild = self.guild;
-		if let Err(error) = self
-			.write(move |c| queue::push_front(c, guild, &item))
-			.await
-		{
-			tracing::error!(guild = guild.get(), %error, "復元しない曲をキューへ戻せません");
-		}
+	async fn requeue_restored(&mut self, saved: PlaybackState) {
+		let _ = self.requeue_saved_state(saved).await;
 		self.kick_prefetch().await;
 	}
 
