@@ -38,6 +38,7 @@ pub(super) mod keys {
 	pub const LOOKUP_DRM: &str = "error.lookup_drm";
 	pub const SOUNDCLOUD_DISABLED: &str = "error.soundcloud_disabled";
 	pub const SOUNDCLOUD_TOO_LONG: &str = "error.soundcloud_too_long";
+	pub const SOUNDCLOUD_RATE_LIMITED: &str = "error.soundcloud_rate_limited";
 	pub const SOUNDCLOUD_DISABLED_SKIPPED: &str = "error.soundcloud_disabled_skipped";
 	pub const SOUNDCLOUD_PREVIEW_SKIPPED: &str = "error.soundcloud_preview_skipped";
 	pub const SOUNDCLOUD_TOO_LONG_SKIPPED: &str = "error.soundcloud_too_long_skipped";
@@ -259,7 +260,8 @@ fn permission_key(permission: VoicePermission) -> &'static str {
 ///   - 見つからないときは、検索語なら検索用、プレイリストならプレイリスト用の文言
 ///   - プレイリストの非公開も、プレイリスト用の文言
 /// - 直リンクの失敗は理由ごとの `error.direct_*` (音声でない、Range に非対応、断るアドレス、設定で無効)
-/// - プールの一時停止 (`Paused`) と YouTube の利用制限 (`rate_limited`) は `error.rate_limited_lookup`
+/// - プールの一時停止 (`Paused`) と YouTube の利用制限 (`rate_limited`) は `error.rate_limited_lookup`。
+///   SoundCloud の短縮リンクの 429 は `error.soundcloud_rate_limited` (YouTube のログインを案内しない)
 /// - タイムアウトは `error.lookup_timeout`
 /// - それ以外 (`internal`、ワーカーの終了、ワーカーが無い) は `error.lookup_failed`。
 ///   添付の失敗 (`attachment_gone`、`no_history_permission`) も、`?p` の受け付けでは起きないため同じ
@@ -301,6 +303,7 @@ pub(super) fn lookup_failure_key(error: &ResolveError, kind: LookupKind) -> &'st
 		(ResolveErrorCode::Drm, _) => keys::LOOKUP_DRM,
 		(ResolveErrorCode::SoundCloudDisabled, _) => keys::SOUNDCLOUD_DISABLED,
 		(ResolveErrorCode::TooLong, _) => keys::SOUNDCLOUD_TOO_LONG,
+		(ResolveErrorCode::SoundCloudRateLimited, _) => keys::SOUNDCLOUD_RATE_LIMITED,
 		(ResolveErrorCode::Paid, _) => keys::LOOKUP_PAID,
 		(ResolveErrorCode::NiconicoDisabled, _) => keys::NICONICO_DISABLED,
 		(ResolveErrorCode::DirectUnreachable, _) => keys::DIRECT_UNREACHABLE,

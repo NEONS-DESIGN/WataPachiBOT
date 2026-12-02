@@ -1,15 +1,21 @@
 //! ログの初期化の試験。日付ごとのファイルへ書かれ、ANSI の色コードが混ざらないことを確かめる。
 //! コンソールの出力先が止まっても、ログを出す側が待たないことも確かめる。
 //! 水準の指定 (`RUST_LOG` が無いときの依存クレートの水準、不正な `RUST_LOG` の扱い) も確かめる。
+//! 現地時刻の日付でファイルを替えること、古いファイルを保持数まで消すことも確かめる。
 
+use std::io::Write;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
+use time::format_description::well_known::Rfc3339;
+use time::macros::datetime;
+use time::{OffsetDateTime, UtcOffset};
 use tracing::Level;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::{EnvFilter, Registry};
 use watapachi_bot::config::{ActivityKind, BotConfig};
 use watapachi_bot::logging::{
-	build, build_with_console, choose_filter, ensure_logs_dir, LoggingError,
+	build, build_with_console, choose_filter, ensure_logs_dir, LocalDailyFile, LoggingError,
 };
 
 /// 試験用の BotConfig を作る。
@@ -45,6 +51,110 @@ fn log_file_is_written() {
 	let text = read_single_log(dir.path());
 	assert!(text.contains("hello-log-test"));
 	assert!(!text.contains('\u{1b}'), "ANSI escape in file: {text:?}");
+}
+
+/// 差し替えた時刻で書き手を作る。返した `Arc` を書き換えると時刻が進む。
+fn clocked(
+	dir: &Path,
+	start: OffsetDateTime,
+	max: Option<usize>,
+) -> (LocalDailyFile, Arc<Mutex<OffsetDateTime>>) {
+	let now = Arc::new(Mutex::new(start));
+	let read = Arc::clone(&now);
+	let file = LocalDailyFile::with_clock(
+		dir,
+		"watapachi-bot",
+		"log",
+		max,
+		Box::new(move || *read.lock().unwrap()),
+	)
+	.unwrap();
+	(file, now)
+}
+
+/// ディレクトリのファイル名を並べて返す。
+fn file_names(dir: &Path) -> Vec<String> {
+	let mut names: Vec<String> = std::fs::read_dir(dir)
+		.unwrap()
+		.map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+		.collect();
+	names.sort();
+	names
+}
+
+/// 日付は現地時刻で決め、現地時刻の 0 時を過ぎた最初の書き込みで次の日のファイルへ替えること。
+#[test]
+fn local_daily_file_rolls_at_local_midnight() {
+	let dir = tempfile::tempdir().unwrap();
+	// UTC では 12-02 の 14:59:59。現地時刻 (+09:00) の日付でファイルを決める
+	let (mut file, now) = clocked(dir.path(), datetime!(2026-12-02 23:59:59 +09:00), None);
+	writeln!(file, "before").unwrap();
+	assert!(file
+		.current_path()
+		.ends_with("watapachi-bot.2026-12-02.log"));
+	*now.lock().unwrap() = datetime!(2026-12-03 00:00:00 +09:00);
+	writeln!(file, "after").unwrap();
+	file.flush().unwrap();
+	assert!(file
+		.current_path()
+		.ends_with("watapachi-bot.2026-12-03.log"));
+
+	let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+	assert_eq!(read("watapachi-bot.2026-12-02.log"), "before\n");
+	assert_eq!(read("watapachi-bot.2026-12-03.log"), "after\n");
+}
+
+/// 同じ形の名前のファイルを日付の新しい順に保持数まで残し、ほかの名前のファイルには触れないこと。
+#[test]
+fn local_daily_file_prunes_old_files() {
+	let dir = tempfile::tempdir().unwrap();
+	for day in 1..=4 {
+		let name = format!("watapachi-bot.2026-11-{day:02}.log");
+		std::fs::write(dir.path().join(name), "old").unwrap();
+	}
+	std::fs::write(dir.path().join("stop-before-reboot.log"), "keep").unwrap();
+	std::fs::write(dir.path().join("watapachi-bot.log"), "keep").unwrap();
+
+	let (mut file, now) = clocked(dir.path(), datetime!(2026-11-05 12:00:00 +09:00), Some(3));
+	assert_eq!(
+		file_names(dir.path()),
+		vec![
+			"stop-before-reboot.log",
+			"watapachi-bot.2026-11-03.log",
+			"watapachi-bot.2026-11-04.log",
+			"watapachi-bot.2026-11-05.log",
+			"watapachi-bot.log",
+		]
+	);
+
+	// 替えたときにも消す
+	*now.lock().unwrap() = datetime!(2026-11-06 00:00:01 +09:00);
+	writeln!(file, "next").unwrap();
+	assert_eq!(
+		file_names(dir.path()),
+		vec![
+			"stop-before-reboot.log",
+			"watapachi-bot.2026-11-04.log",
+			"watapachi-bot.2026-11-05.log",
+			"watapachi-bot.2026-11-06.log",
+			"watapachi-bot.log",
+		]
+	);
+}
+
+/// 各行の時刻は、ずれ付きの現地時刻 (RFC 3339) で出ること。
+#[test]
+fn log_line_time_has_local_offset() {
+	let dir = tempfile::tempdir().unwrap();
+	let (subscriber, guard) = build(&bot_config("info"), dir.path()).unwrap();
+	tracing::subscriber::with_default(subscriber, || tracing::info!("offset-test"));
+	drop(guard);
+	let text = read_single_log(dir.path());
+	let stamp = text.split_whitespace().next().unwrap();
+	let parsed = OffsetDateTime::parse(stamp, &Rfc3339)
+		.unwrap_or_else(|error| panic!("stamp: {stamp}: {error}"));
+	let local = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
+	assert_eq!(parsed.offset(), local, "stamp: {stamp}");
 }
 
 /// 開くまで書き込みを止めるコンソールの出力先 (簡易編集モードで選択中の標準エラーの代わり)。

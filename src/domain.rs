@@ -1013,6 +1013,8 @@ pub enum ResolveErrorCode {
 	Paid,
 	/// 設定でニコニコ動画の再生を受け付けない (Bot 内で決める)
 	NiconicoDisabled,
+	/// SoundCloud の短縮リンクの展開で要求の出し過ぎ (429) を受けた (Bot 内で決める)
+	SoundCloudRateLimited,
 }
 
 /// 解決処理全体のエラー。

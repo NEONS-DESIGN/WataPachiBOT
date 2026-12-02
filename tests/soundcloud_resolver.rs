@@ -813,6 +813,12 @@ async fn short_link_expands_once_and_validates_target() {
 		code_of(env.routing.expand_short_link(&link).await),
 		ResolveErrorCode::Internal
 	);
+	// 429 は YouTube の利用制限と分ける (文面が YouTube のログインを案内しないように)
+	env.short.reply(StatusCode::TOO_MANY_REQUESTS, None);
+	assert_eq!(
+		code_of(env.routing.expand_short_link(&link).await),
+		ResolveErrorCode::SoundCloudRateLimited
+	);
 
 	// 短縮リンクではワーカーにも HLS の配信にも触れない
 	assert_eq!(env.worker_calls(), 0);

@@ -234,7 +234,9 @@ impl TrackAttempts {
 		};
 		let retryable = matches!(
 			code,
-			ResolveErrorCode::Internal | ResolveErrorCode::RateLimited
+			ResolveErrorCode::Internal
+				| ResolveErrorCode::RateLimited
+				| ResolveErrorCode::SoundCloudRateLimited
 		);
 		if retryable && self.resolve_retries >= policy.max_retries {
 			return match code {
@@ -265,7 +267,9 @@ impl TrackAttempts {
 			| ResolveErrorCode::NoRange
 			| ResolveErrorCode::Blocked
 			| ResolveErrorCode::DirectUnreachable => ResolveAction::Skip(SkipReason::DirectUnavailable),
-			ResolveErrorCode::Internal => {
+			// SoundCloud の 429 は短縮リンクの展開 (`?p` の受け付け) でだけ起き、再生の途中では来ない。
+			// 来たら一時的な失敗として取り直す
+			ResolveErrorCode::Internal | ResolveErrorCode::SoundCloudRateLimited => {
 				self.resolve_retries += 1;
 				ResolveAction::RetryNow
 			}

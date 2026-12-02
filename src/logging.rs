@@ -1,5 +1,8 @@
 //! ログの初期化。標準エラーと、日付ごとのファイルへ出す。
-//! - ファイル名は `watapachi-bot.YYYY-MM-DD.log`。古いファイルは `bot.log_retention_days` 個まで残す
+//! - ファイル名は `watapachi-bot.YYYY-MM-DD.log`。日付は現地時刻で、0 時に次のファイルへ替える (`LocalDailyFile`)。
+//!   古いファイルは `bot.log_retention_days` 個まで残す
+//! - 各行の時刻は現地時刻 (`+09:00` などのずれ付き)。ずれは初期化のときに 1 回だけ求める
+//!   (夏時間の切り替えには追わない。分からなければ UTC)
 //! - 水準は環境変数 `RUST_LOG` があればそれ、無ければ `QUIET_DEPENDENCIES` と `bot.log_level`。
 //!   `RUST_LOG` が不正なら標準エラーに警告を出して、無いときと同じにする
 //! - 標準エラーとファイルは、どちらも専用のスレッドで非ブロッキングに書く。ANSI の色コードは標準エラーだけに付く
@@ -25,15 +28,22 @@ use std::backtrace::{Backtrace, BacktraceStatus};
 use std::io::Write;
 use std::path::Path;
 
+use time::format_description::BorrowedFormatItem;
+use time::macros::format_description;
+use time::UtcOffset;
 use tracing::Subscriber;
 use tracing_appender::non_blocking::{NonBlockingBuilder, WorkerGuard};
-use tracing_appender::rolling::{Builder, Rotation};
 use tracing_subscriber::fmt;
+use tracing_subscriber::fmt::time::OffsetTime;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Registry};
 
 use crate::config::BotConfig;
+
+pub mod local_daily;
+
+pub use local_daily::LocalDailyFile;
 
 /// `RUST_LOG` が無いときに `bot.log_level` の前に置く、依存クレートの水準。
 /// - songbird は曲のイベントごとに info を出す
@@ -48,6 +58,10 @@ const QUIET_DEPENDENCIES: &str =
 const FILE_PREFIX: &str = "watapachi-bot";
 /// ログファイル名の拡張子。
 const FILE_SUFFIX: &str = "log";
+/// 各行の時刻の形式 (RFC 3339、マイクロ秒、ずれ付き)。
+const TIME_FORMAT: &[BorrowedFormatItem<'static>] = format_description!(
+	"[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:6][offset_hour sign:mandatory]:[offset_minute]"
+);
 /// panic の内容が文字列でないときにログへ出す値。
 const UNKNOWN_PANIC_PAYLOAD: &str = "(文字列でない panic の値)";
 /// panic の場所が分からないときにログへ出す値。
@@ -70,9 +84,6 @@ pub enum LoggingError {
 	/// ログのディレクトリを作れなかった。
 	#[error("ログのディレクトリを作れません: {0}")]
 	Io(#[from] std::io::Error),
-	/// ログファイルの作成に失敗した。
-	#[error("ログファイルを作れません: {0}")]
-	Appender(#[from] tracing_appender::rolling::InitError),
 	/// `bot.log_level` が水準の指定として解釈できない。
 	#[error("ログの水準が不正です: {0}")]
 	Filter(#[from] tracing_subscriber::filter::ParseError),
@@ -208,27 +219,45 @@ pub fn build_with_console<W: Write + Send + 'static>(
 		// 購読者を設定する前のため、標準エラーへ直に出す
 		eprintln!("{warning}");
 	}
-	let mut builder = Builder::new()
-		.rotation(Rotation::DAILY)
-		.filename_prefix(FILE_PREFIX)
-		.filename_suffix(FILE_SUFFIX);
 	// 0 は「保持なし」ではなく無制限として扱う (誤設定でログが消えるのを避ける)
-	if bot.log_retention_days > 0 {
-		builder = builder.max_log_files(bot.log_retention_days as usize);
-	}
+	let max_files = (bot.log_retention_days > 0).then_some(bot.log_retention_days as usize);
 	ensure_logs_dir(logs_dir)?;
-	let appender = builder.build(logs_dir)?;
+	let appender = LocalDailyFile::new(logs_dir, FILE_PREFIX, FILE_SUFFIX, max_files)?;
 	let (file_writer, file_guard) = non_blocking(FILE_THREAD_NAME).finish(appender);
 	let (console_writer, console_guard) = non_blocking(CONSOLE_THREAD_NAME).finish(console);
+	let timer = local_timer();
 	let subscriber = Registry::default()
 		.with(filter)
-		.with(fmt::layer().with_writer(console_writer))
-		.with(fmt::layer().with_writer(file_writer).with_ansi(false));
+		.with(
+			fmt::layer()
+				.with_timer(timer.clone())
+				.with_writer(console_writer),
+		)
+		.with(
+			fmt::layer()
+				.with_timer(timer)
+				.with_writer(file_writer)
+				.with_ansi(false),
+		);
 	let guard = LogGuard {
 		_console: console_guard,
 		_file: file_guard,
 	};
 	Ok((subscriber, guard))
+}
+
+/// 各行の時刻を現地時刻で出す時計を作る。
+///
+/// - ずれはここで 1 回だけ求める。分からなければ UTC
+///
+/// # 戻り値
+/// fmt の層に渡す時計
+///
+/// # 例
+/// `let timer = local_timer();`
+fn local_timer() -> OffsetTime<&'static [BorrowedFormatItem<'static>]> {
+	let offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
+	OffsetTime::new(offset, TIME_FORMAT)
 }
 
 /// 非ブロッキングの書き手の設定 (待ちの行の上限、lossy、スレッド名)。

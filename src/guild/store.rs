@@ -107,7 +107,16 @@ pub(super) fn item_from_meta(meta: TrackMeta, user: UserId) -> NewQueueItem {
 	}
 }
 
-/// キューの末尾へ追加する。追加前の件数も返す (すぐ再生する曲かどうかの判断に使う)。
+/// キューへ追加した結果。
+///
+/// - `played_row` は追加の時点で `playback_state` に行があったか。今の曲が無いときにあれば、
+///   前のセッションで戻せなかった曲で、次のセッションの最初の取り出しでキューの先頭へ戻る (`pop_session_first`)
+pub(super) struct Enqueued {
+	pub(super) appended: AppendResult,
+	pub(super) played_row: bool,
+}
+
+/// キューの末尾へ追加する。追加前の件数と `playback_state` の行の有無も返す (すぐ再生する曲かどうかの判断に使う)。
 ///
 /// - 件数は `queue::append` が数えたもの (`AppendResult::before`) を使い、数え直さない
 ///
@@ -118,22 +127,27 @@ pub(super) fn item_from_meta(meta: TrackMeta, user: UserId) -> NewQueueItem {
 /// - `limit`: キューの上限件数
 ///
 /// # 戻り値
-/// 追加の結果 (追加前の件数を含む)
+/// 追加の結果 (追加前の件数を含む) と `playback_state` の行の有無
 ///
 /// # エラー
 /// SQLite のエラー
 ///
 /// # 呼び出し例
 /// ```ignore
-/// let appended = writer.run(move |c| enqueue(c, guild, &items, limit)).await?;
+/// let enqueued = writer.run(move |c| enqueue(c, guild, &items, limit)).await?;
 /// ```
 pub(super) fn enqueue(
 	c: &Connection,
 	guild: GuildId,
 	items: &[NewQueueItem],
 	limit: u32,
-) -> Result<AppendResult, DbError> {
-	queue::append(c, guild, items, limit)
+) -> Result<Enqueued, DbError> {
+	let appended = queue::append(c, guild, items, limit)?;
+	let played_row = playback::load(c, guild)?.is_some();
+	Ok(Enqueued {
+		appended,
+		played_row,
+	})
 }
 
 /// キューの先頭を取り出し、`playback_state` に書く。空なら `playback_state` を消す。

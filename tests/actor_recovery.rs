@@ -25,6 +25,7 @@ use watapachi_bot::audio::backend::{
 use watapachi_bot::db::settings;
 use watapachi_bot::domain::{ChannelId, Priority, ResolveError, ResolveErrorCode, TrackKey};
 use watapachi_bot::guild::message::GuildCommand;
+use watapachi_bot::guild::notifier::Card;
 
 /// 時間を止めた試験で、時刻の直前を見るために引く時間。
 const JUST_BEFORE: Duration = Duration::from_millis(1);
@@ -1970,15 +1971,33 @@ async fn assert_leftover_plays_first(env: &Env, leftover: &TrackKey, rest: &[Tra
 	let fresh = vid('n');
 	env.set_videos(&[leftover, &fresh]);
 	let plays_before = plays(&env.audio).len();
+	// 解決が参加より先に終わる順にする (残っていた曲がまだ今の曲になっていない間に足す)
+	env.audio.hold_connect();
 	env.play(&watch_url(&fresh));
+	wait_until("新しい曲の追加", || env.queue_ids().contains(&fresh)).await;
+	env.audio.release_connect();
 	wait_until("残っていた曲の再生", || {
 		plays(&env.audio).len() > plays_before
 	})
 	.await;
-	wait_until("新しい曲の追加", || env.queue_ids().contains(&fresh)).await;
 	env.barrier().await;
 
 	assert_eq!(plays(&env.audio)[plays_before].key, *leftover);
+	// 残っていた曲が先に鳴るため、新しい曲はすぐ再生せず「追加しました」を出す。
+	// 待機数は、残っていた曲が今の曲になった後のキューの曲数 (足した曲を含む)
+	let waiting = env
+		.notices()
+		.into_iter()
+		.filter(|(_, n)| n.key == "play.queued")
+		.find_map(|(_, n)| match n.card {
+			Some(Card::Queued(card)) if card.key == fresh => Some(card.waiting),
+			_ => None,
+		});
+	assert_eq!(
+		waiting,
+		Some(rest.len() as u32 + 1),
+		"新しい曲の追加の通知が無い"
+	);
 	let mut expected = rest.to_vec();
 	expected.push(fresh);
 	assert_eq!(env.queue_ids(), expected);
@@ -2012,6 +2031,29 @@ async fn save_failure_on_fetch_stop_reports_save_failed() {
 	assert!(plays(&env.audio).is_empty());
 	assert_eq!(env.resolver.resolve_count(&b), 0, "次の曲へ進まない");
 	assert_leftover_plays_first(&env, &a, &[b]).await;
+}
+
+/// キューが空のまま戻せなかった曲が残ったときも、次の `?p` で足した曲に「追加しました」を出し、
+/// 残っていた曲を先に再生すること。
+#[tokio::test]
+async fn leftover_with_empty_queue_still_reports_queued() {
+	let env = Env::with_config(|c| {
+		c.worker.max_retries = 0;
+		c.playback.skip_streak_limit = 1;
+	});
+	let a = vid('a');
+	env.set_playlist(&[&a]);
+	env.resolver.set_result(&a, Err(ResolveError::Unavailable));
+	fail_playback_delete(&env).await;
+
+	env.play(PLAYLIST_URL);
+	wait_until("保存の失敗の通知", || {
+		env.has_notice("error.save_failed")
+	})
+	.await;
+	env.barrier().await;
+
+	assert_leftover_plays_first(&env, &a, &[]).await;
 }
 
 /// 回復の再接続に失敗したとき、今の曲をキューへ戻す書き込みに失敗したら、`error.rejoin_failed` の

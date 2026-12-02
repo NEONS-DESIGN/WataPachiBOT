@@ -1282,6 +1282,7 @@ async fn direct_lookup_failure_keys_by_code() {
 		("e", AttachmentGone, "error.lookup_failed"),
 		("f", NoHistoryPermission, "error.lookup_failed"),
 		("g", DirectUnreachable, "error.direct_unreachable"),
+		("h", SoundCloudRateLimited, "error.soundcloud_rate_limited"),
 	];
 	for (name, code, expected) in cases {
 		let url = format!("https://files.example/{name}.mp3");

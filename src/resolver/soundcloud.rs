@@ -159,7 +159,8 @@ impl ShortLinkExpander {
 	/// # エラー
 	/// - `Timeout`: 上限時間を過ぎた
 	/// - `NotFound`: 404・410 (短縮リンクが無い)
-	/// - `Internal`: 送受信の失敗、429、5xx (一時的な失敗)
+	/// - `SoundCloudRateLimited`: 429 (要求の出し過ぎ)
+	/// - `Internal`: 送受信の失敗、5xx (一時的な失敗)
 	/// - `UnsupportedUrl`: 判定が許さない URL、それ以外の状態コード、`Location` が無いか読めない、
 	///   行き先が SoundCloud の曲でもプレイリストでもない (他のサイト、投稿者のページ、別の短縮リンク)
 	///
@@ -225,14 +226,16 @@ impl ShortLinkExpander {
 /// - `status`: 短縮リンクの応答の状態コード
 ///
 /// # 戻り値
-/// 404・410 は `NotFound`、429・5xx は `Internal`、それ以外は `UnsupportedUrl`
+/// 404・410 は `NotFound`、429 は `SoundCloudRateLimited`、5xx は `Internal`、それ以外は `UnsupportedUrl`
 ///
 /// # 例
 /// `return Err(status_error(StatusCode::NOT_FOUND));`
 fn status_error(status: StatusCode) -> ResolveError {
 	let code = if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
 		ResolveErrorCode::NotFound
-	} else if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+	} else if status == StatusCode::TOO_MANY_REQUESTS {
+		ResolveErrorCode::SoundCloudRateLimited
+	} else if status.is_server_error() {
 		ResolveErrorCode::Internal
 	} else {
 		ResolveErrorCode::UnsupportedUrl

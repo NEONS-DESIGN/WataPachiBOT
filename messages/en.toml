@@ -58,6 +58,7 @@ lookup_soundcloud_preview = { title = "⚠️ Load Error", text = "This track on
 lookup_drm = { title = "⚠️ Load Error", text = "This track is DRM-protected and cannot be played.", color = "yellow" }
 soundcloud_disabled = { title = "⚠️ Load Error", text = "SoundCloud playback is disabled.", color = "yellow" }
 soundcloud_too_long = { title = "⚠️ Load Error", text = "This track is too long to play.", color = "yellow" }
+soundcloud_rate_limited = { title = "⚠️ Load Error", text = "Access to SoundCloud is temporarily limited. Please try again later.", color = "yellow" }
 soundcloud_disabled_skipped = { title = "⚠️ Skipped", text = "Skipped `{title}`.\nSkipped a track because SoundCloud playback is disabled.", color = "yellow" }
 soundcloud_preview_skipped = { title = "⚠️ Skipped", text = "Skipped `{title}`.\nSkipped a track that only offers a preview.", color = "yellow" }
 soundcloud_too_long_skipped = { title = "⚠️ Skipped", text = "Skipped `{title}`.\nThis track is too long to play.", color = "yellow" }

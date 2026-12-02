@@ -62,6 +62,7 @@ lookup_soundcloud_preview = { title = "⚠️ 読み込みエラー", text = "�
 lookup_drm = { title = "⚠️ 読み込みエラー", text = "暗号化（DRM）された曲のため再生できません。", color = "yellow" }
 soundcloud_disabled = { title = "⚠️ 読み込みエラー", text = "SoundCloud の再生は無効になっています。", color = "yellow" }
 soundcloud_too_long = { title = "⚠️ 読み込みエラー", text = "曲が長すぎるため再生できません。", color = "yellow" }
+soundcloud_rate_limited = { title = "⚠️ 読み込みエラー", text = "SoundCloud へのアクセスが一時的に制限されています。時間をおいてお試しください。", color = "yellow" }
 soundcloud_disabled_skipped = { title = "⚠️ スキップ", text = "`{title}` をスキップします。\nSoundCloud の再生が無効のため、曲を飛ばしました。", color = "yellow" }
 soundcloud_preview_skipped = { title = "⚠️ スキップ", text = "`{title}` をスキップします。\n試聴しか取れない曲のため、飛ばしました。", color = "yellow" }
 soundcloud_too_long_skipped = { title = "⚠️ スキップ", text = "`{title}` をスキップします。\n曲が長すぎるため再生できません。", color = "yellow" }

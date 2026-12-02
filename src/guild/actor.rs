@@ -905,11 +905,11 @@ impl GuildActor {
 		};
 		let limit = self.settings().await.queue_limit;
 		let guild = self.guild;
-		let appended = match self
+		let (appended, played_row) = match self
 			.write(move |c| store::enqueue(c, guild, &items, limit))
 			.await
 		{
-			Ok(result) => result,
+			Ok(result) => (result.appended, result.played_row),
 			Err(error) => {
 				tracing::error!(guild = guild.get(), %error, "キューに追加できません");
 				self.notify_lookup(context.text_channel, plain(keys::LOOKUP_FAILED));
@@ -917,9 +917,14 @@ impl GuildActor {
 			}
 		};
 		let before = appended.before;
+		// 今の曲が無いのに playback_state に行があれば、前のセッションで戻せなかった曲。
+		// 次のセッションの最初に先頭へ戻って先に鳴るため、足した曲はすぐには再生しない
+		// (待機数は、その曲が今の曲になった後のキューの曲数のため数えない)
+		let leftover = self.current.is_none() && played_row;
 		let stashed = stash.is_some();
 		// 復元の接続を待つ間は、接続の後に保存されていた曲を先に再生するため、すぐには再生しない
-		let starts_now = self.current.is_none() && before == 0 && self.pending_restore.is_none();
+		let starts_now =
+			self.current.is_none() && before == 0 && !leftover && self.pending_restore.is_none();
 		if let (Some(stream), true) = (stash, appended.added > 0) {
 			// 接続を待つ間にすぐ再生する曲は、取得先への接続を先に温める
 			if starts_now && self.voice.is_none() {

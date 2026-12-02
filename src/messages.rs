@@ -42,6 +42,7 @@ pub const NOTICE_KEYS: &[&str] = &[
 	"error.lookup_drm",
 	"error.soundcloud_disabled",
 	"error.soundcloud_too_long",
+	"error.soundcloud_rate_limited",
 	"error.soundcloud_disabled_skipped",
 	"error.soundcloud_preview_skipped",
 	"error.soundcloud_too_long_skipped",
