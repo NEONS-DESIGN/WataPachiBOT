@@ -734,4 +734,27 @@ mod tests {
 		);
 		assert_eq!(disposition_filename("inline"), None);
 	}
+
+	/// 任意のバイト列を `%XX` に符号化して復号すると元に戻る。
+	mod properties {
+		use proptest::collection::vec;
+		use proptest::prelude::*;
+
+		use super::super::percent_decode_bytes;
+
+		/// 試験の件数。
+		const CASES: u32 = 256;
+		/// 試験のバイト列の最大の長さ。
+		const MAX_BYTES: usize = 256;
+
+		proptest! {
+			#![proptest_config(ProptestConfig::with_cases(CASES))]
+
+			#[test]
+			fn percent_decode_round_trip(bytes in vec(any::<u8>(), 0..=MAX_BYTES)) {
+				let encoded: String = bytes.iter().map(|b| format!("%{b:02X}")).collect();
+				prop_assert_eq!(percent_decode_bytes(&encoded), bytes);
+			}
+		}
+	}
 }

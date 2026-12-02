@@ -71,6 +71,8 @@ tempfile = "3"
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 # 試験で時間を止める (start_paused) ために使う
 tokio = { version = "1", features = ["test-util"] }
+# 多数の入力で性質を確かめる
+proptest = "1.12"
 
 # 本番のビルドは速度を優先する。panic は unwind のまま (DbWriter などの catch_unwind を効かせるため)
 [profile.release]
