@@ -622,7 +622,7 @@ async fn fetch_fragment(
 ///
 /// # エラー
 /// `fetch_range` の失敗、`Http` (206・200 以外)、`Transport`、`HostNotAllowed` (転送された)。
-/// 200 の本文が上限を超えた・`Content-Length` と違う、暗号文の全長が 16 の倍数でない、
+/// 200 の本文が上限を超えた・`Content-Length` と違う、暗号文の全長が上限を超える・16 の倍数でない、
 /// 断片が想定の形から外れた、見出しが断片の全長か上限を超える、中身が断片の外に出る、
 /// 中身の後ろに埋め草以外のデータがあるときは `UnexpectedShape`。
 ///
@@ -637,6 +637,9 @@ async fn fetch_encrypted_fragment(
 ) -> Result<FetchedFragment, HlsError> {
 	let first_len = round_up_to_block(header_bytes.max(1) as u64)?;
 	let (mut head, file_len) = open_encrypted(request, first_len).await?;
+	if file_len > MAX_ENCRYPTED_SEGMENT_BYTES as u64 {
+		return Err(HlsError::UnexpectedShape("encrypted fragment too large"));
+	}
 	if file_len == 0 || !file_len.is_multiple_of(BLOCK_LEN) {
 		return Err(HlsError::UnexpectedShape("ciphertext not block aligned"));
 	}

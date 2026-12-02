@@ -937,6 +937,34 @@ async fn encrypted_index_multiple_pairs_range_ignored() {
 	assert_eq!(server.request_count(server.segment_path(n - 1)), 1);
 }
 
+/// 上限を超える大きな断片のサンプル 1 つの大きさ (サンプルの数の上限の内側で、全体が上限を超える値)。
+const OVERSIZED_SAMPLE_BYTES: u32 = 84;
+
+#[tokio::test]
+async fn encrypted_single_pair_too_large_is_rejected() {
+	// 組が 1 つで中身の終わりと全長が合う断片でも、全長が上限を超えれば全体を取る前に断る
+	let last = last_segment_name();
+	let mut nodes = parse_nodes(&fixture_file(&last));
+	edit_leaves(&mut nodes, b"trun", &|bytes| {
+		put_u32(bytes, 12, SAMPLES_PER_BIG_FRAGMENT)
+	});
+	edit_leaves(&mut nodes, b"tfhd", &|bytes| {
+		put_u32(bytes, 20, OVERSIZED_SAMPLE_BYTES)
+	});
+	let mdat_len = (SAMPLES_PER_BIG_FRAGMENT * OVERSIZED_SAMPLE_BYTES) as usize;
+	assert!(mdat_len > MAX_ENCRYPTED_SEGMENT_BYTES);
+	let mdat = top_position(&nodes, b"mdat");
+	let mut bytes = ((mdat_len + 8) as u32).to_be_bytes().to_vec();
+	bytes.extend_from_slice(b"mdat");
+	bytes.resize(8 + mdat_len, 0);
+	nodes[mdat] = Node::Leaf(bytes);
+	let (server, _dir) = encrypted_server(&[(last.as_str(), serialize(&nodes))]).await;
+	assert_eq!(
+		encrypted_index(&server, 4096).await.unwrap_err(),
+		HlsError::UnexpectedShape("encrypted fragment too large")
+	);
+}
+
 #[tokio::test]
 async fn encrypted_index_rejects_garbage_after_pairs() {
 	// 組の後ろにごみがある暗号化した断片は断る (`UnexpectedShape` は目録なしの入力へ回る)

@@ -513,7 +513,7 @@ pub fn parse_playlist(
 			read_key_tag(value, is_session, &context, &mut key)?;
 		} else if line.starts_with(TAG_BYTERANGE) {
 			return Err(HlsError::ByteRange);
-		} else if line.starts_with(TAG_DISCONTINUITY) {
+		} else if line == TAG_DISCONTINUITY {
 			return Err(HlsError::UnexpectedShape("EXT-X-DISCONTINUITY"));
 		} else if line.starts_with(TAG_STREAM_INF) {
 			return Err(HlsError::UnexpectedShape("master playlist"));
@@ -791,6 +791,58 @@ mod tests {
 	/// AES-128 を受け付けて読む。
 	fn parse_allowing(text: &str) -> Result<HlsPlaylist, HlsError> {
 		parse_playlist(text, &base(), &policy(), 2000, Encryption::AllowAes128)
+	}
+
+	/// 一覧の `EXT-X-TARGETDURATION` の行の後に `lines` を足す。
+	fn with_extra_lines(text: &str, lines: &[&str]) -> String {
+		let extra: String = lines
+			.iter()
+			.map(|line| {
+				format!(
+					"{line}
+"
+				)
+			})
+			.collect();
+		text.replacen(
+			"#EXT-X-TARGETDURATION:6
+",
+			&format!(
+				"#EXT-X-TARGETDURATION:6
+{extra}"
+			),
+			1,
+		)
+	}
+
+	#[test]
+	fn discontinuity_sequence_is_ignored() {
+		// 区切りの番号・独立した断片・日時の印は使わない印として読み飛ばし、断片の数は変わらない
+		let base_text = playlist_with(&[], false, None);
+		let expected = parse_playlist(&base_text, &base(), &policy(), 2000, Encryption::Reject)
+			.unwrap()
+			.segments()
+			.len();
+		let text = with_extra_lines(
+			&base_text,
+			&[
+				"#EXT-X-DISCONTINUITY-SEQUENCE:0",
+				"#EXT-X-INDEPENDENT-SEGMENTS",
+				"#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:00Z",
+			],
+		);
+		let playlist = parse_playlist(&text, &base(), &policy(), 2000, Encryption::Reject).unwrap();
+		assert_eq!(playlist.segments().len(), expected);
+	}
+
+	#[test]
+	fn discontinuity_is_still_rejected() {
+		// 区切りの印そのものは、これまで通り断る
+		let text = with_extra_lines(&playlist_with(&[], false, None), &["#EXT-X-DISCONTINUITY"]);
+		assert_eq!(
+			parse_playlist(&text, &base(), &policy(), 2000, Encryption::Reject).unwrap_err(),
+			HlsError::UnexpectedShape("EXT-X-DISCONTINUITY")
+		);
 	}
 
 	#[test]
