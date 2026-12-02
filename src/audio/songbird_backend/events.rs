@@ -4,8 +4,10 @@
 //! - `ended_event` と `disconnect_kind` は Songbird の状態からアクターへのイベントを決める (純粋)
 //! - `is_left_channel` と `disconnect_is_left` は、切断が移動の前のチャンネルの接続の終わりかを決める (純粋)
 //! - `moved_channel` は、新しい接続が外からの移動 (利用者が Bot を別のチャンネルへ移した) かを決める (純粋)
+//! - `settle_call_channel` は、切断の報告の後に Gateway の移動・切断の知らせが遅れて届くのを待ち、Call のチャンネルを決める
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,6 +24,26 @@ use crate::guild::message::GuildMessage;
 
 /// チャンネルが分からないことを表す値 (`EventSink::voice_channel`)。
 const UNKNOWN_CHANNEL: u64 = 0;
+
+/// 切断の報告の後に、Call のチャンネルの変化 (Gateway の知らせ) を待つ長さと、確かめ直す間隔。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettleLimits {
+	/// 待つ上限
+	pub wait: Duration,
+	/// Call のチャンネルを確かめ直す間隔
+	pub poll: Duration,
+}
+
+/// `CoreHandler` が切断の報告の後に待つ長さと間隔。
+///
+/// - 利用者が Bot を別のチャンネルへ移すと、前のチャンネルの音声の接続の終わりと、Gateway の VoiceStateUpdate は
+///   別々の経路で届く。接続の終わりが先に届いても、移動の知らせが届くまで決めずに待つ
+/// - 本当の切断 (追い出し・通信の失敗) のアクターへの知らせは、最長でこの長さだけ遅れる
+/// - 設定項目に無いため固定値にする
+pub const MOVE_SETTLE: SettleLimits = SettleLimits {
+	wait: Duration::from_millis(1500),
+	poll: Duration::from_millis(50),
+};
 
 /// 切断が、移動の前のチャンネルの接続の終わりかを決める。
 ///
@@ -77,6 +99,47 @@ pub fn disconnect_is_left(sink: u64, call: CallChannel, disconnected: u64) -> bo
 		CallChannel::In(channel) => channel != disconnected,
 		CallChannel::Left => false,
 		CallChannel::Unknown => is_left_channel(sink, disconnected),
+	}
+}
+
+/// 切断の報告の後に、Call のチャンネルを決める。
+///
+/// - Call が切断の報告と同じチャンネルに居れば、`limits.wait` まで `limits.poll` ごとに確かめ直し、
+///   Call が別のチャンネルへ移る (外からの移動の Gateway の知らせが遅れて届いた) か、どこにも居なくなる
+///   (追い出された) のを待つ。待つ間に変わらなければ、最後に見たチャンネル (報告と同じ) を返す
+/// - それ以外 (別のチャンネル、どこにも居ない、確かめられない) は待たずに返す
+/// - 返した値は `disconnect_is_left` に渡す
+///
+/// # 引数
+/// - `disconnected`: 切断の報告に付いたチャンネル (`DisconnectData::channel_id`)
+/// - `limits`: 待つ上限と確かめ直す間隔
+/// - `observe`: Call のチャンネルを確かめる処理 (`CoreHandler::observe_call`)。呼ぶたびに今の値を返す
+///
+/// # 戻り値
+/// 決めた Call のチャンネル
+///
+/// # 例
+/// `let call = settle_call_channel(channel, MOVE_SETTLE, || self.observe_call()).await;`
+pub async fn settle_call_channel<F, Fut>(
+	disconnected: u64,
+	limits: SettleLimits,
+	mut observe: F,
+) -> CallChannel
+where
+	F: FnMut() -> Fut,
+	Fut: Future<Output = CallChannel>,
+{
+	let deadline = tokio::time::Instant::now() + limits.wait;
+	loop {
+		let call = observe().await;
+		if call != CallChannel::In(disconnected) {
+			return call;
+		}
+		let now = tokio::time::Instant::now();
+		if now >= deadline {
+			return call;
+		}
+		tokio::time::sleep(limits.poll.min(deadline - now)).await;
 	}
 }
 

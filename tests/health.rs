@@ -314,3 +314,77 @@ fn withheld_rewind_is_zero_delta() {
 		assert_eq!(feed.step(FRAMES, 0), Verdict::Healthy, "{step} 回目");
 	}
 }
+
+/// 版 0 (DAVE が無効) の間に平文で送った状態から、版 1 へ上がった最初の確認までを進める。
+///
+/// - 版 0 の間は判定の対象外で正常
+/// - 上がった最初の確認の増分には、上がる前の平文と、鍵が届くまでの送らなかったフレームが入る
+///
+/// # 戻り値
+/// 上がった最初の確認の判定
+fn upgrade_from_version_zero(config: &HealthConfig, feed: &mut Feed) -> Verdict {
+	for _ in 0..config.unhealthy_checks {
+		assert_eq!(feed.step(0, FRAMES), Verdict::Healthy, "版 0 の間");
+	}
+	feed.total.dave_version = DAVE;
+	feed.step_with_withheld(0, FRAMES, FRAMES)
+}
+
+/// DAVE が版 0 (無効) から上がった直後、鍵が届くまで送らなかったフレームを、
+/// 上がった時点から `dave_grace_secs` の間は異常に数えないこと。
+///
+/// - 上がってから猶予の間、送らないフレームが `unhealthy_checks` 回より長く続いても `Grace`
+/// - 猶予の後も送らないままなら、`unhealthy_checks` 回で `Withheld` (止まったままの接続は回復する)
+#[test]
+fn upgrade_from_version_zero_gets_grace() {
+	let config = health_config();
+	let grace_checks = config.dave_grace_secs / config.check_interval_secs;
+	assert!(
+		grace_checks >= u64::from(config.unhealthy_checks),
+		"猶予が異常の回数より長い設定で確かめる"
+	);
+	let mut feed = Feed::after_grace(&config, Some(0));
+	assert_eq!(
+		upgrade_from_version_zero(&config, &mut feed),
+		Verdict::Grace,
+		"上がった確認"
+	);
+	for step in 1..=grace_checks {
+		assert_eq!(
+			feed.step_with_withheld(0, 0, FRAMES),
+			Verdict::Grace,
+			"上がってから {step} 回目"
+		);
+	}
+	// 猶予の後も送らないまま
+	for _ in 1..config.unhealthy_checks {
+		assert_eq!(feed.step_with_withheld(0, 0, FRAMES), Verdict::Healthy);
+	}
+	assert_eq!(
+		feed.step_with_withheld(0, 0, FRAMES),
+		Verdict::Unhealthy(UnhealthyKind::Withheld)
+	);
+}
+
+/// 版 0 から上がった後、猶予の中で鍵が届いて暗号化して送れば、猶予の後も正常のままであること。
+#[test]
+fn upgrade_from_version_zero_then_encrypted_is_healthy() {
+	let config = health_config();
+	let grace_checks = config.dave_grace_secs / config.check_interval_secs;
+	let mut feed = Feed::after_grace(&config, Some(0));
+	assert_eq!(
+		upgrade_from_version_zero(&config, &mut feed),
+		Verdict::Grace,
+		"上がった確認"
+	);
+	for step in 1..=grace_checks {
+		assert_eq!(
+			feed.step(FRAMES, 0),
+			Verdict::Grace,
+			"上がってから {step} 回目"
+		);
+	}
+	for _ in 0..config.unhealthy_checks * 3 {
+		assert_eq!(feed.step(FRAMES, 0), Verdict::Healthy);
+	}
+}

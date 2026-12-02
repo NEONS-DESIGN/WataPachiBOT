@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use songbird::driver::retry::Retry;
 use songbird::events::context_data::DisconnectReason;
 use songbird::input::{Input, LiveInput};
 use songbird::model::CloseCode as VoiceCloseCode;
@@ -34,6 +35,7 @@ use songbird::tracks::{PlayMode, ReadyState, TrackState};
 use songbird::Call;
 use tokio::sync::{mpsc, Mutex};
 use twilight_model::id::Id;
+use watapachi_bot::audio::backend::AudioBackend;
 use watapachi_bot::audio::backend::{AudioError, AudioEvent, DisconnectKind, PlayRequest, TrackId};
 use watapachi_bot::audio::chunked::{
 	ChunkConfig, ChunkError, ChunkFailure, UrlRefresher, EXPIRY_RECHECK_INTERVAL,
@@ -43,10 +45,12 @@ use watapachi_bot::audio::limits::{VoiceLimits, OUTER_MARGIN};
 use watapachi_bot::audio::pipe::PipeSpec;
 use watapachi_bot::audio::songbird_backend::{
 	disconnect_is_left, disconnect_kind, effective_position, ended_event, is_left_channel,
-	moved_channel, must_deliver, session_from_call, track_start_ready, CallChannel, CallOwners,
-	EventSink, InputCancel, InputFactory, TrackGate,
+	moved_channel, must_deliver, session_from_call, settle_call_channel, track_start_ready,
+	CallChannel, CallOwners, CallPort, EventSink, InputCancel, InputFactory, SongbirdBackend,
+	TrackGate, MOVE_SETTLE,
 };
 use watapachi_bot::config::{HlsSourceConfig, SoundCloudConfig, VoiceConfig};
+use watapachi_bot::domain::ChannelId;
 use watapachi_bot::domain::{GuildId, ResolveError, ResolvedStream, TrackKey, TrackKind};
 use watapachi_bot::guild::message::GuildMessage;
 use watapachi_bot::net::guard::{guarded_client, is_blocked_ip, AddressFilter, GuardedClient};
@@ -454,6 +458,209 @@ fn disconnect_after_user_move_is_left_channel() {
 	// Call を確かめられなければ、セッションの今のチャンネルで決める
 	assert!(disconnect_is_left(30, CallChannel::Unknown, 20));
 	assert!(!disconnect_is_left(20, CallChannel::Unknown, 20));
+}
+
+/// 参加はできたが、その直後に音声の接続 (ドライバー) の側だけが切れる `CallPort`。
+///
+/// - 参加 (`join`) は、届かない宛先へドライバーを接続させ、失敗の確定 (Songbird が `DriverDisconnect` を
+///   イベントのタスクへ送った後) を待ってから成功を返す。Gateway の側では参加したチャンネルに居る
+/// - Discord の音声サーバーは作れないため、本当の参加の代わりに、ドライバーだけの切断を Songbird 自身に起こさせる
+struct DriverDropPort {
+	call: Arc<Mutex<Call>>,
+	channel: ChannelId,
+}
+
+impl DriverDropPort {
+	/// 再試行 1 回で諦めるドライバーの Call を持つ口を作る。
+	fn new(guild: GuildId, channel: ChannelId) -> Self {
+		let config = songbird::Config::default().driver_retry(Retry {
+			retry_limit: Some(std::num::NonZeroU8::MIN),
+			..Retry::default()
+		});
+		Self {
+			call: Arc::new(Mutex::new(Call::standalone_from_config(
+				guild,
+				Id::<twilight_model::id::marker::UserMarker>::new(BOT_USER),
+				config,
+			))),
+			channel,
+		}
+	}
+}
+
+/// 試験の Bot のユーザー ID。
+const BOT_USER: u64 = 99;
+
+#[async_trait]
+impl CallPort for DriverDropPort {
+	/// 作っておいた Call。
+	fn call(&self, _guild: GuildId) -> Arc<Mutex<Call>> {
+		Arc::clone(&self.call)
+	}
+
+	/// ドライバーを届かない宛先へ接続させ、失敗が確定してから成功を返す。
+	async fn join(&self, call: &Arc<Mutex<Call>>, channel: ChannelId) -> Result<(), AudioError> {
+		let info = songbird::ConnectionInfo {
+			channel_id: channel.into(),
+			endpoint: "not a host".to_owned(),
+			guild_id: guild(1).into(),
+			session_id: "session".to_owned(),
+			token: "token".to_owned(),
+			user_id: Id::<twilight_model::id::marker::UserMarker>::new(BOT_USER).into(),
+		};
+		let connecting = call.lock().await.connect(info);
+		assert!(connecting.await.is_err(), "届かない宛先への接続は失敗する");
+		Ok(())
+	}
+
+	/// 何もしない。
+	async fn remove(&self, _guild: GuildId) -> Result<(), songbird::error::JoinError> {
+		Ok(())
+	}
+
+	/// Gateway の側では参加したチャンネルに居る。
+	async fn current_channel(&self, _call: &Arc<Mutex<Call>>) -> Option<u64> {
+		Some(self.channel.get())
+	}
+
+	/// 退出と移動に使う Songbird は無い。
+	fn manager(&self) -> Option<Arc<songbird::Songbird>> {
+		None
+	}
+}
+
+/// 参加の完了の直後に、Gateway では同じチャンネルに居たままドライバーの側だけで接続が切れたとき、
+/// 切断をアクターへ知らせること (接続のイベントの登録が参加の後だと、その間の切断が届かない)。
+#[tokio::test]
+async fn driver_drop_right_after_join_is_reported() {
+	let channel = ChannelId::new(5);
+	let port = Arc::new(DriverDropPort::new(guild(1), channel));
+	let backend = SongbirdBackend::with_port(port, factory(""), voice(), SEND_TIMEOUT);
+	let (tx, mut rx) = mpsc::channel(16);
+	let mut session = backend.connect(guild(1), channel, tx).await.unwrap();
+	session.activate();
+	let event = tokio::time::timeout(DRIVER_DROP_WAIT, rx.recv()).await;
+	assert!(
+		matches!(
+			event,
+			Ok(Some(GuildMessage::Audio(AudioEvent::Disconnected { .. })))
+		),
+		"切断が届かない: {event:?}"
+	);
+	session.disconnect().await.unwrap();
+}
+
+/// ドライバーの再試行 (既定の待ち) と切断の知らせが届くまでを待つ上限。
+const DRIVER_DROP_WAIT: Duration = Duration::from_secs(10);
+
+/// 切断の報告を受けた後に、Call のチャンネルを見た回数と、その間の Gateway の知らせを模した Call の見え方。
+///
+/// - `changes_after` の時間 (tokio の時計) が過ぎたら `after` を返し、それまでは `before` を返す
+struct ScriptedCall {
+	started: tokio::time::Instant,
+	changes_after: Duration,
+	before: CallChannel,
+	after: CallChannel,
+	observed: std::sync::atomic::AtomicUsize,
+}
+
+impl ScriptedCall {
+	fn new(changes_after: Duration, before: CallChannel, after: CallChannel) -> Self {
+		Self {
+			started: tokio::time::Instant::now(),
+			changes_after,
+			before,
+			after,
+			observed: std::sync::atomic::AtomicUsize::new(0),
+		}
+	}
+
+	async fn observe(&self) -> CallChannel {
+		self.observed
+			.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		if self.started.elapsed() >= self.changes_after {
+			self.after
+		} else {
+			self.before
+		}
+	}
+
+	fn observed(&self) -> usize {
+		self.observed.load(std::sync::atomic::Ordering::SeqCst)
+	}
+}
+
+/// 前のチャンネル。セッションと切断の報告のチャンネル
+const OLD_CHANNEL: u64 = 20;
+/// 利用者が Bot を移した先のチャンネル
+const NEW_CHANNEL: u64 = 30;
+
+/// 利用者が Bot を別のチャンネルへ移し、前のチャンネルの接続の終わりが Gateway の VoiceStateUpdate より
+/// 先に届いたとき、知らせ (Call のチャンネルの変化) を待って、前のチャンネルの終わりとみなすこと。
+#[tokio::test(start_paused = true)]
+async fn disconnect_before_gateway_move_is_left_channel() {
+	let gateway_delay = MOVE_SETTLE.wait / 3;
+	let call = ScriptedCall::new(
+		gateway_delay,
+		CallChannel::In(OLD_CHANNEL),
+		CallChannel::In(NEW_CHANNEL),
+	);
+	let settled = settle_call_channel(OLD_CHANNEL, MOVE_SETTLE, || call.observe()).await;
+	assert_eq!(settled, CallChannel::In(NEW_CHANNEL));
+	assert!(
+		disconnect_is_left(OLD_CHANNEL, settled, OLD_CHANNEL),
+		"移動として扱い、切断にしない"
+	);
+	assert!(call.observed() > 1, "知らせが届くまで確かめ直した");
+}
+
+/// Gateway の知らせで Call がどこにも居なくなった (追い出された) ときは、待つのをやめて本当の切断とすること。
+#[tokio::test(start_paused = true)]
+async fn disconnect_before_gateway_kick_is_disconnect() {
+	let gateway_delay = MOVE_SETTLE.wait / 3;
+	let call = ScriptedCall::new(
+		gateway_delay,
+		CallChannel::In(OLD_CHANNEL),
+		CallChannel::Left,
+	);
+	let started = tokio::time::Instant::now();
+	let settled = settle_call_channel(OLD_CHANNEL, MOVE_SETTLE, || call.observe()).await;
+	assert_eq!(settled, CallChannel::Left);
+	assert!(!disconnect_is_left(OLD_CHANNEL, settled, OLD_CHANNEL));
+	assert!(
+		started.elapsed() < MOVE_SETTLE.wait,
+		"上限まで待たずに決めた"
+	);
+}
+
+/// Call が同じチャンネルのまま変わらなければ、上限まで待ってから本当の切断とすること。
+#[tokio::test(start_paused = true)]
+async fn disconnect_without_gateway_change_is_disconnect_after_wait() {
+	let call = ScriptedCall::new(
+		Duration::MAX,
+		CallChannel::In(OLD_CHANNEL),
+		CallChannel::In(NEW_CHANNEL),
+	);
+	let started = tokio::time::Instant::now();
+	let settled = settle_call_channel(OLD_CHANNEL, MOVE_SETTLE, || call.observe()).await;
+	assert_eq!(settled, CallChannel::In(OLD_CHANNEL));
+	assert!(!disconnect_is_left(OLD_CHANNEL, settled, OLD_CHANNEL));
+	assert!(started.elapsed() >= MOVE_SETTLE.wait);
+}
+
+/// Call がもう別のチャンネルに居る、どこにも居ない、確かめられないときは、待たずに 1 回で決めること。
+#[tokio::test(start_paused = true)]
+async fn disconnect_settles_at_once_unless_call_is_in_reported_channel() {
+	for seen in [
+		CallChannel::In(NEW_CHANNEL),
+		CallChannel::Left,
+		CallChannel::Unknown,
+	] {
+		let call = ScriptedCall::new(Duration::MAX, seen, seen);
+		let settled = settle_call_channel(OLD_CHANNEL, MOVE_SETTLE, || call.observe()).await;
+		assert_eq!(settled, seen);
+		assert_eq!(call.observed(), 1, "{seen:?}");
+	}
 }
 
 /// 新しい接続のチャンネルがセッションの今のチャンネルと違えば、外からの移動とみなすこと。

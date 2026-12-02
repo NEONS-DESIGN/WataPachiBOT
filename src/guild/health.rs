@@ -7,6 +7,9 @@
 //!   実機の試験で確かめるまでの暫定の扱い
 //! - 聴者 (Bot 以外の参加者) が 0 人の間は、正常でも鍵が無く全フレームを送らない (Songbird が捨てて数える) ため、
 //!   未暗号化と送らなかったの確認を飛ばして送信なしだけを判定する
+//! - DAVE が版 0 (無効) から上がった (前の標本が 0、今の標本が 0 より大きい) ときは、上がった時点から
+//!   `health.dave_grace_secs` の間を猶予にする。上がった直後は鍵が届くまで送らず、上がった最初の確認の
+//!   増分には上がる前の平文も入るため
 //! - 呼び出し:
 //!   ```ignore
 //!   let mut judge = HealthJudge::new(&config.health);
@@ -53,6 +56,8 @@ pub struct HealthJudge {
 	unprotected_streak: u32,
 	/// 送信が無かった回数 (連続)。
 	silent_streak: u32,
+	/// DAVE が版 0 から上がったのを見た時点 (`observe` の `since_play`)。そこから `grace` の間は猶予
+	upgraded_at: Option<Duration>,
 }
 
 impl HealthJudge {
@@ -76,11 +81,12 @@ impl HealthJudge {
 			last: None,
 			unprotected_streak: 0,
 			silent_streak: 0,
+			upgraded_at: None,
 		}
 	}
 
 	/// 基準と回数を捨てる。再接続したとき (フレームの累計が 0 から数え直されるとき) と、
-	/// 再生していない間 (一時停止、曲の切替) に呼ぶ。
+	/// 再生していない間 (一時停止、曲の切替) に呼ぶ。版 0 から上がった後の猶予も捨てる。
 	///
 	/// # 呼び出し例
 	/// ```ignore
@@ -90,11 +96,14 @@ impl HealthJudge {
 		self.last = None;
 		self.unprotected_streak = 0;
 		self.silent_streak = 0;
+		self.upgraded_at = None;
 	}
 
 	/// 標本を 1 つ判定する。
 	///
 	/// - `since_play` が猶予以内なら `Grace`。標本は基準として覚え、回数は数え直す
+	/// - DAVE が版 0 から上がった (前の標本が 0、今の標本が 0 より大きい) のを見たら、その時点から
+	///   猶予の長さの間も `Grace`。鍵が届くまで送らないフレームと、上がる前の平文を異常に数えない
 	/// - 基準が無ければ標本を基準にして `Healthy` (差分が取れないため判定しない)
 	/// - DAVE が有効で聴者が 1 人以上なら、未暗号化か送らなかったの増分が許容を超えた回数を数える
 	///   (種類は未暗号化が超えていれば `Plaintext`、そうでなければ `Withheld`)。
@@ -122,7 +131,16 @@ impl HealthJudge {
 		listeners: u32,
 	) -> Verdict {
 		let previous = self.last.replace(sample.clone());
-		if since_play <= self.grace {
+		if previous
+			.as_ref()
+			.is_some_and(|previous| upgraded(previous, sample))
+		{
+			self.upgraded_at = Some(since_play);
+		}
+		let upgrading = self
+			.upgraded_at
+			.is_some_and(|at| since_play.saturating_sub(at) <= self.grace);
+		if since_play <= self.grace || upgrading {
 			self.unprotected_streak = 0;
 			self.silent_streak = 0;
 			return Verdict::Grace;
@@ -173,4 +191,23 @@ impl HealthJudge {
 		}
 		Verdict::Healthy
 	}
+}
+
+/// DAVE が版 0 (無効) から上がったか。
+///
+/// - 前の標本の版が 0 で、今の標本の版が 0 より大きいとき true。版が分からない (None) 標本は上がったとみなさない
+///
+/// # 引数
+/// - `previous`: 前の標本
+/// - `sample`: 今の標本
+///
+/// # 戻り値
+/// 上がったなら true
+///
+/// # 呼び出し例
+/// ```ignore
+/// if upgraded(&previous, &sample) { self.upgraded_at = Some(since_play); }
+/// ```
+fn upgraded(previous: &VoiceHealth, sample: &VoiceHealth) -> bool {
+	previous.dave_version == Some(0) && sample.dave_version.is_some_and(|version| version > 0)
 }

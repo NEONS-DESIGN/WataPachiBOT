@@ -1,6 +1,7 @@
 //! Songbird による `AudioBackend` の実装。
 //!
-//! - 接続は `Songbird::join` で作り、`VoiceSession` の操作は `Call` と `TrackHandle` へ委ねる
+//! - 接続は `CallPort` (本番は `Songbird`) で Call を得て、接続のイベントを登録してから参加する。
+//!   `VoiceSession` の操作は `Call` と `TrackHandle` へ委ねる
 //! - 入力は `InputFactory` が作る。通常は `ChunkedRequest`、断片の目録を持つ SoundCloud とニコニコ動画の曲は
 //!   `HlsRequest`、`use_pipe` なら `PipeInput`
 //! - 添付と直リンクの曲は、LAN などのアドレスを断る Client (`GuardedClient`) で取得し、PipeInput にしない
@@ -76,12 +77,15 @@ use crate::platform::job::Job;
 mod events;
 mod gate;
 mod leave;
+mod port;
+
+pub use port::{CallPort, SongbirdPort};
 
 pub use leave::{LeaveWait, LeaveWatch};
 
 pub use events::{
 	disconnect_is_left, disconnect_kind, ended_event, is_left_channel, moved_channel, must_deliver,
-	CallChannel, EventSink,
+	settle_call_channel, CallChannel, EventSink, SettleLimits, MOVE_SETTLE,
 };
 pub use gate::{effective_position, track_start_ready, TrackGate};
 
@@ -525,7 +529,10 @@ impl EventHandler for CoreHandler {
 	///
 	/// - `DriverConnect` (自動の再接続でない新しい接続) は接続の状態を戻す。セッションの今のチャンネルと
 	///   違うチャンネルの接続なら (利用者が Bot を別のチャンネルへ移した)、今のチャンネルを移動先にして `Moved` を送る
-	/// - `DriverDisconnect` は、移動の前のチャンネルの接続の終わりなら送らない (`disconnect_is_left`)
+	/// - `DriverDisconnect` は、移動の前のチャンネルの接続の終わりなら送らない (`disconnect_is_left`)。
+	///   Call が報告と同じチャンネルに居れば、外からの移動・切断の Gateway の知らせが遅れて届くのを
+	///   `MOVE_SETTLE` の上限まで待ってから決める (`settle_call_channel`)。待つ間はイベントのタスクが止まる
+	/// - 接続の状態は待つ前に切れたことにする (待つ間の位置の問い合わせが Songbird を待たないように)
 	async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
 		match ctx {
 			EventContext::DriverConnect(data) => {
@@ -547,7 +554,10 @@ impl EventHandler for CoreHandler {
 			EventContext::DriverDisconnect(data) => {
 				let reason = disconnect_kind(data.reason);
 				let channel = data.channel_id.get();
-				let call = self.observe_call().await;
+				// 前のチャンネルの終わりでも、新しい接続ができるまではつながっていない
+				self.sink.set_link_up(false);
+				// 前のチャンネルの接続が Gateway の移動の知らせより先に閉じたときは、知らせを待ってから決める
+				let call = settle_call_channel(channel, MOVE_SETTLE, || self.observe_call()).await;
 				let left = disconnect_is_left(self.sink.voice_channel(), call, channel);
 				tracing::info!(
 					guild = self.sink.guild().get(),
@@ -559,8 +569,6 @@ impl EventHandler for CoreHandler {
 					left,
 					"ボイスの接続が切れました"
 				);
-				// 前のチャンネルの終わりでも、新しい接続ができるまではつながっていない
-				self.sink.set_link_up(false);
 				if left {
 					// 移動の前のチャンネルの接続の終わり。新しい接続は Songbird が続けて作る (`DriverConnect`)
 					tracing::info!(
@@ -629,22 +637,31 @@ fn emit_missed_end(sink: &EventSink, gate: &TrackGate, play_error: Option<&str>)
 	}
 }
 
-/// 接続のイベントを登録した直後に、Call のチャンネルから取りこぼした切断と移動を補う。
+/// 参加の後に、Call のチャンネルから取りこぼした切断と移動を補う。
 ///
-/// - 参加の完了から登録までに起きた接続のイベントは、ハンドラに届かない
-/// - Call がどこにも居なければ (参加の直後に切断された)、接続が切れたものとして `Lost` を送る (アクターの回復に任せる)
-/// - Call が別のチャンネルに居れば (参加の直後に移された)、今のチャンネルを移動先にして `Moved` を送る
+/// - 接続のイベントは参加の前に登録しているが、Gateway の側の移動・切断の知らせは参加の途中に Call へ反映され、
+///   音声の接続のイベントとして届かないことがある
+/// - Call がどこにも居なければ (参加の直後に切断された)、接続が切れたものとして `Lost` を送る (アクターの回復に任せる)。
+///   ただしハンドラが既に切断を受けていれば (`EventSink::link_up` が false)、ハンドラの知らせに任せて送らない
+/// - Call がセッションの今のチャンネルと別のチャンネルに居れば (参加の直後に移された)、今のチャンネルを移動先にして
+///   `Moved` を送る。ハンドラが既に移動を知らせていれば、今のチャンネルが移動先になっているため送らない
 /// - 送り口は `deferred` のため、イベントはアクターがセッションを受け取ってから届く
 ///
 /// # 引数
-/// - `sink`: セッションの送り口
-/// - `requested`: 参加を頼んだチャンネル
-/// - `observed`: 登録の直後の Call のチャンネル (`Call::current_channel`)
+/// - `sink`: セッションの送り口 (今のチャンネルは参加を頼んだチャンネル、またはハンドラが移した先)
+/// - `observed`: 参加の後の Call のチャンネル (`Call::current_channel`)
 ///
 /// # 例
-/// `check_after_register(&sink, channel.get(), call.current_channel().map(|c| c.get()));`
-fn check_after_register(sink: &EventSink, requested: u64, observed: Option<u64>) {
+/// `check_after_register(&sink, call.current_channel().map(|c| c.get()));`
+fn check_after_register(sink: &EventSink, observed: Option<u64>) {
+	let requested = sink.voice_channel();
 	match observed {
+		None if !sink.link_up() => {
+			tracing::debug!(
+				guild = sink.guild().get(),
+				"参加の直後の切断はハンドラが受けているため、ここでは知らせません"
+			);
+		}
 		None => {
 			tracing::warn!(
 				guild = sink.guild().get(),
@@ -1412,7 +1429,8 @@ impl CallOwners {
 /// let session = backend.connect(guild, channel, tx).await?;
 /// ```
 pub struct SongbirdBackend {
-	manager: Arc<Songbird>,
+	/// 参加・Call の削除に使う Songbird の操作
+	port: Arc<dyn CallPort>,
 	inputs: Arc<InputFactory>,
 	/// 呼び出しの上限時間 (`call`、`join`)。アクターの外側の上限と同じ設定から導く
 	limits: VoiceLimits,
@@ -1440,8 +1458,32 @@ impl SongbirdBackend {
 		voice: VoiceConfig,
 		event_send_timeout: Duration,
 	) -> Self {
+		Self::with_port(
+			Arc::new(SongbirdPort::new(manager)),
+			inputs,
+			voice,
+			event_send_timeout,
+		)
+	}
+
+	/// Songbird の操作の口を指定してバックエンドを作る。試験は口を差し替える。
+	///
+	/// # 引数
+	/// - `port`: 参加・Call の削除に使う口
+	/// - `inputs`: 入力を作る口
+	/// - `voice`: タイムアウトの設定
+	/// - `event_send_timeout`: イベント 1 件の送信を待つ上限
+	///
+	/// # 例
+	/// `let backend = SongbirdBackend::with_port(Arc::new(SongbirdPort::new(manager)), inputs, voice, timeout);`
+	pub fn with_port(
+		port: Arc<dyn CallPort>,
+		inputs: Arc<InputFactory>,
+		voice: VoiceConfig,
+		event_send_timeout: Duration,
+	) -> Self {
 		Self {
-			manager,
+			port,
 			inputs,
 			limits: VoiceLimits::new(&voice),
 			track_ids: Arc::new(AtomicU64::new(FIRST_TRACK_ID)),
@@ -1496,7 +1538,7 @@ impl SongbirdBackend {
 		// 退出の知らせが後から届きうる。チャンネルの有無を Call から確かめられないため、常に印を付ける
 		self.leaves.mark_leaving(guild);
 		let limit = self.limits.call();
-		match timeout(limit, self.manager.remove(guild)).await {
+		match timeout(limit, self.port.remove(guild)).await {
 			Ok(Ok(())) | Ok(Err(songbird::error::JoinError::NoCall)) => {}
 			Ok(Err(error)) => {
 				tracing::warn!(guild = guild.get(), %error, "接続に失敗した Call を消せません")
@@ -1516,12 +1558,13 @@ impl AudioBackend for SongbirdBackend {
 	/// - 参加の前に Call の持ち主になる (`CallOwners::claim`)。前のセッションの `disconnect` は以後 Call に触れない
 	/// - 前の接続の退出の知らせを待ってから参加する (`LeaveWatch::wait_left`、上限は `VoiceLimits::leave_confirm`)。
 	///   Songbird は参加の途中にチャンネルの無い知らせを受けると、管理者による切断として参加を取り消すため
+	/// - 参加の前に、前の接続の残りのトラックとイベントを消してから、接続・切断・再接続のイベントを登録する。
+	///   参加の完了の直後の音声の接続の切断 (ドライバーの側だけの切断) も、ハンドラに届く
 	/// - 参加の上限は `VoiceLimits::join`。失敗したら Call を消す (Songbird は失敗でも Call を残す)
-	/// - 参加の後、前の接続の残りのトラックとイベントを消してから、接続・切断・再接続のイベントを登録する
-	/// - 登録の後に Call のチャンネルを確かめる (参加から登録までのイベントはハンドラに届かないため)。
-	///   どこにも居なければ切断 (`Lost`) を、別のチャンネルに居れば移動 (`Moved`) を送る。
+	/// - 参加の後に Call のチャンネルを確かめる (Gateway の側の移動・切断の取りこぼしの備え)。
+	///   どこにも居なければ切断 (`Lost`) を、セッションの今のチャンネルと別のチャンネルに居れば移動 (`Moved`) を送る。
 	///   イベントはアクターがセッションを受け取る (`VoiceSession::activate`) まで送らずに積む
-	/// - 参加の後の Call の操作 (止める、イベントの付け替え、失敗の後の削除) は、持ち主の記録をロックし、
+	/// - Call の操作 (止める、イベントの付け替え、失敗の後の削除) は、持ち主の記録をロックし、
 	///   まだ持ち主のときだけ行う。参加の間に同じサーバーの新しい接続が始まっていれば、Call に触れずに失敗を返す
 	///   (古い接続が新しいセッションの曲を止め、ハンドラを消さないように)。
 	///   ロックを持つのは持ち主の確かめと Call の操作の間だけで、他の持ち主の後始末は持ち主でないためすぐ終わる
@@ -1560,26 +1603,7 @@ impl AudioBackend for SongbirdBackend {
 			);
 			return Err(AudioError::Connect(SUPERSEDED_CONNECT.to_owned()));
 		}
-		let join_limit = self.limits.join();
-		let call = match timeout(join_limit, self.manager.join(guild, channel)).await {
-			Ok(Ok(call)) => call,
-			Ok(Err(error)) => {
-				self.discard_call(guild, serial).await;
-				return Err(AudioError::Connect(error.to_string()));
-			}
-			Err(_) => {
-				self.discard_call(guild, serial).await;
-				return Err(AudioError::Timeout);
-			}
-		};
-		let owner = self.owners.lock(guild).await;
-		if *owner != serial {
-			tracing::info!(
-				guild = guild.get(),
-				"参加の間に新しい接続が始まったため、この接続の Call に触れずに諦めます"
-			);
-			return Err(AudioError::Connect(SUPERSEDED_CONNECT.to_owned()));
-		}
+		let call = self.port.call(guild);
 		let sink = EventSink::deferred(guild, events, self.event_send_timeout);
 		sink.set_voice_channel(channel.get());
 		let observer = sink.clone();
@@ -1587,8 +1611,8 @@ impl AudioBackend for SongbirdBackend {
 		let lock_limit = self.limits.call();
 		let session = SongbirdSession::new(
 			guild,
-			call,
-			Some(Arc::clone(&self.manager)),
+			Arc::clone(&call),
+			self.port.manager(),
 			Arc::clone(&self.inputs),
 			self.limits,
 			Arc::clone(&self.track_ids),
@@ -1596,6 +1620,15 @@ impl AudioBackend for SongbirdBackend {
 			Some((Arc::clone(&self.owners), serial)),
 			Arc::clone(&self.leaves),
 		);
+		// 参加の前に接続のイベントを登録する (参加の完了の直後の切断を取りこぼさない)
+		let owner = self.owners.lock(guild).await;
+		if *owner != serial {
+			tracing::info!(
+				guild = guild.get(),
+				"参加の前に新しい接続が始まったため、この接続の Call に触れずに諦めます"
+			);
+			return Err(AudioError::Connect(SUPERSEDED_CONNECT.to_owned()));
+		}
 		let registered = session
 			.with_call(move |call| {
 				call.stop();
@@ -1614,16 +1647,45 @@ impl AudioBackend for SongbirdBackend {
 						},
 					);
 				}
-				call.current_channel().map(|channel| channel.get())
 			})
 			.await;
-		if let Ok(observed) = &registered {
-			check_after_register(&observer, channel.get(), *observed);
-		}
 		if let Err(error) = registered {
 			drop(session);
 			self.remove_owned_call(guild, owner).await;
 			return Err(error);
+		}
+		drop(owner);
+		let joined = timeout(self.limits.join(), self.port.join(&call, channel)).await;
+		let failure = match joined {
+			Ok(Ok(())) => None,
+			Ok(Err(error)) => Some(error),
+			Err(_) => Some(AudioError::Timeout),
+		};
+		if let Some(error) = failure {
+			// 積んだイベント (参加の失敗の切断など) は送らない
+			drop(session);
+			self.discard_call(guild, serial).await;
+			return Err(error);
+		}
+		let owner = self.owners.lock(guild).await;
+		if *owner != serial {
+			tracing::info!(
+				guild = guild.get(),
+				"参加の間に新しい接続が始まったため、この接続の Call に触れずに諦めます"
+			);
+			return Err(AudioError::Connect(SUPERSEDED_CONNECT.to_owned()));
+		}
+		let observed = bounded(lock_limit, async {
+			Ok(self.port.current_channel(&call).await)
+		})
+		.await;
+		match observed {
+			Ok(observed) => check_after_register(&observer, observed),
+			Err(error) => {
+				drop(session);
+				self.remove_owned_call(guild, owner).await;
+				return Err(error);
+			}
 		}
 		drop(owner);
 		Ok(Box::new(session))
