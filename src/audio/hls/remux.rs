@@ -639,8 +639,9 @@ pub fn parse_fragment(head: &[u8], init: &InitInfo) -> Result<FragmentInfo, Frag
 /// 組をつないだサンプルの表と、組ごとの中身の部分
 ///
 /// # エラー
-/// 組が 1 つも無い、組が途中で切れている (`Unexpected("truncated fragment")`)、組が想定の形から外れたとき `Unexpected`。
-/// `NeedMore` は返さない
+/// - `Unexpected("truncated fragment")`: 空、または組が途中で切れている
+/// - `Unexpected("trailing data after mdat")`: 最後の組の後ろに、`moof` の無いデータが残る
+/// - そのほか、組が想定の形から外れたとき `Unexpected`。`NeedMore` は返さない
 ///
 /// # 呼び出し例
 /// `let info = parse_fragment_parts(&plain, &init)?;`
@@ -648,6 +649,9 @@ pub fn parse_fragment_parts(whole: &[u8], init: &InitInfo) -> Result<FragmentInf
 	let mut offset = 0usize;
 	let mut combined: Option<FragmentInfo> = None;
 	while offset < whole.len() {
+		if combined.is_some() && !has_moof_after(whole, offset) {
+			return Err(FragmentError::Unexpected("trailing data after mdat"));
+		}
 		let (info, end) = parse_pair(whole, offset, init).map_err(|error| match error {
 			FragmentError::NeedMore(_) => FragmentError::Unexpected("truncated fragment"),
 			other => other,
@@ -671,7 +675,34 @@ pub fn parse_fragment_parts(whole: &[u8], init: &InitInfo) -> Result<FragmentInf
 		});
 		offset = end;
 	}
-	combined.ok_or(FragmentError::Unexpected("mdat before moof"))
+	combined.ok_or(FragmentError::Unexpected("truncated fragment"))
+}
+
+/// `offset` から後ろの最上位の箱に `moof` があるか。箱が途中で切れていれば、そこまでで判断する。
+///
+/// # 引数
+/// - `data`: 断片の全体
+/// - `offset`: 調べ始める位置 (箱の境目)
+///
+/// # 戻り値
+/// `moof` があれば true
+///
+/// # 呼び出し例
+/// `if !has_moof_after(&whole, offset) { /* 後ろはごみ */ }`
+fn has_moof_after(data: &[u8], mut offset: usize) -> bool {
+	while let Ok(HeaderRead::Header { kind, size, .. }) = read_header(data, offset) {
+		if &kind == MOOF {
+			return true;
+		}
+		let Some(end) = usize::try_from(size)
+			.ok()
+			.and_then(|size| offset.checked_add(size))
+		else {
+			return false;
+		};
+		offset = end;
+	}
+	false
 }
 
 /// `start` から 1 組の `moof` + `mdat` を読む。

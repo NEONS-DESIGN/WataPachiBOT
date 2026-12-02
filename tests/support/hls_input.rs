@@ -32,8 +32,8 @@ use watapachi_bot::audio::chunked::{
 	ChunkConfig, ChunkError, UrlRefresher, EXPIRY_RECHECK_INTERVAL,
 };
 use watapachi_bot::audio::hls::{
-	build_index, fetch_key, Encryption, HlsIndex, HlsRefreshConfig, HlsRequest, HlsStream,
-	IndexedSegment, SegmentCipher,
+	build_index, fetch_key, parse_fragment, parse_init, Encryption, HlsIndex, HlsRefreshConfig,
+	HlsRequest, HlsStream, IndexedSegment, SegmentCipher,
 };
 use watapachi_bot::config::{HlsSourceConfig, SoundCloudConfig};
 use watapachi_bot::domain::{HlsCookie, ResolveError, ResolvedStream, TrackKey};
@@ -401,14 +401,18 @@ pub fn top_box_offset(data: &[u8], kind: &[u8; 4]) -> usize {
 	panic!("箱が見つからない");
 }
 
-/// 目録の各断片の中身の部分を平文の断片から切り出してつないだ、仮想のファイルの期待値。
-pub fn expected_from_parts(index: &HlsIndex, overrides: &[(&str, Vec<u8>)]) -> Vec<u8> {
+/// 仮想のファイルの期待値。断片ごとに、元の試験の断片 (`sources` の名前の順) の中身をつなぐ。
+///
+/// - 中身の位置は目録でなく、元の断片をそれぞれ `parse_fragment` で読んで決める (目録の誤りを見逃さないため)
+pub fn expected_from_sources(index: &HlsIndex, sources: &[Vec<String>]) -> Vec<u8> {
+	let init = parse_init(&fixture_file("init.mp4")).unwrap();
 	let mut out = index.head().to_vec();
-	for (segment, name) in index.segments().iter().zip(segment_names()) {
-		let plain = plain_file(&name, overrides);
-		for part in segment.parts() {
-			let start = part.start as usize;
-			out.extend_from_slice(&plain[start..start + part.len as usize]);
+	for names in sources {
+		for name in names {
+			let file = fixture_file(name);
+			let info = parse_fragment(&file, &init).unwrap();
+			let start = info.payload_start as usize;
+			out.extend_from_slice(&file[start..start + info.payload_len as usize]);
 		}
 	}
 	out

@@ -884,27 +884,76 @@ fn parse_fragment_parts_joins_pairs() {
 fn parse_fragment_parts_rejects_garbage_and_truncation() {
 	let init = fixture_init();
 	let (data, _) = doubled(&fixture_file("seg000.m4s"), &fixture_file("seg001.m4s"));
-	let mut garbage = data.clone();
-	garbage.extend_from_slice(b"junk");
-	assert!(matches!(
-		parse_fragment_parts(&garbage, &init),
-		Err(FragmentError::Unexpected(_))
-	));
+	// 最後の組の後ろの、箱の形のごみと形の無いごみ
+	let mut free_box = data.clone();
+	free_box.extend_from_slice(&[0, 0, 0, 12, b'f', b'r', b'e', b'e', 0, 0, 0, 0]);
+	let mut junk = data.clone();
+	junk.extend_from_slice(b"junk");
+	for garbage in [free_box, junk] {
+		assert_eq!(
+			parse_fragment_parts(&garbage, &init),
+			Err(FragmentError::Unexpected("trailing data after mdat"))
+		);
+	}
 	assert_eq!(
 		parse_fragment_parts(&data[..data.len() - 1], &init),
 		Err(FragmentError::Unexpected("truncated fragment"))
+	);
+	assert_eq!(
+		parse_fragment_parts(&[], &init),
+		Err(FragmentError::Unexpected("truncated fragment"))
+	);
+}
+
+/// 試験の一覧の最後の断片の名前。
+fn last_segment_name() -> String {
+	String::from_utf8(fixture_file("playlist.m3u8"))
+		.unwrap()
+		.lines()
+		.rfind(|line| !line.is_empty() && !line.starts_with('#'))
+		.unwrap()
+		.to_owned()
+}
+
+#[tokio::test]
+async fn encrypted_index_multiple_pairs_range_ignored() {
+	// Range を無視する配信元 (200 で全体を返す) でも、読み切った本文から組をすべて読む
+	let last = last_segment_name();
+	let (data, _) = doubled(&fixture_file(&last), &fixture_file("seg000.m4s"));
+	let overrides = [(last.as_str(), data)];
+	let (ranged, _dir_a) = encrypted_server(&overrides).await;
+	let expected = encrypted_index(&ranged, 4096).await.unwrap();
+	let (server, _dir_b) = encrypted_server(&overrides).await;
+	server.ignore_segment_ranges();
+	let index = encrypted_index(&server, 4096).await.unwrap();
+	assert_eq!(index.head(), expected.head());
+	assert_eq!(layout(&index), layout(&expected));
+	let n = index.segments().len();
+	assert_eq!(
+		index.segments()[n - 1].parts(),
+		expected.segments()[n - 1].parts()
+	);
+	assert_eq!(index.segments()[n - 1].parts().len(), 2);
+	assert_eq!(server.request_count(server.segment_path(n - 1)), 1);
+}
+
+#[tokio::test]
+async fn encrypted_index_rejects_garbage_after_pairs() {
+	// 組の後ろにごみがある暗号化した断片は断る (`UnexpectedShape` は目録なしの入力へ回る)
+	let last = last_segment_name();
+	let (mut data, _) = doubled(&fixture_file(&last), &fixture_file("seg000.m4s"));
+	data.extend_from_slice(b"junk");
+	let (server, _dir) = encrypted_server(&[(last.as_str(), data)]).await;
+	assert_eq!(
+		encrypted_index(&server, 4096).await.unwrap_err(),
+		HlsError::UnexpectedShape("trailing data after mdat")
 	);
 }
 
 #[tokio::test]
 async fn encrypted_index_reads_multiple_pairs() {
 	// 暗号化した断片は、後ろに組が続けば全体を取って解き、組をすべて目録に入れる
-	let last = String::from_utf8(fixture_file("playlist.m3u8"))
-		.unwrap()
-		.lines()
-		.rfind(|line| !line.is_empty() && !line.starts_with('#'))
-		.unwrap()
-		.to_owned();
+	let last = last_segment_name();
 	let (data, _) = doubled(&fixture_file(&last), &fixture_file("seg000.m4s"));
 	let overrides = [(last.as_str(), data)];
 	let plain = plain_server(&[]).await;

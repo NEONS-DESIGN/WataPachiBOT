@@ -537,9 +537,13 @@ async fn compose_path_reports_stalled_read() {
 	})
 	.await;
 	if !stalled {
-		// 読み取りが待たずに終わった理由 (取得の失敗など) を出す
-		let outcome = tokio::task::spawn_blocking(move || reader.join()).await;
-		panic!("取得の待ちが見張りに見えない: 読み取りの結果 {outcome:?}");
+		// 読み取りが待たずに終わった理由 (取得の失敗など) を出す。終わっていなければ待たずに失敗にする
+		let outcome = if reader.is_finished() {
+			format!("{:?}", reader.join())
+		} else {
+			"まだ読み取り中".to_owned()
+		};
+		panic!("取得の待ちが見張りに見えない: 読み取りの結果 {outcome}");
 	}
 	let out = tokio::task::spawn_blocking(move || reader.join().unwrap())
 		.await
@@ -655,7 +659,17 @@ async fn encrypted_multi_pair_segments_are_joined() {
 	for i in [5, names.len() - 1] {
 		assert_eq!(index.segments()[i].parts().len(), 2, "断片 {i} の組の数");
 	}
-	let expected = expected_from_parts(index, &overrides);
+	// 期待値は目録を使わず、元の断片をそれぞれ読んで中身をつなぐ
+	let sources: Vec<Vec<String>> = names
+		.iter()
+		.enumerate()
+		.map(|(i, name)| match i {
+			5 => vec![name.clone(), names[1].clone()],
+			_ if i == names.len() - 1 => vec![name.clone(), names[0].clone()],
+			_ => vec![name.clone()],
+		})
+		.collect();
+	let expected = expected_from_sources(index, &sources);
 	assert_eq!(expected.len() as u64, index.total_len());
 	let bytes =
 		read_all(encrypted_request(&fixture, Arc::new(FailingRefresher)).into_stream()).await;

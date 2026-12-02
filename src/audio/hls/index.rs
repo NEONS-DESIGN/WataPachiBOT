@@ -716,7 +716,7 @@ async fn read_all_pairs(
 	file_len: u64,
 ) -> Result<FragmentInfo, HlsError> {
 	if file_len > MAX_ENCRYPTED_SEGMENT_BYTES as u64 {
-		return Err(HlsError::UnexpectedShape("trailing data after mdat"));
+		return Err(HlsError::UnexpectedShape("encrypted fragment too large"));
 	}
 	let have = head.len() as u64;
 	if have < file_len {
@@ -734,6 +734,7 @@ async fn read_all_pairs(
 		FragmentError::Unexpected(reason) => HlsError::UnexpectedShape(reason),
 		FragmentError::NeedMore(_) => HlsError::UnexpectedShape("truncated fragment"),
 	})?;
+	// `parse_fragment_parts` は最後の組が全体の終わりで閉じるときだけ成功するが、目録の前提のため改めて確かめる
 	let last_end = info
 		.parts
 		.last()
