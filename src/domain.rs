@@ -545,7 +545,7 @@ fn is_hidden_char(c: char) -> bool {
 
 /// 外から来た題名を表示に使える形にする。
 ///
-/// - 制御文字と表示を偽る不可視の文字を除く
+/// - 改行やタブなどの空白は空白として扱い、それ以外の制御文字と表示を偽る不可視の文字を除く
 /// - 空白の連続を 1 つにまとめ、前後の空白を除き、`MAX_TITLE_CHARS` 文字までに切る
 ///
 /// # 引数
@@ -559,9 +559,12 @@ fn is_hidden_char(c: char) -> bool {
 pub(crate) fn sanitize_title(text: &str) -> Option<String> {
 	let mut cleaned = String::new();
 	let mut pending_space = false;
-	for c in text.chars().filter(|c| !is_hidden_char(*c)) {
+	for c in text.chars() {
 		if c.is_whitespace() {
 			pending_space = !cleaned.is_empty();
+			continue;
+		}
+		if is_hidden_char(c) {
 			continue;
 		}
 		if pending_space {
@@ -1036,4 +1039,21 @@ pub enum ResolveError {
 pub enum Priority {
 	Interactive,
 	Prefetch,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// 改行・タブ・行区切りは空白に直し、制御文字と不可視の文字は除く。
+	#[test]
+	fn sanitize_title_turns_line_breaks_into_spaces() {
+		assert_eq!(
+			sanitize_title("Live\nVersion"),
+			Some("Live Version".to_owned())
+		);
+		assert_eq!(sanitize_title("a\tb\u{2028}c"), Some("a b c".to_owned()));
+		assert_eq!(sanitize_title(" a\u{202E}b   c "), Some("ab c".to_owned()));
+		assert_eq!(sanitize_title("\u{0007}x"), Some("x".to_owned()));
+	}
 }

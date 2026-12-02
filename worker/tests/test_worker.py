@@ -1576,3 +1576,10 @@ def test_niconico_no_formats_is_paid(monkeypatch, deno_on_path) -> None:
 	assert worker_module.error_response(1, FakeDownloadError(youtube_message))["error"]["code"] == before
 	soundcloud = FakeDownloadError(message.replace("[niconico] sm9", "[soundcloud] 1"))
 	assert worker_module.classify_error(str(soundcloud)) == before
+
+
+def test_soundcloud_api_track_path_rejects_non_ascii_digits() -> None:
+	"""SoundCloud の曲の ID は ASCII の数字だけを通し、全角の数字は断る"""
+	assert validate_url("https://api-v2.soundcloud.com/tracks/123") == "https://api-v2.soundcloud.com/tracks/123"
+	with pytest.raises(UnsupportedUrlError):
+		validate_url("https://api-v2.soundcloud.com/tracks/１２３")

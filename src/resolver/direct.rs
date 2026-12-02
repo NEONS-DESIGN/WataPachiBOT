@@ -558,6 +558,43 @@ pub fn title_from(content_disposition: Option<&str>, url: &Url) -> String {
 		.unwrap_or_else(|| url.as_str().to_owned())
 }
 
+/// ヘッダーの値を、引用符の外の `;` で分ける。
+///
+/// - 引用符の中の `;` では切らない
+/// - 引用符の中の `\"` は、次の 1 文字を飛ばすだけで扱う
+///
+/// # 引数
+/// - `value`: ヘッダーの値
+///
+/// # 戻り値
+/// 分けた各部分 (前後の空白は残す)
+///
+/// # 例
+/// `split_params("a; b=\"c;d\"")` は `["a", " b=\"c;d\""]`
+fn split_params(value: &str) -> Vec<&str> {
+	let mut parts = Vec::new();
+	let mut start = 0;
+	let mut in_quotes = false;
+	let mut escaped = false;
+	for (i, c) in value.char_indices() {
+		if escaped {
+			escaped = false;
+			continue;
+		}
+		match c {
+			'\\' if in_quotes => escaped = true,
+			'"' => in_quotes = !in_quotes,
+			';' if !in_quotes => {
+				parts.push(&value[start..i]);
+				start = i + 1;
+			}
+			_ => {}
+		}
+	}
+	parts.push(&value[start..]);
+	parts
+}
+
 /// `Content-Disposition` からファイル名を取り出す。`filename*` を `filename` より優先する。
 ///
 /// # 引数
@@ -571,7 +608,7 @@ pub fn title_from(content_disposition: Option<&str>, url: &Url) -> String {
 fn disposition_filename(value: &str) -> Option<String> {
 	let mut plain = None;
 	let mut extended = None;
-	for part in value.split(';').skip(1) {
+	for part in split_params(value).into_iter().skip(1) {
 		let Some((name, raw)) = part.split_once('=') else {
 			continue;
 		};
@@ -654,6 +691,7 @@ fn percent_decode_bytes(text: &str) -> Vec<u8> {
 		let decoded = (bytes[i] == b'%')
 			.then(|| bytes.get(i + 1..i + 3))
 			.flatten()
+			.filter(|pair| pair.iter().all(u8::is_ascii_hexdigit))
 			.and_then(|pair| std::str::from_utf8(pair).ok())
 			.and_then(|pair| u8::from_str_radix(pair, 16).ok());
 		match decoded {
@@ -668,4 +706,32 @@ fn percent_decode_bytes(text: &str) -> Vec<u8> {
 		}
 	}
 	out
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// 符号つきの 16 進を復号せず、正しい 16 進だけを復号する。
+	#[test]
+	fn percent_decode_rejects_signed_hex() {
+		assert_eq!(percent_decode_bytes("100%+5.mp3"), b"100%+5.mp3");
+		assert_eq!(percent_decode_bytes("%-1"), b"%-1");
+		assert_eq!(percent_decode_bytes("%41%e3%81%82"), "Aあ".as_bytes());
+		assert_eq!(percent_decode_bytes("a%4"), b"a%4");
+	}
+
+	/// 引用符の中の `;` で切らず、`filename*` を優先し、名前が無ければ None。
+	#[test]
+	fn disposition_keeps_semicolon_in_quotes() {
+		assert_eq!(
+			disposition_filename("attachment; filename=\"a;b.mp3\""),
+			Some("a;b.mp3".to_owned())
+		);
+		assert_eq!(
+			disposition_filename("attachment; filename*=UTF-8''%E6%9B%B2.mp3; filename=\"x.mp3\""),
+			Some("曲.mp3".to_owned())
+		);
+		assert_eq!(disposition_filename("inline"), None);
+	}
 }

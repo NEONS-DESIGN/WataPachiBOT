@@ -212,7 +212,7 @@ SOUNDCLOUD_RESERVED_SEGMENTS: frozenset[str] = frozenset((
 
 SOUNDCLOUD_TRACK_PATH = re.compile(rf"/({SOUNDCLOUD_NAME_PATTERN})/({SOUNDCLOUD_NAME_PATTERN})(?:/{SOUNDCLOUD_TOKEN_PATTERN})?")
 SOUNDCLOUD_SET_PATH = re.compile(rf"/({SOUNDCLOUD_NAME_PATTERN})/sets/{SOUNDCLOUD_NAME_PATTERN}(?:/{SOUNDCLOUD_TOKEN_PATTERN})?")
-SOUNDCLOUD_API_TRACK_PATH = re.compile(r"/tracks/\d+")
+SOUNDCLOUD_API_TRACK_PATH = re.compile(r"/tracks/[0-9]+")
 SOUNDCLOUD_API_QUERY = re.compile(rf"secret_token={SOUNDCLOUD_TOKEN_PATTERN}")
 
 # ログと失敗の文言で限定公開の鍵を伏せる規則と、伏せた後の形 (Rust の log_label の s-*** に合わせる)
