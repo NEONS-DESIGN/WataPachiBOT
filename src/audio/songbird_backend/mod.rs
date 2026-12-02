@@ -75,6 +75,9 @@ use crate::platform::job::Job;
 
 mod events;
 mod gate;
+mod leave;
+
+pub use leave::{LeaveWait, LeaveWatch};
 
 pub use events::{
 	disconnect_is_left, disconnect_kind, ended_event, is_left_channel, moved_channel, must_deliver,
@@ -742,6 +745,8 @@ struct SongbirdSession {
 	last_health: std::sync::Mutex<VoiceHealth>,
 	/// Call の持ち主の記録と、このセッションの通し番号。None は持ち主の確認をしない (試験の Call)
 	owner: Option<(Arc<CallOwners>, u64)>,
+	/// 退出の知らせの待ちの印。退出を送る前に付ける
+	leaves: Arc<LeaveWatch>,
 }
 
 /// セッションを作る。試験と `SongbirdBackend::connect` が使う。
@@ -784,6 +789,7 @@ pub fn session_from_call(
 		track_ids,
 		EventSink::new(guild, events, event_send_timeout),
 		None,
+		Arc::new(LeaveWatch::disabled()),
 	))
 }
 
@@ -799,6 +805,7 @@ impl SongbirdSession {
 		track_ids: Arc<AtomicU64>,
 		sink: EventSink,
 		owner: Option<(Arc<CallOwners>, u64)>,
+		leaves: Arc<LeaveWatch>,
 	) -> Self {
 		Self {
 			guild,
@@ -812,6 +819,7 @@ impl SongbirdSession {
 			preloaded: None,
 			last_health: std::sync::Mutex::new(VoiceHealth::default()),
 			owner,
+			leaves,
 		}
 	}
 
@@ -1225,6 +1233,8 @@ impl VoiceSession for SongbirdSession {
 	/// - 最初に印を閉じ、自分の曲 (今の曲と準備した曲) を止める
 	/// - まだ Call の持ち主なら: `Call::stop` (`leave` はトラックを止めないため) → 接続のイベントを外す
 	///   → `Songbird::remove`。途中で失敗しても `remove` までは試み、最初のエラーを返す
+	/// - `remove` の前に、チャンネルに居たなら退出の知らせの待ちの印を付ける (`LeaveWatch::mark_leaving`)。
+	///   続けて参加するとき (`?rejoin` など)、遅れて届く退出の知らせで参加が取り消されないように
 	/// - 持ち主でなければ (同じサーバーの新しいセッションが接続を始めていれば) Call に触れない。
 	///   同じ Call を新しいセッションが使っているため
 	/// - 持ち主の確認から `remove` の終わりまで持ち主の記録をロックし、新しい接続はその後に始まる
@@ -1254,10 +1264,16 @@ impl VoiceSession for SongbirdSession {
 			.with_call(|call| {
 				call.stop();
 				call.remove_all_global_events();
+				call.current_channel().is_some()
 			})
 			.await;
 		let removed = match &self.manager {
 			Some(manager) => {
+				// チャンネルに居たなら (Call のロックが時間切れで分からないときも)、退出の知らせが後から届く。
+				// 次の参加がそれを待てるよう、送る前に印を付ける
+				if !matches!(stopped, Ok(false)) {
+					self.leaves.mark_leaving(self.guild);
+				}
 				let manager = Arc::clone(manager);
 				let guild = self.guild;
 				bounded(self.call_timeout(), async move {
@@ -1273,7 +1289,7 @@ impl VoiceSession for SongbirdSession {
 		if let Some(guard) = owner_guard.as_mut() {
 			**guard = NO_OWNER;
 		}
-		stopped.and(removed)
+		stopped.map(|_| ()).and(removed)
 	}
 
 	/// DAVE の送信の統計。Call がロック中なら前の値を返す。
@@ -1403,6 +1419,8 @@ pub struct SongbirdBackend {
 	track_ids: Arc<AtomicU64>,
 	event_send_timeout: Duration,
 	owners: Arc<CallOwners>,
+	/// 退出の知らせの待ちの印。Gateway の受信 (`run_shard`) と共有する
+	leaves: Arc<LeaveWatch>,
 }
 
 impl SongbirdBackend {
@@ -1429,7 +1447,25 @@ impl SongbirdBackend {
 			track_ids: Arc::new(AtomicU64::new(FIRST_TRACK_ID)),
 			event_send_timeout,
 			owners: Arc::new(CallOwners::default()),
+			leaves: Arc::new(LeaveWatch::disabled()),
 		}
+	}
+
+	/// 退出の知らせの見張りを差し替える。本番は Gateway の受信 (`run_shard`) と同じものを渡す。
+	///
+	/// - 差し替えない (`new` のまま) と、参加の前に退出の知らせを待たない
+	///
+	/// # 引数
+	/// - `leaves`: 退出の知らせの見張り
+	///
+	/// # 戻り値
+	/// 差し替えたバックエンド
+	///
+	/// # 例
+	/// `let backend = SongbirdBackend::new(manager, inputs, voice, timeout).with_leave_watch(Arc::clone(&leaves));`
+	pub fn with_leave_watch(mut self, leaves: Arc<LeaveWatch>) -> Self {
+		self.leaves = leaves;
+		self
 	}
 
 	/// 失敗した接続の Call を消す。失敗はログに残すだけ。
@@ -1456,6 +1492,9 @@ impl SongbirdBackend {
 	/// `self.remove_owned_call(guild, guard).await;`
 	async fn remove_owned_call(&self, guild: GuildId, mut guard: OwnedMutexGuard<u64>) {
 		*guard = NO_OWNER;
+		// 参加に失敗しても Discord では入れていることがあり (Songbird が参加を取り消した後に入った知らせが届く)、
+		// 退出の知らせが後から届きうる。チャンネルの有無を Call から確かめられないため、常に印を付ける
+		self.leaves.mark_leaving(guild);
 		let limit = self.limits.call();
 		match timeout(limit, self.manager.remove(guild)).await {
 			Ok(Ok(())) | Ok(Err(songbird::error::JoinError::NoCall)) => {}
@@ -1475,6 +1514,8 @@ impl AudioBackend for SongbirdBackend {
 	/// ボイスチャンネルへ参加し、セッションを作る。
 	///
 	/// - 参加の前に Call の持ち主になる (`CallOwners::claim`)。前のセッションの `disconnect` は以後 Call に触れない
+	/// - 前の接続の退出の知らせを待ってから参加する (`LeaveWatch::wait_left`、上限は `VoiceLimits::leave_confirm`)。
+	///   Songbird は参加の途中にチャンネルの無い知らせを受けると、管理者による切断として参加を取り消すため
 	/// - 参加の上限は `VoiceLimits::join`。失敗したら Call を消す (Songbird は失敗でも Call を残す)
 	/// - 参加の後、前の接続の残りのトラックとイベントを消してから、接続・切断・再接続のイベントを登録する
 	/// - 登録の後に Call のチャンネルを確かめる (参加から登録までのイベントはハンドラに届かないため)。
@@ -1494,6 +1535,23 @@ impl AudioBackend for SongbirdBackend {
 		events: mpsc::Sender<GuildMessage>,
 	) -> Result<Box<dyn VoiceSession>, AudioError> {
 		let serial = self.owners.claim(guild).await;
+		// 前の接続の退出の知らせが参加の途中に届くと、Songbird が参加を取り消す。届くのを待ってから参加する
+		match self
+			.leaves
+			.wait_left(guild, self.limits.leave_confirm())
+			.await
+		{
+			LeaveWait::NotPending => {}
+			LeaveWait::Confirmed { waited } => tracing::debug!(
+				guild = guild.get(),
+				waited_ms = waited.as_millis(),
+				"退出の知らせを待ってから参加します"
+			),
+			LeaveWait::TimedOut => tracing::info!(
+				guild = guild.get(),
+				"退出の知らせが上限までに届かないため、待たずに参加します"
+			),
+		}
 		let join_limit = self.limits.join();
 		let call = match timeout(join_limit, self.manager.join(guild, channel)).await {
 			Ok(Ok(call)) => call,
@@ -1528,6 +1586,7 @@ impl AudioBackend for SongbirdBackend {
 			Arc::clone(&self.track_ids),
 			sink.clone(),
 			Some((Arc::clone(&self.owners), serial)),
+			Arc::clone(&self.leaves),
 		);
 		let registered = session
 			.with_call(move |call| {

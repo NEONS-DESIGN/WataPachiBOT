@@ -27,6 +27,7 @@ pub struct VoiceLimits {
 	call: Duration,
 	join: Duration,
 	access: Duration,
+	leave_confirm: Duration,
 }
 
 impl VoiceLimits {
@@ -47,6 +48,7 @@ impl VoiceLimits {
 			call: Duration::from_secs(voice.call_timeout_secs),
 			join: Duration::from_secs(voice.join_timeout_secs),
 			access: Duration::from_secs(voice.access_check_timeout_secs),
+			leave_confirm: Duration::from_millis(voice.leave_confirm_timeout_ms),
 		}
 	}
 
@@ -78,15 +80,23 @@ impl VoiceLimits {
 		self.join
 	}
 
+	/// 切断の後の参加で、退出の知らせを待つ上限 (`voice.leave_confirm_timeout_ms`)。
+	///
+	/// # 呼び出し例
+	/// `leaves.wait_left(guild, limits.leave_confirm()).await`
+	pub fn leave_confirm(&self) -> Duration {
+		self.leave_confirm
+	}
+
 	/// アクターが `AudioBackend::connect` を待つ上限。
 	///
-	/// - 内側の最長: 前のセッションの切断の待ち (`call` × 2) → 参加 (`join`) → 接続のイベントの登録 (`call`)
-	///   → 失敗した Call の削除 (`call`)
+	/// - 内側の最長: 前のセッションの切断の待ち (`call` × 2) → 退出の知らせの待ち (`leave_confirm`)
+	///   → 参加 (`join`) → 接続のイベントの登録 (`call`) → 失敗した Call の削除 (`call`)
 	///
 	/// # 呼び出し例
 	/// `timeout(limits.connect(), audio.connect(guild, channel, events)).await`
 	pub fn connect(&self) -> Duration {
-		self.join + self.call * 4 + OUTER_MARGIN
+		self.join + self.call * 4 + self.leave_confirm + OUTER_MARGIN
 	}
 
 	/// アクターが `VoiceSession::play` と `VoiceSession::preload` を待つ上限。

@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use watapachi_bot::audio::limits::VoiceLimits;
 use watapachi_bot::config::{
 	ActivityKind, Config, ConfigError, HlsSourceConfig, DEFAULT_ACCESS_CHECK_TIMEOUT_SECS,
-	DEFAULT_ACTIVITY_KIND, DEFAULT_PING_TIMEOUT_SECS, MAX_DURATION_SECS, MAX_RESTORE_STAGGER_MS,
-	MAX_SHUTDOWN_TIMEOUT_SECS, MAX_WORKER_COUNT,
+	DEFAULT_ACTIVITY_KIND, DEFAULT_LEAVE_CONFIRM_TIMEOUT_MS, DEFAULT_PING_TIMEOUT_SECS,
+	MAX_DURATION_SECS, MAX_RESTORE_STAGGER_MS, MAX_SHUTDOWN_TIMEOUT_SECS, MAX_WORKER_COUNT,
 };
 use watapachi_bot::lang::Lang;
 use watapachi_bot::messages::{Messages, NoticeColor, NOTICE_KEYS};
@@ -472,15 +472,16 @@ fn durations_are_bounded() {
 
 #[test]
 fn actor_idle_timeout_must_exceed_voice_connect_limit() {
-	// 例の設定の接続のタスクの上限は (access 3 + 2) + (join 15 + call 10 × 4 + 2) = 62 秒
-	// (call × 4 は、前のセッションの切断の待ち × 2 と、イベントの登録と失敗した Call の削除)
+	// 例の設定の接続のタスクの上限は (access 3 + 2) + (join 15 + call 10 × 4 + leave_confirm 2 + 2) = 64 秒
+	// (call × 4 は、前のセッションの切断の待ち × 2 と、イベントの登録と失敗した Call の削除。
+	// leave_confirm は前の接続の退出の知らせの待ち)
 	let config = Config::load(&root("config.example.toml")).unwrap();
 	let limits = VoiceLimits::new(&config.voice);
-	assert_eq!(limits.connect().as_secs(), 57);
+	assert_eq!(limits.connect().as_secs(), 59);
 	// 再生と準備の上限は、PipeInput の起動と Call のロックの合計に余裕を足したもの
 	assert_eq!(limits.play().as_secs(), 22);
 	let connect = (limits.access() + limits.connect()).as_secs();
-	assert_eq!(connect, 62);
+	assert_eq!(connect, 64);
 	assert_eq!(
 		invalid_key(&replace_line("actor_idle_timeout_secs", connect)).as_deref(),
 		Some("limits.actor_idle_timeout_secs")
@@ -538,6 +539,27 @@ fn access_check_timeout_is_checked_and_defaults_when_omitted() {
 	assert_eq!(
 		config.voice.access_check_timeout_secs,
 		DEFAULT_ACCESS_CHECK_TIMEOUT_SECS
+	);
+}
+
+#[test]
+fn leave_confirm_timeout_defaults_when_omitted() {
+	let config = Config::load(&root("config.example.toml")).unwrap();
+	assert_eq!(config.voice.leave_confirm_timeout_ms, 2000);
+	let omitted: String = example_text()
+		.lines()
+		.filter(|line| !line.starts_with("leave_confirm_timeout_ms = "))
+		.map(|line| {
+			format!(
+				"{line}
+"
+			)
+		})
+		.collect();
+	let config = load_text(&omitted).unwrap();
+	assert_eq!(
+		config.voice.leave_confirm_timeout_ms,
+		DEFAULT_LEAVE_CONFIRM_TIMEOUT_MS
 	);
 }
 

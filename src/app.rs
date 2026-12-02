@@ -55,7 +55,7 @@ use crate::audio::backend::AudioBackend;
 use crate::audio::chunked::{ChunkConfig, UrlRefresher};
 use crate::audio::hls::HlsRefreshConfig;
 use crate::audio::pipe::PipeSpec;
-use crate::audio::songbird_backend::{InputFactory, SongbirdBackend};
+use crate::audio::songbird_backend::{InputFactory, LeaveWatch, SongbirdBackend};
 use crate::config::Config;
 use crate::db::{settings, Database};
 use crate::gateway::attachments::{AttachmentSource, DiscordAttachments};
@@ -553,12 +553,16 @@ async fn connect(
 		job: Arc::clone(job),
 		watch_url: config.ui.watch_url.clone(),
 	});
-	let audio = Arc::new(SongbirdBackend::new(
-		Arc::clone(&songbird),
-		inputs,
-		config.voice.clone(),
-		Duration::from_secs(config.gateway.event_send_timeout_secs),
-	));
+	let leaves = Arc::new(LeaveWatch::new(bot_id));
+	let audio = Arc::new(
+		SongbirdBackend::new(
+			Arc::clone(&songbird),
+			inputs,
+			config.voice.clone(),
+			Duration::from_secs(config.gateway.event_send_timeout_secs),
+		)
+		.with_leave_watch(Arc::clone(&leaves)),
+	);
 	let notifier = Arc::new(DiscordNotifier::new(
 		Arc::clone(&http),
 		Arc::clone(&cache),
@@ -600,6 +604,7 @@ async fn connect(
 		cache,
 		songbird,
 		Duration::from_secs(config.voice.call_timeout_secs),
+		leaves,
 		Arc::clone(&dispatcher),
 		stop_receiver,
 	));

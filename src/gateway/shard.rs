@@ -20,6 +20,7 @@ use twilight_model::gateway::presence::{ActivityType, MinimalActivity, Status};
 use twilight_model::gateway::CloseCode;
 
 use super::dispatcher::Dispatcher;
+use crate::audio::songbird_backend::LeaveWatch;
 use crate::config::{ActivityKind, BotConfig};
 
 /// Gateway の Intent。`MESSAGE_CONTENT` は特権 Intent のため、開発者ポータルで有効にしておく。
@@ -131,6 +132,7 @@ pub fn new_cache() -> DefaultInMemoryCache {
 /// - `cache`: 受信のたびに更新するキャッシュ
 /// - `songbird`: 声の接続の管理 (ボイスの状態とサーバーの更新を渡す)
 /// - `songbird_timeout`: Songbird への反映 1 回を待つ上限 (`voice.call_timeout_secs`)
+/// - `leaves`: 退出の知らせの見張り。この Bot の VoiceStateUpdate を Songbird へ反映した後に渡す
 /// - `dispatcher`: イベントの振り分け役
 /// - `shutdown`: 終了の合図
 ///
@@ -141,7 +143,7 @@ pub fn new_cache() -> DefaultInMemoryCache {
 /// ```ignore
 /// let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
 /// let bound = Duration::from_secs(config.voice.call_timeout_secs);
-/// let task = tokio::spawn(run_shard(shard, cache, songbird, bound, dispatcher, stop_rx));
+/// let task = tokio::spawn(run_shard(shard, cache, songbird, bound, leaves, dispatcher, stop_rx));
 /// // 終了のとき
 /// let _ = stop_tx.send(true);
 /// let exit = task.await?;
@@ -151,6 +153,7 @@ pub async fn run_shard(
 	cache: Arc<DefaultInMemoryCache>,
 	songbird: Arc<Songbird>,
 	songbird_timeout: Duration,
+	leaves: Arc<LeaveWatch>,
 	dispatcher: Arc<Dispatcher>,
 	mut shutdown: watch::Receiver<bool>,
 ) -> ShardExit {
@@ -189,12 +192,18 @@ pub async fn run_shard(
 					cache.clear();
 				}
 				cache.update(&event);
-				let processed = tokio::time::timeout(songbird_timeout, songbird.process(&event)).await;
+				let processed =tokio::time::timeout(songbird_timeout, songbird.process(&event)).await;
 				if processed.is_err() {
 					tracing::warn!(
 						kind = ?event.kind(),
 						"Songbird へのイベントの反映が上限時間を過ぎたため、待たずに進みます"
 					);
+				}
+				// Songbird へ反映した後に渡す (待ちが解けた時点で、退出の知らせが Call に反映済みであるように)
+				if let Event::VoiceStateUpdate(update) = &event {
+					if let Some(guild) = update.guild_id {
+						leaves.observe(guild, update.user_id, update.channel_id);
+					}
 				}
 				dispatcher.dispatch(event);
 			}

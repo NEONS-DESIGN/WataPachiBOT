@@ -47,6 +47,14 @@ fn default_access_check_timeout() -> u64 {
 	DEFAULT_ACCESS_CHECK_TIMEOUT_SECS
 }
 
+/// `voice.leave_confirm_timeout_ms` の省略時の値 (ミリ秒)。開発機での退出の知らせは約 0.2 秒で届いた。
+pub const DEFAULT_LEAVE_CONFIRM_TIMEOUT_MS: u64 = 2000;
+
+/// `voice.leave_confirm_timeout_ms` の省略時の値を返す (serde の既定値)。
+fn default_leave_confirm_timeout() -> u64 {
+	DEFAULT_LEAVE_CONFIRM_TIMEOUT_MS
+}
+
 /// `worker.ping_timeout_secs` の省略時の値 (秒)。
 /// ping は数 ms で返り、応答の後の温め直し (1.5 秒以内) を待っても十分に収まる長さにする
 pub const DEFAULT_PING_TIMEOUT_SECS: u64 = 10;
@@ -638,6 +646,11 @@ pub struct VoiceConfig {
 	/// 省略時は `DEFAULT_ACCESS_CHECK_TIMEOUT_SECS` (この項目より前に作った `config.toml` を読めるようにする)
 	#[serde(default = "default_access_check_timeout")]
 	pub access_check_timeout_secs: u64,
+	/// 切断の後に入り直すとき、Discord の退出の知らせを待つ上限 (ミリ秒)。
+	/// 知らせが参加の途中に届くと参加が取り消されるため、届くのを待ってから参加する。
+	/// 省略時は `DEFAULT_LEAVE_CONFIRM_TIMEOUT_MS`
+	#[serde(default = "default_leave_confirm_timeout")]
+	pub leave_confirm_timeout_ms: u64,
 }
 
 /// `[cache]` キャッシュの保持期間。
@@ -952,7 +965,7 @@ impl Config {
 			Duration::from_secs(l.actor_idle_timeout_secs) > connect,
 			"limits.actor_idle_timeout_secs",
 			&format!(
-				"音声の接続を待つ上限 ({} 秒 = voice.access_check_timeout_secs + voice.join_timeout_secs + voice.call_timeout_secs × 4 + {} 秒 × 2) より長い値",
+				"音声の接続を待つ上限 ({} 秒 = voice.access_check_timeout_secs + voice.join_timeout_secs + voice.call_timeout_secs × 4 + voice.leave_confirm_timeout_ms + {} 秒 × 2) より長い値",
 				connect.as_secs(),
 				OUTER_MARGIN.as_secs()
 			),
