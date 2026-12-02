@@ -3752,7 +3752,7 @@ dependencies = [
 [[package]]
 name = "songbird"
 version = "0.6.1"
-source = "git+https://github.com/NEONS-DESIGN/songbird?branch=watapachi#67d01fc96de4ab30d77a1c8825765e41de87fe56"
+source = "git+https://github.com/NEONS-DESIGN/songbird?branch=watapachi#94e5109e146bf6e94dc432c551415c61680a4372"
 dependencies = [
  "aead 0.6.1",
  "aes-gcm 0.11.1",
@@ -4859,7 +4859,7 @@ dependencies = [
 
 [[package]]
 name = "watapachi-bot"
-version = "1.10.3"
+version = "1.10.4"
 dependencies = [
  "aes 0.9.4",
  "anyhow",
