@@ -6,7 +6,7 @@ YouTube 以外のサイト (SoundCloud、ニコニコ動画) の解決と一覧�
 - yt-dlp を import しない (YoutubeDL の型は呼び出し側が渡す)。worker から読み込む
 
 呼び出し例:
-	site = SiteInstances(yt_dlp.YoutubeDL, base_options, "bestaudio")
+	site = SiteInstances(yt_dlp.YoutubeDL, base_options, "bestaudio", {"extract_flat": "in_playlist"})
 	info = site.stream(None).extract_info(url, download=False)
 	ensure_single_item(info)
 """
@@ -22,27 +22,32 @@ class SiteInstances:
 	"""
 	1 つのサイトの YoutubeDL を、解決用は形式ごとに、一覧用は 1 つ持つ。どれも最初の要求で作る。
 	- メインスレッドだけが使う (スレッド間で共有しない)
-	- 一覧用は要素を処理させない設定 (extract_flat) で作る
+	- 一覧用は list_options (要素を処理させない設定など) を足して作る
 
 	Attributes:
 		base: インスタンスの生成に使うオプション
 	Example:
-		site = SiteInstances(yt_dlp.YoutubeDL, {"quiet": True}, "bestaudio")
+		site = SiteInstances(yt_dlp.YoutubeDL, {"quiet": True}, "bestaudio", {"extract_flat": "in_playlist"})
 		site.stream("hls_aac_160k").extract_info(url, download=False)
 	"""
 
-	def __init__(self, factory: Callable[[dict[str, Any]], Any], base: dict[str, Any], default_format: str) -> None:
+	def __init__(
+		self, factory: Callable[[dict[str, Any]], Any], base: dict[str, Any], default_format: str,
+		list_options: dict[str, Any],
+	) -> None:
 		"""
 		Args:
 			factory: オプションから YoutubeDL を作る関数 (yt_dlp.YoutubeDL)
 			base: インスタンスの生成に使うオプション (format と一覧の設定は含めない)
 			default_format: 形式を固定しないときの format
+			list_options: 一覧用のインスタンスだけに足すオプション (extract_flat など)
 		Example:
-			SiteInstances(yt_dlp.YoutubeDL, base, SOUNDCLOUD_FORMAT)
+			SiteInstances(yt_dlp.YoutubeDL, base, SOUNDCLOUD_FORMAT, LIST_OPTIONS)
 		"""
 		self._factory = factory
 		self.base = base
 		self._default_format = default_format
+		self._list_options = list_options
 		self._streams: dict[str | None, Any] = {}
 		self._lister: Any | None = None
 
@@ -72,7 +77,7 @@ class SiteInstances:
 			site.lister().extract_info(url, download=False, process=False)
 		"""
 		if self._lister is None:
-			self._lister = self._factory({**self.base, "extract_flat": "in_playlist", "noplaylist": False})
+			self._lister = self._factory({**self.base, **self._list_options})
 		return self._lister
 
 	def instances(self) -> list[Any]:

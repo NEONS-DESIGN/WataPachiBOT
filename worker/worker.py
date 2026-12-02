@@ -94,9 +94,17 @@ IDLE_REWARM_LIMIT_SECONDS = 1.5
 # 温め (op が warm) で YouTube へ送る要求の上限の回数
 # (人が VC に入っただけで、まだ使われるとは限らない。プレイヤーの URL の取り直しと、解決・検索で使う接続の張り直しに充てる)
 WARM_MAX_REQUESTS = 2
-# 温めの応答の、プレイヤーの URL の取り直しの結果ごとの通信の回数 (speedups.refresh_player_url の戻り値)
-# - changed はプレイヤーの JS の取得 (STS) を含みうるため 2 回と数える
-WARM_PLAYER_REQUESTS = {"fresh": 0, "unsupported": 0, "kept": 1, "failed": 1, "changed": 2}
+# 温めでプレイヤーの URL を取り直すときの要求の回数 (iframe_api の 1 回。温めでは STS を求めず、次の解決に任せる)
+WARM_PLAYER_REFRESH_REQUESTS = 1
+
+# プレイヤーの URL の取り直しを実行するスレッドの名前
+# (取り直しはメインスレッドで待たない。止まると socket_timeout × 取り直しの回数かかり、その間に届いた次の要求が
+#  Rust 側の上限を超えるため)
+PLAYER_REFRESH_THREAD_NAME = "player-refresh"
+# プレイヤーの URL の取り直しに失敗した後、次に試すまであける秒数 (障害の間、応答のたびに試し続けないため)
+PLAYER_REFRESH_RETRY_SECONDS = 60.0
+# 取り直しの失敗を表す speedups.refresh_player_url の戻り値
+PLAYER_REFRESH_FAILED = "failed"
 
 # Cookie ありの主経路で not_found になり、予備設定で解決できた動画を覚える件数 (古いものから忘れる)
 # 覚えた動画は主経路を飛ばして予備設定へ直接回す (同じ動画で毎回 2 回解決するのを避ける)
@@ -235,10 +243,20 @@ DEFAULT_SEARCH_LIMIT = 1
 # (ログイン Cookie があると大きなページになり、開発機で 1 回の検索が約 1.6 秒から約 0.4 秒になった)
 SEARCH_TAB_SKIP = ("webpage",)
 
+# 一覧用のインスタンス (再生リスト、ミックス、SoundCloud とニコニコ動画の一覧) の無通信の上限 (秒)
+# - 一覧はページを続けて取るため、1 ページの最悪 (この秒数 × (EXTRACTOR_RETRIES + 1)) を残りの持ち時間から取り置く。
+#   SOCKET_TIMEOUT_SECONDS (10 秒) のままでは取り置きが 21 秒になり、ページを読める時間が持ち時間 28 秒のうち 7 秒に縮む
+# - 5 秒なら取り置きは 11 秒で、取り直しの回数を減らす前 (10 秒 × 1 回) と同じ 17 秒を読める。
+#   API のページは開発機で 0.5〜1 秒で返り、5 秒の無通信は止まったとみなしてよい
+LIST_SOCKET_TIMEOUT_SECONDS = 5
+# 一覧用のインスタンスに足すオプション (要素を処理させない、無通信の上限を短くする)
+LIST_OPTIONS: dict[str, Any] = {
+	"extract_flat": "in_playlist", "noplaylist": False, "socket_timeout": LIST_SOCKET_TIMEOUT_SECONDS,
+}
 # 一覧の次の要素を読む (次のページの取得を含みうる) のに要る、最小の残り秒数。これより短ければ途中までの一覧を返す
-# (ページの取得は、読み取りが止まるたびに SOCKET_TIMEOUT_SECONDS かかり、EXTRACTOR_RETRIES 回まで取り直す。
+# (ページの取得は、読み取りが止まるたびに LIST_SOCKET_TIMEOUT_SECONDS かかり、EXTRACTOR_RETRIES 回まで取り直す。
 #  応答の直列化と書き出しの分を足す)
-FLAT_LIST_RESERVE_SECONDS = SOCKET_TIMEOUT_SECONDS * (EXTRACTOR_RETRIES + 1) + 1.0
+FLAT_LIST_RESERVE_SECONDS = LIST_SOCKET_TIMEOUT_SECONDS * (EXTRACTOR_RETRIES + 1) + 1.0
 # 一覧の取得で、yt-dlp が返す転送 (url、url_transparent) をたどる上限の回数 (循環の防止)
 MAX_LIST_REDIRECTS = 3
 # 転送を表す yt-dlp の結果の種類
@@ -416,6 +434,61 @@ def search_options(options: dict[str, Any]) -> dict[str, Any]:
 	result["noplaylist"] = False
 	result["extractor_args"] = {"youtubetab": {"skip": list(SEARCH_TAB_SKIP)}}
 	return result
+
+
+class RefreshGate:
+	"""
+	プレイヤーの URL の取り直しを、同時に 1 つまで、失敗の後は一定の間あけて始めさせる門。
+	- メインスレッドが try_begin、取り直しのスレッドが finish を呼ぶため、ロックで守る
+
+	呼び出し例:
+		gate = RefreshGate(60.0, clock=lambda: _now())
+		if gate.try_begin(): runner.submit(job)  # job の最後で gate.finish(ok)
+	"""
+
+	def __init__(self, retry_seconds: float, clock: Callable[[], float]) -> None:
+		"""
+		Args:
+			retry_seconds: 失敗の後、次に始めさせるまであける秒数
+			clock: 今の時刻 (秒) を返す関数
+		Example:
+			RefreshGate(PLAYER_REFRESH_RETRY_SECONDS, clock=lambda: _now())
+		"""
+		self._retry_seconds = retry_seconds
+		self._clock = clock
+		self._lock = threading.Lock()
+		self._running = False
+		self._failed_at: float | None = None
+
+	def try_begin(self) -> bool:
+		"""
+		取り直しを始めてよければ、実行中の印を付けて True を返す。
+
+		Returns:
+			実行中でなく、前の失敗から retry_seconds 以上たっていれば True
+		Example:
+			if gate.try_begin(): ...
+		"""
+		with self._lock:
+			if self._running:
+				return False
+			if self._failed_at is not None and self._clock() - self._failed_at < self._retry_seconds:
+				return False
+			self._running = True
+			return True
+
+	def finish(self, succeeded: bool) -> None:
+		"""
+		取り直しを終えた。失敗なら時刻を覚え、retry_seconds の間は次を始めさせない。
+
+		Args:
+			succeeded: 取り直しに成功した (または取り直す必要が無かった) なら True
+		Example:
+			gate.finish(state != "failed")
+		"""
+		with self._lock:
+			self._running = False
+			self._failed_at = None if succeeded else self._clock()
 
 
 def make_runner(name: str) -> BoundedRunner:
@@ -845,7 +918,7 @@ class Worker:
 		self._yt_dlp = yt_dlp
 		self._stream_base = {**options, **(stream_options or {})}
 		self.stream = yt_dlp.YoutubeDL({**self._stream_base, "format": DEFAULT_FORMAT})
-		self.flat = yt_dlp.YoutubeDL({**options, "extract_flat": "in_playlist", "noplaylist": False})
+		self.flat = yt_dlp.YoutubeDL({**options, **LIST_OPTIONS})
 		# 検索用のインスタンス (Cookie なし、ytcfg の取得を省く)。メインスレッドだけが使う
 		self.searcher = yt_dlp.YoutubeDL(search_options(options))
 		# SoundCloud 用の設定。Cookie を含めない。インスタンスは最初の SoundCloud の要求で作る (メインスレッドだけが使う)
@@ -853,10 +926,10 @@ class Worker:
 		# yt-dlp の失敗の文言や警告に限定公開の鍵が入るため、伏せるロガーに替える
 		if isinstance(soundcloud_base.get("logger"), StderrLogger):
 			soundcloud_base["logger"] = SoundCloudStderrLogger()
-		self._soundcloud = SiteInstances(yt_dlp.YoutubeDL, soundcloud_base, SOUNDCLOUD_FORMAT)
+		self._soundcloud = SiteInstances(yt_dlp.YoutubeDL, soundcloud_base, SOUNDCLOUD_FORMAT, LIST_OPTIONS)
 		# ニコニコ動画用の設定。YouTube の高速化の設定 (speedups) を足す前の共通の設定を写す。Cookie は残す。
 		# 予備設定での取り直しは使わない。インスタンスは最初のニコニコ動画の要求で作る (メインスレッドだけが使う)
-		self._niconico = SiteInstances(yt_dlp.YoutubeDL, dict(options), NICONICO_FORMAT)
+		self._niconico = SiteInstances(yt_dlp.YoutubeDL, dict(options), NICONICO_FORMAT, LIST_OPTIONS)
 		# format_id ごとの固定用インスタンス。同じ形式の再利用で生成コストを避ける。キーの None は既定の形式
 		self._pinned: dict[str | None, Any] = {None: self.stream}
 		# 最後に通信を伴う要求を処理した、または接続を温めた時刻 (_now の値)。放置の後に接続を張り直す判定に使う
@@ -885,6 +958,9 @@ class Worker:
 				key: value for key, value in self._fallback_base.items() if key not in COOKIE_OPTION_KEYS
 			}
 		self._cookieless_runner = make_runner(COOKIELESS_THREAD_NAME)
+		# プレイヤーの URL の取り直しは専用のスレッドで行い、メインスレッドは待たない (インスタンスはそのスレッドで作る)
+		self._refresh_runner = make_runner(PLAYER_REFRESH_THREAD_NAME)
+		self._refresh_gate = RefreshGate(PLAYER_REFRESH_RETRY_SECONDS, clock=lambda: _now())
 		# Cookie の読み込みの失敗の型。古い yt-dlp に無ければ、その失敗は Cookie 関連として扱わない
 		try:
 			from yt_dlp.cookies import CookieLoadError
@@ -1471,8 +1547,8 @@ class Worker:
 		- 張り直しで閉じたインスタンス (形式を固定した分を含む) をすべて温める。固定した分は上限の残りで温める
 		- 温めの成否によらず、終えた時刻を「前の通信」とする (温めた直後の要求で再び張り直さない。
 			失敗しても次の要求は抽出時に接続し直すだけで、ping のたびに温め直さない)
-		- プレイヤーの URL の取り直しは、要求の中で期限切れの URL を使ったときだけ行う (iframe_api の 1 回。
-			版が替わっていれば STS も求める)。解決用の接続だけを使うため「前の通信」は変えない
+		- プレイヤーの URL の取り直しは、要求の中で期限切れの URL を使ったときだけ、専用のスレッドへ投げる
+			(iframe_api の 1 回。版が替わっていれば STS も求める)。メインスレッドは待たない (_start_player_refresh)
 		- 例外は送出しない (失敗は標準エラーへ記録し、次の要求は通常どおり処理する)
 
 		Example:
@@ -1480,14 +1556,56 @@ class Worker:
 		"""
 		self._rewarm_after_idle()
 		if speedups.player_url_refresh_due():
+			self._start_player_refresh(include_missing=False, with_sts=True)
+
+	def _start_player_refresh(self, include_missing: bool, with_sts: bool) -> bool:
+		"""
+		プレイヤーの URL の取り直しを専用のスレッドへ投げる。終わりは待たない。
+		- 取り直しが実行中、または前の失敗から PLAYER_REFRESH_RETRY_SECONDS たっていなければ投げない
+			(止まった取り直しを重ねない。障害の間、応答のたびに試し続けない)
+		- インスタンスはそのスレッドで解決用の設定から Cookie を外して作る (スレッド間で共有しない)。覚えた URL と STS は
+			プロセス全体の記憶に入り、メインスレッドの解決が使う
+		- 放置の後はそのスレッドのインスタンスの接続も張り直す (make_runner)
+
+		Args:
+			include_missing: 覚えていないときも取るか (温め)
+			with_sts: 版が替わったときに STS も求めるか
+		Returns:
+			投げたら True
+		Raises:
+			なし (取り直しの失敗はそのスレッドが標準エラーへ記録する)
+		Example:
+			self._start_player_refresh(include_missing=False, with_sts=True)
+		"""
+		if not self._refresh_gate.try_begin():
+			return False
+		# iframe_api とプレイヤーの JS は Cookie によらないため外す (このスレッドで Firefox の Cookie を読み込まない)。
+		# URL の記憶の鍵 (player_js_version、player_js_variant) は解決用と同じになる
+		base = {key: value for key, value in self._stream_base.items() if key not in COOKIE_OPTION_KEYS}
+
+		def refresh(cache: dict[str | None, Any]) -> None:
+			"""取り直しのスレッドの中で取り直し、門に結果を返す。Args: cache はそのスレッドの辞書"""
 			started = _now()
-			state = speedups.refresh_player_url(self.stream)
+			state = PLAYER_REFRESH_FAILED
+			try:
+				state = speedups.refresh_player_url(self._instance_for(cache, base, None), include_missing, with_sts)
+			except Exception as error:  # インスタンスを作れないなど。次の機会に試し直す
+				speedups.log(f"player_url_refresh: {type(error).__name__}: {error}")
+			finally:
+				self._refresh_gate.finish(state != PLAYER_REFRESH_FAILED)
 			speedups.log(f"player_url_refresh: {state} in {_now() - started:.2f}s")
+
+		self._refresh_runner.submit(refresh)
+		return True
 
 	def _rewarm_after_idle(self) -> None:
 		"""
 		ping で放置を見つけていたら、接続を張り直して温める (after_response の前半)。
 
+		Returns:
+			なし
+		Raises:
+			なし (温めの失敗は標準エラーへ記録する)
 		Example:
 			self._rewarm_after_idle()
 		"""
@@ -1515,15 +1633,15 @@ class Worker:
 		待機中のワーカーを温める (op が warm)。Bot が待機中のギルドの VC に人が入ったときに Rust 側が送る。
 		- 放置の判定 (_idle) を満たせば、メインスレッドの接続をすべて閉じ、解決用と検索用の接続を張り直す
 			(Cookie があれば解決用は music.youtube.com の API のホスト)。形式を固定した分と一覧用は閉じるだけで、使うときに張る
-		- プレイヤーの URL が期限切れか、覚えていなければ取り直す (解決用の www の接続も張り直る)
+		- プレイヤーの URL が期限切れか、覚えていなければ、取り直しを専用のスレッドへ投げる (待たない。STS は求めない)
 		- YouTube への要求は WARM_MAX_REQUESTS 回まで。プレイヤーの URL の取り直しを先に数え、残りで接続を張る
 		- 何もすることが無ければ通信せずにすぐ返す
 		- 放置の後に温めたら「前の通信」を今にし、ping の後の温め (after_response) は次の要求まで行わない
 		- 接続の失敗は記録して続ける (使うときに接続し直すだけ)
 
 		Returns:
-			reconnected (接続を閉じて張り直したか)、player_url (refresh_player_url の結果)、requests (送った要求の回数の目安)、
-			elapsed (秒) を含む辞書
+			reconnected (接続を閉じて張り直したか)、player_url ("refreshing" 取り直しを投げた、"fresh" 取り直す必要が無い、
+			"skipped" 取り直しが実行中か失敗の直後で投げなかった)、requests (送る要求の回数の目安)、elapsed (秒) を含む辞書
 		Raises:
 			なし
 		Example:
@@ -1533,16 +1651,21 @@ class Worker:
 		idle = self._idle()
 		if idle:
 			reset_connections(self._main_instances())
-		player = speedups.refresh_player_url(self.stream, include_missing=True)
-		used = min(WARM_PLAYER_REQUESTS.get(player, 1), WARM_MAX_REQUESTS)
+		player = "fresh"
+		used = 0
+		if speedups.player_url_refresh_needed(self.stream, include_missing=True):
+			if self._start_player_refresh(include_missing=True, with_sts=False):
+				player = "refreshing"
+				used = WARM_PLAYER_REFRESH_REQUESTS
+			else:
+				player = "skipped"
 		if idle:
 			cookies = bool(self._stream_base.get("cookiesfrombrowser"))
-			# 解決は Cookie があれば music の API、無ければ www を使う。www はプレイヤーの URL の取り直しで張れている
+			# 解決は Cookie があれば music の API、無ければ www を使う (取り直しは別のインスタンスで、この接続は張らない)
 			stream_url = speedups.WARMUP_MUSIC_URL if cookies else speedups.WARMUP_URL
-			candidates: list[tuple[Any, tuple[str, ...]]] = []
-			if cookies or used == 0:
-				candidates.append((self.stream, (stream_url,)))
-			candidates.append((self.searcher, (speedups.WARMUP_URL,)))
+			candidates: list[tuple[Any, tuple[str, ...]]] = [
+				(self.stream, (stream_url,)), (self.searcher, (speedups.WARMUP_URL,)),
+			]
 			targets = candidates[:WARM_MAX_REQUESTS - used]
 			if targets:
 				try:

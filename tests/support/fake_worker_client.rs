@@ -94,7 +94,7 @@ impl WorkerClient for FakeWorkerClient {
 	) -> Result<Value, ResolveError> {
 		self.tracked.fetch_add(1, Ordering::SeqCst);
 		if self.marks_dispatch.load(Ordering::SeqCst) {
-			dispatched.set(true);
+			dispatched.start();
 		}
 		self.submit(request, priority).await
 	}

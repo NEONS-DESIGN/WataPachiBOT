@@ -280,3 +280,24 @@ def test_warm_up_fills_the_signature_timestamp(monkeypatch, deno_on_path):
 	assert pinned.player_js_loads == 0
 	# STS の記憶を差し替えていなければ何もしない
 	assert speedups._warm_up_signature_timestamp(fake_ydl(ie), {**applied, "sts_memory": False}) is False
+
+
+def test_player_url_refresh_needed_and_refresh_without_sts(monkeypatch, deno_on_path):
+	"""取り直すべきかは通信せずに判定する。STS を求めない取り直しは、版が替わってもプレイヤーの JS を取らない"""
+	fake = install_fake_yt_dlp(monkeypatch)
+	clock = [0.0]
+	monkeypatch.setattr(speedups, "PLAYER_URLS", speedups.PlayerUrlMemory(10.0, clock=lambda: clock[0]))
+	monkeypatch.setattr(speedups, "STS_VALUES", speedups.StsMemory())
+	speedups.apply(speedups.SpeedupConfig(cookies=None, premium="auto"))
+	ie = fake.YoutubeIE(True)
+	ydl = fake_ydl(ie)
+	# 覚えていなければ、温め (include_missing) のときだけ取り直すべき
+	assert speedups.player_url_refresh_needed(ydl) is False
+	assert speedups.player_url_refresh_needed(ydl, include_missing=True) is True
+	assert speedups.refresh_player_url(ydl, include_missing=True, with_sts=False) == "changed"
+	assert ie.player_js_loads == 0
+	assert speedups.player_url_refresh_needed(ydl, include_missing=True) is False
+	# 期限を過ぎたら取り直すべき (判定では取らない)
+	clock[0] += 10.0
+	assert speedups.player_url_refresh_needed(ydl) is True
+	assert ie.downloads == 1

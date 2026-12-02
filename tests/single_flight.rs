@@ -119,7 +119,9 @@ fn spawn_prefetch(
 			.run(key, Priority::Prefetch, |mark| async move {
 				calls.fetch_add(1, Ordering::SeqCst);
 				// プールが要求をワーカーへ渡すと印が立つ。渡さなければ待ち行列にいるのと同じ
-				mark.set(dispatch);
+				if dispatch {
+					mark.start();
+				}
 				let _ = ready.send(());
 				tokio::time::sleep(WORK).await;
 				value
@@ -160,5 +162,103 @@ async fn interactive_joins_a_prefetch_only_while_it_runs_on_a_worker() {
 	assert_eq!(joined, 3, "実行中の先読みの結果を使う");
 	assert_eq!(calls.load(Ordering::SeqCst), 3, "新しく処理しない");
 	assert_eq!(running.await.expect("タスク"), 3);
+	assert_eq!(flights.in_flight(), 0);
+}
+
+/// 実行中の先読みに合流した利用者の要求は、その先読みが待ち行列へ回し直されたら合流をやめて自分で処理すること。
+#[tokio::test]
+async fn interactive_leaves_a_prefetch_that_is_requeued() {
+	/// 回し直された先読みが待ち行列で待つ長さ (合流した側がこれを待たないことを確かめる)。
+	const QUEUED: Duration = Duration::from_secs(30);
+	let flights: Arc<SingleFlight<&str, u32>> = Arc::new(SingleFlight::new());
+	let calls = Arc::new(AtomicUsize::new(0));
+	let (started_tx, started) = tokio::sync::oneshot::channel::<()>();
+	let (requeue_tx, requeue) = tokio::sync::oneshot::channel::<()>();
+	let prefetch = {
+		let flights = Arc::clone(&flights);
+		let calls = Arc::clone(&calls);
+		tokio::spawn(async move {
+			flights
+				.run("k", Priority::Prefetch, |mark| async move {
+					calls.fetch_add(1, Ordering::SeqCst);
+					mark.start();
+					let _ = started_tx.send(());
+					// ワーカーが死んで待ち行列へ戻された
+					let _ = requeue.await;
+					mark.requeue();
+					tokio::time::sleep(QUEUED).await;
+					1
+				})
+				.await
+		})
+	};
+	started.await.expect("先読みが実行中になること");
+	let joiner = {
+		let flights = Arc::clone(&flights);
+		let calls = Arc::clone(&calls);
+		tokio::spawn(async move {
+			flights
+				.run("k", Priority::Interactive, |_| async move {
+					calls.fetch_add(1, Ordering::SeqCst);
+					2
+				})
+				.await
+		})
+	};
+	tokio::time::sleep(JOIN_AFTER).await;
+	assert_eq!(
+		calls.load(Ordering::SeqCst),
+		1,
+		"試験の前提: 合流して待っている"
+	);
+	let _ = requeue_tx.send(());
+	let value = tokio::time::timeout(WORK, joiner)
+		.await
+		.expect("回し直された先読みを待たない")
+		.expect("タスク");
+	assert_eq!(value, 2, "自分で処理した結果");
+	assert_eq!(calls.load(Ordering::SeqCst), 2);
+	assert!(!prefetch.is_finished(), "先読みは続いている");
+	prefetch.abort();
+}
+
+/// 処理していた側が取り消されたとき、合流していた複数の要求のうち処理し直すのは 1 つだけで、残りはそれに合流すること。
+#[tokio::test]
+async fn joiners_of_a_cancelled_leader_run_the_work_once() {
+	let flights: Arc<SingleFlight<&str, u32>> = Arc::new(SingleFlight::new());
+	let calls = Arc::new(AtomicUsize::new(0));
+	let leader = {
+		let flights = Arc::clone(&flights);
+		tokio::spawn(async move {
+			flights
+				.run("k", Priority::Interactive, |_| async {
+					tokio::time::sleep(Duration::from_secs(30)).await;
+					0
+				})
+				.await
+		})
+	};
+	tokio::time::sleep(JOIN_AFTER).await;
+	let joiners: Vec<_> = (0..2)
+		.map(|_| {
+			let flights = Arc::clone(&flights);
+			let calls = Arc::clone(&calls);
+			tokio::spawn(async move {
+				flights
+					.run("k", Priority::Interactive, |_| async {
+						calls.fetch_add(1, Ordering::SeqCst);
+						tokio::time::sleep(WORK).await;
+						5
+					})
+					.await
+			})
+		})
+		.collect();
+	tokio::time::sleep(JOIN_AFTER).await;
+	leader.abort();
+	for joiner in joiners {
+		assert_eq!(joiner.await.expect("タスク"), 5);
+	}
+	assert_eq!(calls.load(Ordering::SeqCst), 1, "処理し直すのは 1 つだけ");
 	assert_eq!(flights.in_flight(), 0);
 }

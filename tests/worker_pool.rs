@@ -1495,13 +1495,13 @@ async fn dispatch_mark_is_set_when_the_request_reaches_a_worker() {
 		// 唯一の台が使用中のため、先読みは待ち行列にいる
 		tokio::time::sleep(Duration::from_millis(200)).await;
 		assert!(!busy.is_finished(), "試験の前提: 台はまだ使用中");
-		assert!(!mark.is_set(), "待ち行列にいる間は立たない");
+		assert!(!mark.is_running(), "待ち行列にいる間は立たない");
 		busy.await.expect("タスク").expect("成功");
 		wait_until("先読みの受信", || {
 			fixture.received().iter().any(|url| url == "slow:0.5")
 		})
 		.await;
-		assert!(mark.is_set(), "ワーカーへ渡ったら立つ");
+		assert!(mark.is_running(), "ワーカーへ渡ったら立つ");
 		tracked.await.expect("タスク").expect("成功");
 		fixture.pool.shutdown().await;
 	})
@@ -1542,6 +1542,73 @@ async fn rolling_restart_survives_the_old_worker_dying_mid_replacement() {
 			pong["prefix"].as_str().expect("文字列").ends_with("venv"),
 			"新しい起動方法で動いている: {pong}"
 		);
+		fixture.pool.shutdown().await;
+	})
+	.await;
+}
+
+/// 混んでいて送らなかった温めは数えず、空いた後の温めは間隔の下限を待たずに送ること。
+#[tokio::test]
+async fn warm_idle_skipped_while_busy_does_not_block_the_next_one() {
+	within(async {
+		let fixture = Fixture::start(config(1, 0, 30)).await;
+		let busy = fixture.spawn("slow:1", Priority::Interactive);
+		wait_until("長い要求の受信", || {
+			fixture.received().iter().any(|url| url == "slow:1")
+		})
+		.await;
+		fixture.pool.warm_idle();
+		busy.await.expect("タスク").expect("成功");
+		fixture.pool.warm_idle();
+		wait_until("温めの受信", || fixture.pids("warm").len() == 1).await;
+		fixture.pool.shutdown().await;
+	})
+	.await;
+}
+
+/// 空いている台が予約の数 (`prefetch_reserved_workers`) 以下なら、温めで最後の空き台を埋めないこと。
+#[tokio::test]
+async fn warm_idle_leaves_the_reserved_worker_free() {
+	within(async {
+		let fixture = Fixture::start(config(2, 1, 30)).await;
+		start_lines_of_both_workers(&fixture).await;
+		let busy = fixture.spawn("slow:1", Priority::Interactive);
+		wait_until("長い要求の受信", || {
+			fixture.received().iter().any(|url| url == "slow:1")
+		})
+		.await;
+		fixture.pool.warm_idle();
+		// 送っていれば、温めは空いている台でこの要求より先に処理される
+		fixture.submit("ok").await.expect("成功");
+		assert!(fixture.pids("warm").is_empty(), "予約の台は温めに使わない");
+		busy.await.expect("タスク").expect("成功");
+		// 2 台とも空けば送る
+		fixture.pool.warm_idle();
+		wait_until("温めの受信", || fixture.pids("warm").len() == 1).await;
+		fixture.pool.shutdown().await;
+	})
+	.await;
+}
+
+/// 実行中の要求が死亡で回し直されたら、印は回し直しを数え、再びワーカーへ渡ると実行中に戻ること。
+#[tokio::test]
+async fn dispatch_mark_counts_a_requeue_after_death() {
+	within(async {
+		let fixture = Fixture::start(config(1, 0, 30)).await;
+		fixture.submit("ok").await.expect("成功");
+		let marker = fixture.dir.path().join("marker");
+		let mark = DispatchMark::default();
+		fixture
+			.pool
+			.submit_tracked(
+				resolve(&format!("die-once:{}", marker.display())),
+				Priority::Prefetch,
+				mark.clone(),
+			)
+			.await
+			.expect("再起動した台での再試行で成功");
+		assert_eq!(mark.requeues(), 1);
+		assert!(mark.is_running(), "再試行でワーカーへ渡った");
 		fixture.pool.shutdown().await;
 	})
 	.await;

@@ -3,7 +3,7 @@ yt-dlp の高速化。yt-dlp の内部 API に依存するため、どれが失�
 - apply: プロセス全体の差し替え (プレイヤーキャッシュ、Premium 判定の固定、プレイヤーの URL の記憶、STS の記憶、
 	常駐 Deno の登録)。YoutubeDL の生成より前に呼ぶ
 - forget_player_url: 覚えたプレイヤーの URL を捨てる (版が原因かもしれない解決の失敗の後に呼ぶ)
-- refresh_player_url: 期限切れのまま使ったプレイヤーの URL を取り直す (応答の後と温めで呼ぶ)
+- refresh_player_url: 期限切れのまま使ったプレイヤーの URL を取り直す (応答の後と温めで、専用のスレッドから呼ぶ)
 - stream_options: 解決用の YoutubeDL に足すオプション (Cookie があるときだけ web_music と player_skip)
 - fallback_options: 解決の失敗後に 1 回だけ使う予備設定 (extractor_args を外し、Chrome の TLS 偽装を付ける)
 - warm_up: 起動時の準備 (Cookie の読み込み、接続の確立、古いプレイヤーキャッシュの掃除、常駐 Deno の準備、STS の準備)
@@ -412,17 +412,46 @@ def player_url_refresh_due() -> bool:
 	return PLAYER_URLS.refresh_due()
 
 
-def refresh_player_url(ydl: Any, include_missing: bool = False) -> str:
+def player_url_refresh_needed(ydl: Any, include_missing: bool = False) -> bool:
+	"""
+	ydl の設定のプレイヤーの URL を取り直すべきか (期限切れ、または覚えていない) を返す。通信しない。
+
+	Args:
+		ydl: 解決用の YoutubeDL (YouTube の extractor の設定を読むだけ。作ったスレッドで呼ぶ)
+		include_missing: True なら、覚えていないときも取り直すべきとする (温め)
+	Returns:
+		取り直すべきなら True。差し替えが無い、設定を読めない場合は False
+	Raises:
+		なし
+	Example:
+		speedups.player_url_refresh_needed(worker.stream, include_missing=True) -> False
+	"""
+	if _original_download_player_url is None:
+		return False
+	try:
+		key = _player_url_key(ydl.get_info_extractor(YOUTUBE_IE_KEY))
+	except Exception:  # 設定を読めなければ取り直さない (解決の中で yt-dlp が取る)
+		return False
+	if key is None:
+		return False
+	remembered, stale = PLAYER_URLS.get(key)
+	return stale or (remembered is None and include_missing)
+
+
+def refresh_player_url(ydl: Any, include_missing: bool = False, with_sts: bool = True) -> str:
 	"""
 	ydl の設定のプレイヤーの URL が期限切れなら iframe_api から取り直して覚える。版が替わっていれば STS も求めておく。
 	- 取り直しは覚えた URL を通らない (差し替える前の yt-dlp の処理を呼ぶ)。通信は iframe_api の 1 回
-	- 版が替わったときの STS は、ディスクに覚えていなければプレイヤーの JS の取得 (通信 1 回) で求める
-	- 失敗しても覚えた URL はそのまま残す (次の解決はその URL を使い、印も残るため次の応答の後に再び試す)
-	- ydl を作ったスレッドで呼ぶ (スレッド間で共有しないため)
+	- 版が替わったときの STS は、ディスクに覚えていなければプレイヤーの JS の取得 (通信 1 回) で求める。
+		with_sts が False なら求めず、次の解決に任せる
+	- 失敗しても覚えた URL はそのまま残す (次の解決はその URL を使い、印も残る)
+	- 時間の上限を持たない (止まれば socket_timeout × 取り直しの回数かかる)。要求に応える途中のスレッドで呼ばず、
+		専用のスレッドで呼ぶこと。ydl はそのスレッドで作ったもの (スレッド間で共有しないため)
 
 	Args:
-		ydl: 解決用の YoutubeDL
+		ydl: 解決用と同じ設定の YoutubeDL
 		include_missing: True なら、覚えていないときも取る (温め)。False なら期限切れのときだけ
+		with_sts: 版が替わったときに STS も求めるか
 	Returns:
 		"fresh" (取り直す必要が無い)、"kept" (取り直したが版は同じ)、"changed" (新しい版、または覚えていなかった)、
 		"failed" (取れなかった)、
@@ -450,7 +479,8 @@ def refresh_player_url(ydl: Any, include_missing: bool = False) -> str:
 		PLAYER_URLS.put(key, url)
 		if url == before:
 			return "kept"
-		ie._extract_signature_timestamp(None, url, None, fatal=False)
+		if with_sts:
+			ie._extract_signature_timestamp(None, url, None, fatal=False)
 		return "changed"
 	except Exception as error:  # 取り直せなくても、覚えた URL で解決を続ける
 		log(f"player_url_refresh: {type(error).__name__}: {error}")

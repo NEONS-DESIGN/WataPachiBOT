@@ -5,11 +5,11 @@
 //!   送信はすべて無制限チャネルのため、管理タスクは他のタスクを待たず、相互待ちにならない
 //! - 実行タスクがワーカーごとに 1 本 (`Slot`): `WorkerProcess` を占有し、起動、要求の実行、
 //!   死活確認、再起動を行う。応答は呼び出し元へ直接返す
-//! - 共有するロックは一時停止の状態 (`PauseGate`、`pause.rs`) と温めの間隔の記録だけ。短い読み書きのみで、await をまたがない
+//! - 共有するロックは一時停止の状態 (`PauseGate`、`pause.rs`) だけ。短い読み書きのみで、await をまたがない
 //!
 //! 温め (`warm_idle`):
-//! - 空いている台があり、待っている要求が無いときだけ、1 台へ温めの要求 (`WorkerRequest::Warm`) を送る。
-//!   混んでいれば送らず、待たない。`WARM_MIN_INTERVAL` の間は 1 回だけ送る
+//! - 空いている台が予約の数より多く、待っている要求が無いときだけ、1 台へ温めの要求 (`WorkerRequest::Warm`) を送る。
+//!   混んでいれば送らず、待たない。送ってから `WARM_MIN_INTERVAL` の間は送らない
 //!
 //! 一時停止 (`rate_limited`):
 //! - YouTube へ問い合わせる要求 (`search` と、URL が YouTube の `resolve`・`flat_playlist`) が
@@ -55,7 +55,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -322,6 +322,8 @@ struct Manager {
 	stop_signal: watch::Sender<bool>,
 	shutdown_waiters: Vec<oneshot::Sender<()>>,
 	pause: Arc<PauseGate>,
+	/// 最後に温めを送った時刻。`WARM_MIN_INTERVAL` の間は送らない (送らなかった呼び出しは数えない)。
+	last_warm: Option<Instant>,
 }
 
 impl Manager {
@@ -393,16 +395,24 @@ impl Manager {
 
 	/// 温めの要求を、空いているワーカー 1 台へ最も低い優先度で送る。
 	///
-	/// - 待ち行列に要求が残っている、空いている台が無い、一時停止中、終了中なら送らない (待たせない、待たない)
+	/// - 待ち行列に要求が残っている、空いている台が予約の数 (`prefetch_reserved_workers`) 以下、一時停止中、
+	///   終了中、前に送ってから `WARM_MIN_INTERVAL` たっていないなら送らない (待たせない、待たない)
+	/// - 送ったときだけ時刻を記録する (混んでいて送らなかった呼び出しで、次の温めを止めない)
 	/// - 送る台は、次の利用者の要求が割り当てられる台 (番号の小さい空き台) にする
 	/// - 応答は捨てる (受け口を持たない)。死亡やタイムアウトでも回し直さない
 	///
 	/// # 例
 	/// `self.on_warm();`
 	fn on_warm(&mut self) {
+		let now = Instant::now();
+		let recent = self
+			.last_warm
+			.is_some_and(|sent| now.saturating_duration_since(sent) < WARM_MIN_INTERVAL);
 		if self.stopping
+			|| recent
 			|| !self.interactive.is_empty()
 			|| !self.prefetch.is_empty()
+			|| self.idle_count() <= self.reserved
 			|| self.pause.paused_until().is_some()
 		{
 			return;
@@ -426,6 +436,7 @@ impl Manager {
 		};
 		entry.state = SlotState::Busy;
 		let _ = entry.commands.send(SlotCommand::Run(task));
+		self.last_warm = Some(now);
 	}
 
 	/// 要求を待ち行列へ入れる。終了中なら失敗を返す。
@@ -1315,7 +1326,7 @@ impl Slot {
 	async fn run_task(&mut self, process: &mut WorkerProcess, task: Task) -> Option<Served> {
 		let limit = self.timeout;
 		if let Some(mark) = &task.dispatched {
-			mark.set(true);
+			mark.start();
 		}
 		let Some(result) = self.call(process, &task.request, limit).await else {
 			let _ = task.reply.send(Err(ResolveError::Unavailable));
@@ -1381,9 +1392,9 @@ impl Slot {
 		} else {
 			task.retried = true;
 			task.avoid = Some(self.index);
-			// 待ち行列へ戻るため、実行中ではなくなる
+			// 待ち行列へ戻るため、実行中ではなくなる。合流していた利用者の要求は合流をやめて自分で解決する
 			if let Some(mark) = &task.dispatched {
-				mark.set(false);
+				mark.requeue();
 			}
 			self.notify(Event::Requeue(task));
 		}
@@ -1448,8 +1459,6 @@ pub struct WorkerPool {
 	pause: Arc<PauseGate>,
 	/// 1 つの要求の返事を待つ上限 (`worker.queue_wait_timeout_secs`)。
 	queue_wait: Duration,
-	/// 最後に温めを送った時刻。`WARM_MIN_INTERVAL` の間は送らない。
-	last_warm: std::sync::Mutex<Option<Instant>>,
 }
 
 impl WorkerPool {
@@ -1526,6 +1535,7 @@ impl WorkerPool {
 			stop_signal: stop_sender,
 			shutdown_waiters: Vec::new(),
 			pause: pause.clone(),
+			last_warm: None,
 		};
 		tokio::spawn(manager.run(receiver));
 		Self {
@@ -1536,7 +1546,6 @@ impl WorkerPool {
 			rolling: Mutex::new(()),
 			pause,
 			queue_wait: Duration::from_secs(config.queue_wait_timeout_secs.max(1)),
-			last_warm: std::sync::Mutex::new(None),
 		}
 	}
 
@@ -1732,31 +1741,6 @@ impl WorkerPool {
 			}
 		}
 	}
-
-	/// 温めを送ってよいかを決め、送るなら送った時刻を記録する。
-	///
-	/// - 前に送ってから `WARM_MIN_INTERVAL` たっていなければ送らない
-	/// - ロックは短い読み書きだけで、await をまたがない
-	///
-	/// # 引数
-	/// - `now`: 今の時刻
-	///
-	/// # 戻り値
-	/// 送ってよいなら真
-	///
-	/// # 例
-	/// `if self.take_warm_turn(Instant::now()) { /* 送る */ }`
-	fn take_warm_turn(&self, now: Instant) -> bool {
-		let mut last = self
-			.last_warm
-			.lock()
-			.unwrap_or_else(PoisonError::into_inner);
-		if last.is_some_and(|sent| now.saturating_duration_since(sent) < WARM_MIN_INTERVAL) {
-			return false;
-		}
-		*last = Some(now);
-		true
-	}
 }
 
 #[async_trait]
@@ -1776,16 +1760,13 @@ impl WorkerClient for WorkerPool {
 
 	/// 待機中のワーカーを 1 台温める。投げっぱなしで、待たない。
 	///
-	/// - 前に送ってから `WARM_MIN_INTERVAL` の間は送らない (短い間に何度呼ばれても 1 回)
-	/// - 管理タスクは、空いている台があり、待っている要求が無く、一時停止中でないときだけ 1 台へ送る
+	/// - 管理タスクが、空いている台が予約の数より多く、待っている要求が無く、一時停止中でなく、
+	///   前に送ってから `WARM_MIN_INTERVAL` たっているときだけ 1 台へ送る (短い間に何度呼ばれても 1 回)
 	/// - ワーカーは放置の後なら接続を張り直し、プレイヤーの URL が期限切れなら取り直す (YouTube への要求は 2 回まで)
 	///
 	/// # 例
 	/// `pool.warm_idle();`
 	fn warm_idle(&self) {
-		if self.pause.paused_until().is_some() || !self.take_warm_turn(Instant::now()) {
-			return;
-		}
 		// 管理タスクが終わっていれば送れないが、終了中なので温める必要も無い
 		let _ = self.events.send(Event::Warm);
 	}
