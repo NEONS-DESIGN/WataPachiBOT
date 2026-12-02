@@ -38,9 +38,11 @@ use crate::config::BotConfig;
 /// `RUST_LOG` が無いときに `bot.log_level` の前に置く、依存クレートの水準。
 /// - songbird は曲のイベントごとに info を出す
 /// - twilight_http の debug は、インタラクションのトークンを含む経路を出しうる
+/// - twilight_http::response の info（429 の再送）は、インタラクションのトークンを含む経路の span の中で出るため warn に絞る
 ///
 /// `bot.log_level` に同じクレートの指定があれば、後に置く `bot.log_level` の方が勝つ。
-const QUIET_DEPENDENCIES: &str = "songbird=warn,twilight_http=info,twilight_gateway=info";
+const QUIET_DEPENDENCIES: &str =
+	"songbird=warn,twilight_http=info,twilight_http::response=warn,twilight_gateway=info";
 
 /// ログファイル名の前置き。
 const FILE_PREFIX: &str = "watapachi-bot";

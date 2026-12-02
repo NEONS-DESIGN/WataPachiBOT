@@ -74,8 +74,8 @@ use super::{
 	SegmentCipher,
 };
 use crate::audio::ranged::{
-	read_exact_body, ChunkCancel, ChunkConfig, ChunkError, ChunkFailure, ExpiryGate, UrlRefresher,
-	ADAPTER_BUFFER, PREFETCH_DENOMINATOR, PREFETCH_NUMERATOR, RETRY_DELAY,
+	read_exact_body, ChunkCancel, ChunkConfig, ChunkError, ChunkFailure, ExpiryGate, InFlight,
+	UrlRefresher, ADAPTER_BUFFER, PREFETCH_DENOMINATOR, PREFETCH_NUMERATOR, RETRY_DELAY,
 };
 use crate::audio::watch::{ReadActivity, WatchedSource};
 use crate::config::{Config, HlsSourceConfig};
@@ -902,6 +902,25 @@ impl HlsStream {
 	#[doc(hidden)]
 	pub fn decrypted_segments(&self) -> Vec<usize> {
 		self.fetcher.decrypted.segments()
+	}
+
+	/// 取得中のチャンク (仮想のファイルの範囲) を返す。試験と診断のためのもので、再生の処理からは使わない。
+	///
+	/// - 取得は読み取りの中でだけ始まるため、読み取りの直後に呼べば、その読み取りが始めた取得が分かる
+	/// - 読み手が結果を受け取った取得は含まない
+	///
+	/// # 戻り値
+	/// 取得中のチャンクの範囲。無ければ `None`
+	///
+	/// # 例
+	/// `assert_eq!(stream.in_flight(), None);`
+	#[doc(hidden)]
+	pub fn in_flight(&self) -> Option<InFlight> {
+		self.pending.as_ref().map(|pending| InFlight {
+			start: pending.start,
+			end: pending.end,
+			prefetch: pending.prefetch,
+		})
 	}
 
 	/// 読み取りの失敗を error ログに出し、記録して `io::Error` に包む。

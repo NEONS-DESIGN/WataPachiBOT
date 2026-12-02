@@ -858,6 +858,8 @@ impl GuildActor {
 		}
 		// プレイリストのカードに出す URL と名前
 		let mut playlist: Option<(String, Option<String>)> = None;
+		// 途中までになった一覧の読めた曲数 (カードで知らせる)
+		let mut partial: Option<u32> = None;
 		let (items, stash, is_playlist) = match found {
 			QueryResult::Video(stream) => {
 				(vec![item_from_stream(&stream, user)], Some(stream), false)
@@ -865,6 +867,9 @@ impl GuildActor {
 			QueryResult::Search(meta) => (vec![item_from_meta(meta, user)], None, false),
 			QueryResult::Playlist { url, meta: list } => {
 				playlist = Some((url, list.title.clone()));
+				if list.truncated {
+					partial = Some(u32::try_from(list.entries.len()).unwrap_or(u32::MAX));
+				}
 				let items = list
 					.entries
 					.into_iter()
@@ -945,6 +950,7 @@ impl GuildActor {
 				first_key: first_item.map(|item| item.key),
 				added: appended.added,
 				rejected: appended.rejected,
+				partial,
 				requester: user,
 			})
 		} else if starts_now {

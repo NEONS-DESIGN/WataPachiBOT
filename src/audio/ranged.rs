@@ -343,6 +343,22 @@ impl ChunkError {
 	}
 }
 
+/// ストリームが取得中のチャンクの範囲。試験と診断で、読み取りが始めた取得を見るためのもの。
+///
+/// - `end` は範囲の終わり (含まない)
+/// - `prefetch` は先読みで始めた取得か
+///
+/// 呼び出し方:
+/// ```ignore
+/// assert_eq!(stream.in_flight(), Some(InFlight { start: 1000, end: 2000, prefetch: true }));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InFlight {
+	pub start: u64,
+	pub end: u64,
+	pub prefetch: bool,
+}
+
 /// 入力の取得の取り消し。入力とそのストリームの取得タスクで共有する。
 ///
 /// - `cancel` の後、進行中の取得・`available_at` の待ち・URL の取り直しは `ChunkError::Cancelled` で終わり、

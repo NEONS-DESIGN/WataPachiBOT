@@ -155,6 +155,14 @@ fn default_filter_quiets_dependencies() {
 	// bot.log_level が debug でも、songbird の info と twilight_http の debug は出さない
 	assert!(!passes(choose_filter(None, "debug").unwrap().0, true));
 	assert!(!passes(choose_filter(None, "debug").unwrap().0, false));
+	// 429 の再送の info は、インタラクションのトークンを含む span の中で出るため出さない
+	let response = choose_filter(None, "info").unwrap().0;
+	let subscriber = Registry::default().with(response);
+	tracing::subscriber::with_default(subscriber, || {
+		assert!(!tracing::enabled!(target: "twilight_http::response::future", Level::INFO));
+		assert!(tracing::enabled!(target: "twilight_http::response::future", Level::WARN));
+		assert!(tracing::enabled!(target: "twilight_http::client", Level::INFO));
+	});
 	// 空の RUST_LOG は無いときと同じ
 	let (empty, warning) = choose_filter(Some("  "), "debug").unwrap();
 	assert!(warning.is_none());

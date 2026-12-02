@@ -291,15 +291,26 @@ fn all_three_zero_is_no_frames() {
 	);
 }
 
+/// 送らなかったフレームの累計が前の標本より小さい (接続が替わって数え直した) とき、
+/// 増分を 0 として扱い、異常に数えないこと。
+///
+/// - 基準の標本に前の接続の大きい累計を持たせ、その後は毎回それより小さい累計を渡す (毎回が巻き戻り)
+/// - 巻き戻りを増分として数える誤りがあれば、連続の回数がしきい値に達して `Withheld` になる
 #[test]
 fn withheld_rewind_is_zero_delta() {
 	let config = health_config();
+	let checks = u64::from(config.unhealthy_checks) * 2;
+	// 前の接続で溜まった累計。毎回 FRAMES ずつ減らしても 0 を下回らない大きさにする
+	let previous_connection = FRAMES * checks;
 	let mut feed = Feed::after_grace(&config, DAVE);
-	feed.total.withheld_frames = FRAMES * 10;
-	assert_eq!(feed.step(FRAMES, 0), Verdict::Healthy);
-	// 別の接続の累計 (巻き戻り) は増分 0 として扱い、異常に数えない
-	for _ in 0..config.unhealthy_checks * 2 {
-		feed.total.withheld_frames = 0;
-		assert_eq!(feed.step(FRAMES, 0), Verdict::Healthy);
+	// 猶予の間は判定しないため、ここで渡した標本がそのまま基準になる
+	feed.total.withheld_frames = previous_connection;
+	assert_eq!(
+		feed.judge.observe(&feed.total, feed.since, LISTENERS),
+		Verdict::Grace
+	);
+	for step in 1..=checks {
+		feed.total.withheld_frames = previous_connection - FRAMES * step;
+		assert_eq!(feed.step(FRAMES, 0), Verdict::Healthy, "{step} 回目");
 	}
 }

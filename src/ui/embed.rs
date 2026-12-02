@@ -742,10 +742,11 @@ fn track_fields(
 	)
 }
 
-/// プレイリストのカードの項目 (プレイリスト名、追加曲数、断った曲数) を足す。
+/// プレイリストのカードの項目 (プレイリスト名、追加曲数、断った曲数、途中までの読み込み) を足す。
 ///
 /// - 名前が無ければ `ui.unknown_title` を出す
 /// - 断った曲数は 1 以上のときだけ足す
+/// - 途中までの読み込みは、一覧を読み切れなかったときだけ足す (幅いっぱいの項目)
 ///
 /// # 引数
 /// - `builder`: 組み立て途中の Embed
@@ -794,6 +795,12 @@ fn playlist_fields(
 			)
 			.inline(),
 		);
+	}
+	if let Some(read) = list.partial {
+		builder = builder.field(EmbedFieldBuilder::new(
+			messages.render("ui.field_partial", &[]),
+			count("ui.field_partial_value", read),
+		));
 	}
 	builder
 }

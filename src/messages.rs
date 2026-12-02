@@ -135,6 +135,8 @@ pub const TEXT_KEYS: &[&str] = &[
 	"ui.field_added_value",
 	"ui.field_rejected",
 	"ui.field_rejected_value",
+	"ui.field_partial",
+	"ui.field_partial_value",
 	"ui.field_requester",
 	"ui.footer_requester",
 	"ui.card_failed",

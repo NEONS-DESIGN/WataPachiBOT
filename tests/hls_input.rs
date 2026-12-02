@@ -496,7 +496,8 @@ async fn read_after_cancel_does_not_fetch() {
 		.unwrap();
 	let error = stream.read_exact(&mut out).await.unwrap_err();
 	assert!(matches!(chunk_error(&error), Some(ChunkError::Cancelled)));
-	tokio::time::sleep(Duration::from_millis(200)).await;
+	// 取得は読み取りの中でだけ始まるため、失敗した読み取りの直後に取得中が無ければ、後から取得しない
+	assert_eq!(stream.in_flight(), None, "取り消した後に取得を始めた");
 	assert_eq!(server.requests().len(), before, "取り消した後に取得した");
 }
 

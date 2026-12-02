@@ -19,7 +19,8 @@ use async_trait::async_trait;
 use songbird::input::{AsyncAdapterStream, AsyncMediaSource, Compose};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, ReadBuf};
 use watapachi_bot::audio::chunked::{
-	ChunkConfig, ChunkError, ChunkedRequest, ChunkedStream, UrlRefresher, EXPIRY_RECHECK_INTERVAL,
+	ChunkConfig, ChunkError, ChunkedRequest, ChunkedStream, InFlight, UrlRefresher,
+	EXPIRY_RECHECK_INTERVAL,
 };
 use watapachi_bot::domain::{ResolveError, ResolvedStream, TrackKey};
 
@@ -350,11 +351,21 @@ async fn next_chunk_is_prefetched_at_half() {
 	);
 	let mut out = vec![0u8; 400];
 	stream.read_exact(&mut out).await.unwrap();
-	tokio::time::sleep(Duration::from_millis(300)).await;
-	assert_eq!(server.ranges(), vec![(0, 999)], "半分より前に先読みした");
+	// 取得は読み取りの中でだけ始まるため、読み取りの直後に見れば先読みの有無が分かる
+	assert_eq!(stream.in_flight(), None, "半分より前に先読みした");
+	assert_eq!(server.ranges(), vec![(0, 999)]);
 
 	let mut out = vec![0u8; 200];
 	stream.read_exact(&mut out).await.unwrap();
+	assert_eq!(
+		stream.in_flight(),
+		Some(InFlight {
+			start: 1000,
+			end: 2000,
+			prefetch: true,
+		}),
+		"半分を過ぎても先読みを始めていない"
+	);
 	// これ以上読まずに次のチャンクの要求が届くこと
 	let prefetched = wait_until(Duration::from_secs(3), || {
 		server.ranges().contains(&(1000, 1999))
@@ -1323,7 +1334,8 @@ async fn read_after_cancel_does_not_fetch() {
 	stream.seek(SeekFrom::Start(2500)).await.unwrap();
 	let error = stream.read_exact(&mut out).await.unwrap_err();
 	assert!(matches!(chunk_error(&error), Some(ChunkError::Cancelled)));
-	tokio::time::sleep(Duration::from_millis(200)).await;
+	// 取得は読み取りの中でだけ始まるため、失敗した読み取りの直後に取得中が無ければ、後から取得しない
+	assert_eq!(stream.in_flight(), None, "取り消した後に取得を始めた");
 	assert_eq!(server.requests().len(), before, "取り消した後に取得した");
 }
 

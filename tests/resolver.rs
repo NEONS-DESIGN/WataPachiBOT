@@ -734,20 +734,14 @@ fn truncated_playlist_reply(count: usize) -> Result<Value, ResolveError> {
 async fn truncated_playlist_is_not_treated_as_complete() {
 	// 上限 50 に対して 3 件でも、途中までの一覧なら全件ではない。上限 50 では取り直し、3 件以下なら使う
 	let f = fixture(vec![truncated_playlist_reply(3), playlist_reply(5)]);
-	assert_eq!(
-		f.resolver
-			.flat_playlist(PL, 50)
-			.await
-			.unwrap()
-			.entries
-			.len(),
-		3
-	);
+	let first = f.resolver.flat_playlist(PL, 50).await.unwrap();
+	assert_eq!(first.entries.len(), 3);
+	assert!(first.truncated, "途中までの印が付いていない");
 	settle().await;
-	assert_eq!(
-		f.resolver.flat_playlist(PL, 3).await.unwrap().entries.len(),
-		3
-	);
+	// キャッシュから返すのは求めた件数を満たすときだけなので、途中までの印は付けない
+	let cached = f.resolver.flat_playlist(PL, 3).await.unwrap();
+	assert_eq!(cached.entries.len(), 3);
+	assert!(!cached.truncated);
 	assert_eq!(f.client.requests().len(), 1);
 	assert_eq!(
 		f.resolver

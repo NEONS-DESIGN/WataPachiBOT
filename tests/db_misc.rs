@@ -348,6 +348,7 @@ fn playlist(n: u32) -> PlaylistMeta {
 				thumbnail: None,
 			})
 			.collect(),
+		truncated: false,
 	}
 }
 

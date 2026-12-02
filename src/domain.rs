@@ -804,10 +804,15 @@ pub struct TrackMeta {
 }
 
 /// プレイリストの情報。`title` はワーカーが取得できなかったとき None。
+///
+/// - `truncated` はワーカーが持ち時間のうちに読み切れず、先頭からの途中までになった一覧か。
+///   キャッシュから返す一覧は求めた件数を満たすときだけ使うため、常に偽
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaylistMeta {
 	pub title: Option<String>,
 	pub entries: Vec<TrackMeta>,
+	#[serde(default)]
+	pub truncated: bool,
 }
 
 /// 再生に使う音声ストリームの解決結果。

@@ -194,6 +194,7 @@ async fn playlist_entry_without_duration_takes_resolved_duration() {
 					..meta(id)
 				})
 				.collect(),
+			truncated: false,
 		}),
 	);
 	let resolved = stream(&a).duration_s;
@@ -259,9 +260,40 @@ async fn playlist_over_limit_reports_rejected_count() {
 		panic!("プレイリストのカードが無い: {card:?}");
 	};
 	assert_eq!((card.added, card.rejected), (3, 2));
+	assert_eq!(card.partial, None);
 	assert_eq!(card.url, PLAYLIST_URL);
 	assert_eq!(card.first_key, Some(ids[0].clone()));
 	assert_eq!(card.requester, UserId::new(USER));
+}
+
+/// ワーカーが途中までにした一覧は、読めた曲数をプレイリストのカードで知らせる。
+#[tokio::test]
+async fn truncated_playlist_reports_partial_count() {
+	let env = Env::new();
+	let (a, b) = (vid('a'), vid('b'));
+	env.set_videos(&[&a, &b]);
+	env.resolver.set_playlist(
+		PLAYLIST_URL,
+		Ok(PlaylistMeta {
+			title: Some("list".to_string()),
+			entries: vec![meta(&a), meta(&b)],
+			truncated: true,
+		}),
+	);
+
+	env.play(PLAYLIST_URL);
+	wait_until("追加の通知", || env.has_notice("play.playlist_queued")).await;
+
+	let card = env
+		.notices()
+		.into_iter()
+		.find(|(_, n)| n.key == "play.playlist_queued")
+		.and_then(|(_, n)| n.card);
+	let Some(Card::Playlist(card)) = card else {
+		panic!("プレイリストのカードが無い: {card:?}");
+	};
+	assert_eq!((card.added, card.rejected), (2, 0));
+	assert_eq!(card.partial, Some(2));
 }
 
 #[tokio::test]
@@ -1537,6 +1569,7 @@ async fn soundcloud_title_and_duration_are_replaced_on_start() {
 					thumbnail: None,
 				},
 			],
+			truncated: false,
 		}),
 	);
 
@@ -1596,6 +1629,7 @@ async fn youtube_title_is_kept_on_start() {
 				title: "entry title".to_string(),
 				..meta(&a)
 			}],
+			truncated: false,
 		}),
 	);
 	assert_ne!(stream(&a).title, "entry title", "試験の前提: 題名が違う");
@@ -1658,6 +1692,7 @@ async fn short_link_lookup_queues_playlist() {
 		Ok(PlaylistMeta {
 			title: Some("list".to_string()),
 			entries: vec![meta(&a), meta(&b), meta(&c)],
+			truncated: false,
 		}),
 	);
 	env.resolver

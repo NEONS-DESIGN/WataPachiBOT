@@ -340,6 +340,7 @@ impl Env {
 			Ok(PlaylistMeta {
 				title: Some("list".to_string()),
 				entries: ids.iter().map(|id| meta(id)).collect(),
+				truncated: false,
 			}),
 		);
 	}

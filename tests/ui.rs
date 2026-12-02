@@ -352,6 +352,7 @@ fn playlist_card() -> PlaylistCard {
 		first_key: Some(TrackKey("abcdefghijk".to_owned())),
 		added: 25,
 		rejected: 0,
+		partial: None,
 		requester: Id::new(30),
 	}
 }
@@ -402,6 +403,27 @@ fn playlist_card_truncated_has_rejected_field() {
 		)
 	);
 	assert_eq!(all[3].0, "リクエスト");
+}
+
+/// 途中までになった一覧は、読めた曲数を幅いっぱいの項目で知らせること。断った曲数より後に出す。
+#[test]
+fn playlist_card_partial_has_partial_field() {
+	let mut card = playlist_card();
+	card.rejected = 5;
+	card.partial = Some(30);
+	let embed = card_notice_embed("play.playlist_truncated", Card::Playlist(card), None);
+	let all = fields(&embed);
+	assert_eq!(all[2].0, "追加できなかった曲");
+	assert_eq!(
+		all[3],
+		(
+			"⚠️ 途中までの読み込み".to_owned(),
+			"時間内に読み切れなかったため、プレイリストの先頭から 30 曲までを読み込みました。"
+				.to_owned(),
+			false
+		)
+	);
+	assert_eq!(all[4].0, "リクエスト");
 }
 
 #[test]

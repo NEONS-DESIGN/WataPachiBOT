@@ -349,7 +349,11 @@ pub fn get_playlist(
 	if stored < i64::from(limit) && stored >= fetch_limit {
 		return Ok(None);
 	}
-	Ok(Some(PlaylistMeta { title, entries }))
+	Ok(Some(PlaylistMeta {
+		title,
+		entries,
+		truncated: false,
+	}))
 }
 
 /// プレイリストをキャッシュに保存する。既存の要素はすべて置き換える。

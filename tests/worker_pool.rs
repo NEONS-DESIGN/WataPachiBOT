@@ -386,20 +386,34 @@ async fn interactive_runs_before_queued_prefetch() {
 async fn prefetch_leaves_reserved_worker_free() {
 	within(async {
 		let fixture = Fixture::start(config(2, 1, 30)).await;
-		let busy = fixture.spawn("slow:3", Priority::Interactive);
+		let order = Arc::new(Mutex::new(Vec::new()));
+		let run = |label: &'static str, url: &str, priority| {
+			let order = order.clone();
+			let task = fixture.spawn(url, priority);
+			tokio::spawn(async move {
+				let reply = task.await.expect("タスク");
+				order.lock().expect("ロック").push(label);
+				reply
+			})
+		};
+		let busy = run("busy", "slow:3", Priority::Interactive);
 		tokio::time::sleep(Duration::from_millis(300)).await;
-		let prefetch = fixture.spawn("ok", Priority::Prefetch);
-		tokio::time::sleep(Duration::from_millis(1000)).await;
-		assert!(!prefetch.is_finished(), "空き 1 では Prefetch を実行しない");
+		let prefetch = run("prefetch", "ok", Priority::Prefetch);
 		// 残した 1 台は Interactive がすぐ使える
-		fixture.submit("ok").await.expect("成功");
-		assert!(!busy.is_finished(), "Interactive は slow:3 の間に終わる");
-		assert!(!prefetch.is_finished(), "空き 1 では Prefetch を実行しない");
+		run("interactive", "ok", Priority::Interactive)
+			.await
+			.expect("タスク")
+			.expect("成功");
 		busy.await.expect("タスク").expect("成功");
 		prefetch
 			.await
 			.expect("タスク")
 			.expect("空き 2 で実行される");
+		// 空き 1 の間に Prefetch を実行していれば、slow:3 より先に終わる
+		assert_eq!(
+			*order.lock().expect("ロック"),
+			vec!["interactive", "busy", "prefetch"]
+		);
 		fixture.pool.shutdown().await;
 	})
 	.await;

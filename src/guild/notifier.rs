@@ -93,6 +93,8 @@ pub struct PlaylistCard {
 	pub added: u32,
 	/// キューの上限のため足さなかった曲数
 	pub rejected: u32,
+	/// 持ち時間のうちに読み切れず途中までになった一覧なら、読めた曲数。読み切れたら None
+	pub partial: Option<u32>,
 	pub requester: UserId,
 }
 

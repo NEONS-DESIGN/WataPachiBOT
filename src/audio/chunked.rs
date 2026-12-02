@@ -74,7 +74,7 @@ use crate::db::now_secs;
 use crate::domain::{ResolveError, ResolvedStream, TrackKey};
 
 pub use crate::audio::ranged::{
-	ChunkCancel, ChunkConfig, ChunkError, ChunkFailure, SourceError, UrlRefresher,
+	ChunkCancel, ChunkConfig, ChunkError, ChunkFailure, InFlight, SourceError, UrlRefresher,
 	EXPIRY_RECHECK_INTERVAL,
 };
 
@@ -568,6 +568,25 @@ impl ChunkedStream {
 	/// `let failure = stream.failure();`
 	pub fn failure(&self) -> ChunkFailure {
 		self.fetcher.failure.clone()
+	}
+
+	/// 取得中のチャンクを返す。試験と診断のためのもので、再生の処理からは使わない。
+	///
+	/// - 取得は読み取りの中でだけ始まるため、読み取りの直後に呼べば、その読み取りが始めた取得が分かる
+	/// - 読み手が結果を受け取った取得は含まない
+	///
+	/// # 戻り値
+	/// 取得中のチャンクの範囲。無ければ `None`
+	///
+	/// # 例
+	/// `assert_eq!(stream.in_flight(), None);`
+	#[doc(hidden)]
+	pub fn in_flight(&self) -> Option<InFlight> {
+		self.pending.as_ref().map(|pending| InFlight {
+			start: pending.start,
+			end: pending.end,
+			prefetch: pending.prefetch,
+		})
 	}
 
 	/// 読み取りの失敗を error ログに出し、記録して `io::Error` に包む。

@@ -1052,6 +1052,7 @@ impl Resolver for CachedResolver {
 		let meta = PlaylistMeta {
 			title: list.title,
 			entries: list.entries,
+			truncated: list.truncated,
 		};
 		let to_store = meta.clone();
 		let key = url.to_string();
