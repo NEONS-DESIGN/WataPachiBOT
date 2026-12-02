@@ -5,6 +5,8 @@
 //! - 入力は `InputFactory` が作る。通常は `ChunkedRequest`、断片の目録を持つ SoundCloud とニコニコ動画の曲は
 //!   `HlsRequest`、`use_pipe` なら `PipeInput`
 //! - 添付と直リンクの曲は、LAN などのアドレスを断る Client (`GuardedClient`) で取得し、PipeInput にしない
+//! - 接続を待つ間 (`warm_up`) に YouTube の曲の最初のチャンクを取り始めて預け (`FirstChunks`)、
+//!   接続の後に作る入力の最初の取得がそれを使う
 //! - Songbird の呼び出しはすべて `tokio::time::timeout` で包み、超えたら `AudioError::Timeout` を返す。
 //!   上限は `VoiceLimits` (アクターの外側の上限と同じ出どころ) の `call` と `join` を使う
 //!
@@ -62,10 +64,10 @@ use crate::audio::backend::{
 	VoiceSession,
 };
 use crate::audio::chunked::{ChunkCancel, ChunkConfig, ChunkFailure, ChunkedRequest, UrlRefresher};
+use crate::audio::first_chunk::{FirstChunk, FirstChunks};
 use crate::audio::hls::{HlsIndex, HlsRefreshConfig, HlsRequest};
 use crate::audio::limits::VoiceLimits;
 use crate::audio::pipe::{PipeCancel, PipeInput, PipeSpec};
-use crate::audio::ranged::header_map;
 use crate::audio::watch::ReadActivity;
 use crate::config::VoiceConfig;
 use crate::db::now_secs;
@@ -104,10 +106,6 @@ const MSG_NO_PIPE_FOR_DIRECT: &str = "添付と音声ファイルの URL は Pip
 const MSG_INVALID_STREAM_URL: &str = "音声ファイルの URL を読めません";
 /// 添付と直リンクの曲の URL が守りの確認を通らないときの文言 (URL は入れない)。
 const MSG_BLOCKED_STREAM_URL: &str = "音声ファイルの URL へは接続しません";
-/// 接続を温める要求 (`InputFactory::warm_up`) の上限時間。温めは投げっぱなしで、誰も待たない
-const WARM_UP_TIMEOUT: Duration = Duration::from_secs(5);
-/// 接続を温める要求の範囲。先頭の 1 バイトだけを取り、接続を Client の接続の置き場へ戻す
-const WARM_UP_RANGE: &str = "bytes=0-0";
 
 /// 入力の取得の取り消しの口。
 #[derive(Clone)]
@@ -206,6 +204,33 @@ impl InputFactory {
 	/// # 例
 	/// `let built = inputs.build(&request)?;`
 	pub fn build(&self, request: &PlayRequest) -> Result<BuiltInput, AudioError> {
+		self.build_warmed(request, None)
+	}
+
+	/// 要求から Songbird の入力を作る。接続の待ちの間に取り始めた最初のチャンクがあれば使う。
+	///
+	/// - 入力の作り方は `build` と同じ
+	/// - `first_chunks` が与えられ、YouTube などの `ChunkedRequest` で流す曲 (添付と直リンク・断片の目録・PipeInput を除く) なら、
+	///   曲と URL に合う預けを取り出して入力に渡す (`ChunkedRequest::with_first_chunk`)。
+	///   入力の最初の取得は、範囲が合えば要求の代わりにその結果を使う
+	///
+	/// # 引数
+	/// - `request`: 再生の要求
+	/// - `first_chunks`: 最初のチャンクの預かり。None なら使わない
+	///
+	/// # 戻り値
+	/// 入力、失敗の記録、取り消しの口、読み取りの見張り
+	///
+	/// # エラー
+	/// `build` と同じ
+	///
+	/// # 例
+	/// `let built = inputs.build_warmed(&request, Some(&first_chunks))?;`
+	pub fn build_warmed(
+		&self,
+		request: &PlayRequest,
+		first_chunks: Option<&FirstChunks>,
+	) -> Result<BuiltInput, AudioError> {
 		let guarded = request.key.kind().is_user_file();
 		if request.use_pipe {
 			if guarded {
@@ -234,17 +259,19 @@ impl InputFactory {
 			let hls = self.hls_config_for(request.key.kind()).clone();
 			return Ok(self.build_hls(stream, index, hls));
 		}
-		let client = if guarded {
-			self.checked_client(&stream.url)?
+		let (client, first) = if guarded {
+			(self.checked_client(&stream.url)?, None)
 		} else {
-			self.client.clone()
+			let first = first_chunks.and_then(|chunks| chunks.take(&stream.key, &stream.url));
+			(self.client.clone(), first)
 		};
 		let chunked = ChunkedRequest::new(
 			client,
 			stream,
 			Arc::clone(&self.refresher),
 			self.chunk.clone(),
-		);
+		)
+		.with_first_chunk(first);
 		let failure = chunked.failure();
 		let cancel = InputCancel::Chunk(chunked.cancel_handle());
 		let activity = chunked.read_activity();
@@ -309,40 +336,35 @@ impl InputFactory {
 		}
 	}
 
-	/// YouTube の解決結果の取得先へ、先頭の 1 バイトの要求を投げっぱなしで送り、TLS の接続を温める。
+	/// YouTube の解決結果の最初のチャンク (`[0, 読み手が待つ取得の大きさ)`) を取り始め、`first_chunks` に預ける。待たずに返る。
 	///
-	/// - `ChunkedRequest` と同じ Client (`client`) を使うため、温めた接続を最初の取得が使い回す
-	///   (googlevideo のホストは動画ごとに違い、温めないと最初の取得で TLS の接続を確立する)
+	/// - 接続の完了を待つ間に最初の取得 (TLS の接続の確立を含む) を済ませ、接続の後の最初の音を早めるためのもの
+	/// - `ChunkedRequest` と同じ Client (`client`) と設定 (`chunk`) で取る。取得の確かめも入力の要求と同じ
+	///   (`FirstChunk::spawn`)。再生の入力は `build_warmed` で預けを受け取る
 	/// - 対象は YouTube の、`ChunkedRequest` で流す曲だけ (断片の目録・ライブ配信・https 以外は除く)。
-	///   `available_at` がまだ先の URL は 403 を返すため温めない
-	/// - 上限は `WARM_UP_TIMEOUT`。結果は捨て、失敗は debug に残すだけ (再生の取得は今までどおり)
+	///   `available_at` がまだ先の URL は 403 を返すため取らない
+	/// - 使われなかった預けは `first_chunks` の期限で捨てられ、取得も止まる
+	/// - 同じ曲と URL の預けがあれば取り直さない (温めが重なっても、取り始めた取得を捨てないため)
 	/// - tokio のランタイムの中で呼ぶ
 	///
 	/// # 引数
 	/// - `stream`: すぐ再生する曲の解決結果
+	/// - `first_chunks`: 預け先 (音声のバックエンドが 1 つ持つ)
 	///
 	/// # 例
-	/// `inputs.warm_up(&stream);`
-	pub fn warm_up(&self, stream: &ResolvedStream) {
-		let chunked = stream.key.kind() == TrackKind::YouTube && !stream.uses_pipe();
+	/// `inputs.warm_up(&stream, &first_chunks);`
+	pub fn warm_up(&self, stream: &ResolvedStream, first_chunks: &Arc<FirstChunks>) {
+		let chunked =
+			stream.key.kind() == TrackKind::YouTube && !stream.uses_pipe() && stream.hls.is_none();
 		let available = stream
 			.available_at
 			.is_none_or(|available_at| available_at <= now_secs());
-		if !chunked || !available {
+		if !chunked || !available || first_chunks.contains(&stream.key, &stream.url) {
 			return;
 		}
-		let request = self
-			.client
-			.get(&stream.url)
-			.headers(header_map(&stream.http_headers))
-			.header(reqwest::header::RANGE, WARM_UP_RANGE)
-			.timeout(WARM_UP_TIMEOUT);
-		tokio::spawn(async move {
-			let result = async { request.send().await?.bytes().await }.await;
-			if let Err(error) = result {
-				tracing::debug!(error = %error.without_url(), "取得先の接続を温められません");
-			}
-		});
+		if let Some(chunk) = FirstChunk::spawn(&self.client, stream, &self.chunk) {
+			first_chunks.store(stream.key.clone(), stream.url.clone(), chunk);
+		}
 	}
 
 	/// 断片の目録から `HlsRequest` の入力を作る。通信は最初の中身の読み取りまで行わない。
@@ -764,12 +786,15 @@ struct SongbirdSession {
 	owner: Option<(Arc<CallOwners>, u64)>,
 	/// 退出の知らせの待ちの印。退出を送る前に付ける
 	leaves: Arc<LeaveWatch>,
+	/// 接続の待ちの間に取り始めた最初のチャンクの預かり。バックエンド全体で共有する
+	first_chunks: Arc<FirstChunks>,
 }
 
 /// セッションを作る。試験と `SongbirdBackend::connect` が使う。
 ///
 /// - 接続のイベント (切断、再接続) は登録しない。登録は `connect` が行う
 /// - Call の持ち主の確認をしない (常に持ち主として退出する)
+/// - 最初のチャンクの預かりは空のものを持つ (預けを使わない)
 ///
 /// # 引数
 /// - `guild`: サーバー
@@ -807,6 +832,7 @@ pub fn session_from_call(
 		EventSink::new(guild, events, event_send_timeout),
 		None,
 		Arc::new(LeaveWatch::disabled()),
+		Arc::new(FirstChunks::default()),
 	))
 }
 
@@ -823,6 +849,7 @@ impl SongbirdSession {
 		sink: EventSink,
 		owner: Option<(Arc<CallOwners>, u64)>,
 		leaves: Arc<LeaveWatch>,
+		first_chunks: Arc<FirstChunks>,
 	) -> Self {
 		Self {
 			guild,
@@ -837,6 +864,7 @@ impl SongbirdSession {
 			last_health: std::sync::Mutex::new(VoiceHealth::default()),
 			owner,
 			leaves,
+			first_chunks,
 		}
 	}
 
@@ -854,6 +882,7 @@ impl SongbirdSession {
 	///
 	/// - PipeInput の起動の上限は `call_timeout`。超えたら待たずに失敗を返す。
 	///   起動が後から終わった入力は捨てられ、子は kill される
+	/// - PipeInput でない入力は、接続の待ちの間に取り始めた最初のチャンクがあれば使う (`InputFactory::build_warmed`)
 	///
 	/// # 引数
 	/// - `request`: 再生の要求
@@ -868,7 +897,9 @@ impl SongbirdSession {
 	/// `let built = self.build_input(&request).await?;`
 	async fn build_input(&self, request: &PlayRequest) -> Result<BuiltInput, AudioError> {
 		if !request.use_pipe {
-			return self.inputs.build(request);
+			return self
+				.inputs
+				.build_warmed(request, Some(self.first_chunks.as_ref()));
 		}
 		let inputs = Arc::clone(&self.inputs);
 		let owned = request.clone();
@@ -1448,6 +1479,8 @@ pub struct SongbirdBackend {
 	owners: Arc<CallOwners>,
 	/// 退出の知らせの待ちの印。Gateway の受信 (`run_shard`) と共有する
 	leaves: Arc<LeaveWatch>,
+	/// 接続の待ちの間に取り始めた最初のチャンクの預かり (`warm_up` が預け、セッションが入力を作るときに取り出す)
+	first_chunks: Arc<FirstChunks>,
 }
 
 impl SongbirdBackend {
@@ -1499,7 +1532,17 @@ impl SongbirdBackend {
 			event_send_timeout,
 			owners: Arc::new(CallOwners::default()),
 			leaves: Arc::new(LeaveWatch::disabled()),
+			first_chunks: Arc::new(FirstChunks::default()),
 		}
+	}
+
+	/// 接続の待ちの間に取り始めた最初のチャンクの預かりを返す。試験と診断のためのもの。
+	///
+	/// # 例
+	/// `assert_eq!(backend.first_chunks().len(), 1);`
+	#[doc(hidden)]
+	pub fn first_chunks(&self) -> &Arc<FirstChunks> {
+		&self.first_chunks
 	}
 
 	/// 退出の知らせの見張りを差し替える。本番は Gateway の受信 (`run_shard`) と同じものを渡す。
@@ -1628,6 +1671,7 @@ impl AudioBackend for SongbirdBackend {
 			sink.clone(),
 			Some((Arc::clone(&self.owners), serial)),
 			Arc::clone(&self.leaves),
+			Arc::clone(&self.first_chunks),
 		);
 		// 参加の前に接続のイベントを登録する (参加の完了の直後の切断を取りこぼさない)
 		let owner = self.owners.lock(guild).await;
@@ -1700,8 +1744,10 @@ impl AudioBackend for SongbirdBackend {
 		Ok(Box::new(session))
 	}
 
-	/// 解決結果の取得先への接続を温める (`InputFactory::warm_up`)。待たずに返す。
+	/// 解決結果の最初のチャンクを取り始めて預ける (`InputFactory::warm_up`)。待たずに返す。
+	///
+	/// - 接続の後に作る入力 (`SongbirdSession::build_input`) が預けを使う
 	fn warm_up(&self, stream: &ResolvedStream) {
-		self.inputs.warm_up(stream);
+		self.inputs.warm_up(stream, &self.first_chunks);
 	}
 }

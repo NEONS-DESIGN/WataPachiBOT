@@ -4,6 +4,7 @@
 //! - `limits` が音声の呼び出しの上限時間 (内側のバックエンドと外側のアクターの入れ子)
 //! - `ranged` が Range 要求で読む入力と予備の入力が共有する型 (設定・エラー・取り消し・失敗の記録) と小さな部品
 //! - `chunked::ChunkedRequest` が通常の再生に使う入力。小さな Range 要求で読み、シークできる
+//! - `first_chunk` が接続の待ちの間に取り始める曲の最初のチャンクと、その預かり
 //! - `hls` が SoundCloud の HLS の一覧の読み取りと断片の目録 (断片化していない MP4 への組み直し)
 //! - `pipe::PipeInput` が予備の入力。yt-dlp の標準出力を読み、シークできない
 //! - `songbird_backend` が Songbird による `AudioBackend` の実装
@@ -12,6 +13,7 @@
 pub mod access;
 pub mod backend;
 pub mod chunked;
+pub mod first_chunk;
 pub mod hls;
 pub mod limits;
 pub mod pipe;

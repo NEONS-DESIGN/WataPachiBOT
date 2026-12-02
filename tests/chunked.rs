@@ -10,7 +10,7 @@ mod range_server;
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,9 +19,10 @@ use async_trait::async_trait;
 use songbird::input::{AsyncAdapterStream, AsyncMediaSource, Compose};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, ReadBuf};
 use watapachi_bot::audio::chunked::{
-	ChunkConfig, ChunkError, ChunkedRequest, ChunkedStream, InFlight, UrlRefresher,
-	EXPIRY_RECHECK_INTERVAL,
+	retry_delay, ChunkConfig, ChunkError, ChunkedRequest, ChunkedStream, InFlight, UrlRefresher,
+	EXPIRY_RECHECK_INTERVAL, PREFETCH_RESTART_MAX,
 };
+use watapachi_bot::audio::first_chunk::{FirstChunk, FirstChunks};
 use watapachi_bot::domain::{ResolveError, ResolvedStream, TrackKey};
 
 use range_server::RangeServer;
@@ -78,6 +79,8 @@ fn config(chunk_size: u64) -> ChunkConfig {
 struct FakeRefresher {
 	next: Mutex<Option<ResolvedStream>>,
 	calls: AtomicU32,
+	/// 応答を返し終えた回数
+	completed: AtomicU32,
 	format_ids: Mutex<Vec<String>>,
 	delay: Duration,
 }
@@ -92,6 +95,7 @@ impl FakeRefresher {
 		Arc::new(Self {
 			next: Mutex::new(next),
 			calls: AtomicU32::new(0),
+			completed: AtomicU32::new(0),
 			format_ids: Mutex::new(Vec::new()),
 			delay,
 		})
@@ -99,6 +103,10 @@ impl FakeRefresher {
 
 	fn calls(&self) -> u32 {
 		self.calls.load(Ordering::SeqCst)
+	}
+
+	fn completed(&self) -> u32 {
+		self.completed.load(Ordering::SeqCst)
 	}
 }
 
@@ -114,11 +122,14 @@ impl UrlRefresher for FakeRefresher {
 		if !self.delay.is_zero() {
 			tokio::time::sleep(self.delay).await;
 		}
-		self.next
+		let next = self
+			.next
 			.lock()
 			.unwrap()
 			.clone()
-			.ok_or(ResolveError::Unavailable)
+			.ok_or(ResolveError::Unavailable);
+		self.completed.fetch_add(1, Ordering::SeqCst);
+		next
 	}
 }
 
@@ -431,7 +442,10 @@ async fn failed_prefetch_is_fetched_again_only_once() {
 	);
 	let mut out = vec![0u8; 10];
 	stream.read_exact(&mut out).await.unwrap();
-	// 先読みと、その取り直しの 2 回を失敗させる
+	// 先読みと、その取り直しの 2 回を失敗させる。
+	// 応答を遅らせ、読み手が先読みの失敗より先にバッファの終わりへ着くようにする
+	// (バッファから返す間に失敗を見つけると、読み手が達する前に取り直すため)
+	server.set_delay(Duration::from_millis(300));
 	server.fail_disconnect(2);
 	let mut rest = Vec::new();
 	let error = stream.read_to_end(&mut rest).await.unwrap_err();
@@ -517,28 +531,58 @@ async fn forbidden_triggers_refresh_and_same_range() {
 	assert!(requests[1..].iter().all(|r| r.path == "/b"));
 }
 
-/// 期限が近い URL は、先読みの前に取り直すこと。最初の読み取りは取り直しを待たずに今の URL で取ること。
+/// 期限が近い URL は先読みのときに取り直し、取り直しを待たずに今の URL で先読みすること。
+/// 取り直しが終わった後の取得は新しい URL を使うこと。最初の読み取りは取り直しを始めないこと。
 #[tokio::test]
-async fn near_expiry_refreshes_before_prefetch() {
-	let bytes = data(2500);
+async fn near_expiry_refresh_runs_beside_prefetch() {
+	let refresh_delay = Duration::from_millis(500);
+	let bytes = data(3500);
 	let server = RangeServer::start(bytes.clone()).await;
-	let refresher = FakeRefresher::new(Some(resolved(server.url("/b"), 2500, Some(now() + 3600))));
+	let refresher = FakeRefresher::slow(
+		Some(resolved(server.url("/b"), 3500, Some(now() + 3600))),
+		refresh_delay,
+	);
 	let mut stream = open(
-		resolved(server.url("/a"), 2500, Some(now() + 10)),
+		resolved(server.url("/a"), 3500, Some(now() + 10)),
 		Arc::clone(&refresher),
 		config(1000),
 	);
-	let mut out = Vec::new();
-	stream.read_to_end(&mut out).await.unwrap();
-	assert_eq!(out, bytes);
-	assert_eq!(refresher.calls(), 1);
-	let requests = server.requests();
-	assert_eq!(requests[0].path, "/a", "最初の読み取りが取り直しを待った");
-	assert!(requests.len() > 1);
+	let mut head = vec![0u8; 400];
+	stream.read_exact(&mut head).await.unwrap();
+	assert_eq!(refresher.calls(), 0, "最初の読み取りで取り直した");
+	// 半分を過ぎて先読みを始め、先読みの範囲の終わりまで読む (取り直しの待ちより短く終わること)
+	let began = Instant::now();
+	let mut more = vec![0u8; 1600];
+	stream.read_exact(&mut more).await.unwrap();
+	assert_eq!(&more[..], &bytes[400..2000]);
 	assert!(
-		requests[1..].iter().all(|r| r.path == "/b"),
-		"先読みで古い URL を使った: {requests:?}"
+		began.elapsed() < refresh_delay,
+		"先読みが取り直しを待った: {:?}",
+		began.elapsed()
 	);
+	let requests = server.requests();
+	assert_eq!(requests[0].path, "/a");
+	assert_eq!(requests[1].range, Some((1000, 1999)));
+	assert_eq!(
+		requests[1].path, "/a",
+		"先読みが取り直しを待った: {requests:?}"
+	);
+	assert_eq!(refresher.calls(), 1);
+
+	// 取り直しが終わった後の取得は新しい URL を使う
+	let refreshed = wait_until(Duration::from_secs(3), || refresher.completed() == 1).await;
+	assert!(refreshed, "取り直しが終わらない");
+	stream.seek(SeekFrom::Start(3000)).await.unwrap();
+	let mut tail = Vec::new();
+	stream.read_to_end(&mut tail).await.unwrap();
+	assert_eq!(tail, bytes[3000..]);
+	let requests = server.requests();
+	let last = requests.last().unwrap();
+	assert_eq!(
+		last.path, "/b",
+		"取り直した URL を使っていない: {requests:?}"
+	);
+	assert_eq!(refresher.calls(), 1);
 }
 
 #[tokio::test]
@@ -900,11 +944,14 @@ async fn near_expiry_check_is_rate_limited() {
 	let mut out = Vec::new();
 	stream.read_to_end(&mut out).await.unwrap();
 	assert_eq!(out, bytes);
+	// 取り直しは先読みのときに別のタスクで始まるため、終わるのを待ってから数える
+	let refreshed = wait_until(Duration::from_secs(3), || refresher.completed() >= 1).await;
+	assert!(refreshed, "取り直しが終わらない");
 	assert_eq!(refresher.calls(), 1);
-	// 最初の読み取りは今の URL で取り、先読みから取り直した URL を使う
+	// 最初の読み取りは今の URL で取り、取り直しが終わった後は取り直した URL を使う
 	let requests = server.requests();
 	assert_eq!(requests[0].path, "/a");
-	assert!(requests[1..].iter().all(|r| r.path == "/b"), "{requests:?}");
+	assert_eq!(requests.last().unwrap().path, "/b", "{requests:?}");
 }
 
 /// 期限が近くても、読み手が待つ取得は取り直し (ワーカーの解決) を待たないこと。
@@ -1461,4 +1508,413 @@ fn without_available_wait_drops_wait_from_refresh_timeout() {
 	}
 	.without_available_wait();
 	assert_eq!(kept.refresh_timeout, Duration::from_secs(5));
+}
+
+/// 再試行の前の待ちは 0.5 秒から倍ずつ延び、上限で止まること。
+#[test]
+fn retry_delay_doubles_up_to_cap() {
+	assert_eq!(retry_delay(0), Duration::from_millis(500));
+	assert_eq!(retry_delay(1), Duration::from_secs(1));
+	assert_eq!(retry_delay(2), Duration::from_secs(2));
+	assert_eq!(retry_delay(3), Duration::from_secs(4));
+	assert_eq!(retry_delay(4), Duration::from_secs(4));
+	assert_eq!(retry_delay(u32::MAX), Duration::from_secs(4));
+}
+
+/// 一時的な失敗が続くと、再試行の間隔が延びること。
+#[tokio::test]
+async fn retries_wait_longer_each_time() {
+	let bytes = data(2500);
+	let server = RangeServer::start(bytes.clone()).await;
+	server.fail_disconnect(2);
+	let mut stream = open(
+		resolved(server.url("/a"), 2500, None),
+		FakeRefresher::new(None),
+		config(1000),
+	);
+	let mut out = vec![0u8; 10];
+	stream.read_exact(&mut out).await.unwrap();
+	assert_eq!(out, bytes[..10]);
+	let times = server.request_times();
+	assert!(times.len() >= 3, "{times:?}");
+	let first_gap = times[1].duration_since(times[0]).unwrap();
+	let second_gap = times[2].duration_since(times[1]).unwrap();
+	// 時計の粗さの分の余裕を取る
+	assert!(
+		first_gap >= Duration::from_millis(450),
+		"1 回目の待ち: {first_gap:?}"
+	);
+	assert!(
+		second_gap >= Duration::from_millis(950),
+		"2 回目の待ちが延びていない: {second_gap:?}"
+	);
+}
+
+/// 取り直しを始めた後に応答しない `UrlRefresher`。取り直しの future が捨てられたことを記録する。
+struct HangingRefresher {
+	started: AtomicU32,
+	dropped: Arc<AtomicBool>,
+}
+
+/// 捨てられたときに印を立てる。
+struct DropFlag(Arc<AtomicBool>);
+
+impl Drop for DropFlag {
+	fn drop(&mut self) {
+		self.0.store(true, Ordering::SeqCst);
+	}
+}
+
+#[async_trait]
+impl UrlRefresher for HangingRefresher {
+	async fn refresh(&self, _: &TrackKey, _: &str) -> Result<ResolvedStream, ResolveError> {
+		let _flag = DropFlag(Arc::clone(&self.dropped));
+		self.started.fetch_add(1, Ordering::SeqCst);
+		std::future::pending::<()>().await;
+		Err(ResolveError::Unavailable)
+	}
+}
+
+/// 先読みが始めた期限前の取り直しは読み手を待たせず、取り消しで打ち切られること。
+#[tokio::test]
+async fn cancel_stops_background_refresh() {
+	let bytes = data(3000);
+	let server = RangeServer::start(bytes.clone()).await;
+	let refresher = Arc::new(HangingRefresher {
+		started: AtomicU32::new(0),
+		dropped: Arc::new(AtomicBool::new(false)),
+	});
+	let request = ChunkedRequest::new(
+		http_client::new_client(),
+		resolved(server.url("/a"), 3000, Some(now() + 10)),
+		Arc::clone(&refresher) as Arc<dyn UrlRefresher>,
+		ChunkConfig {
+			refresh_timeout: Duration::from_secs(60),
+			..config(1000)
+		},
+	);
+	let cancel = request.cancel_handle();
+	let mut stream = request.into_stream();
+	let mut out = vec![0u8; 600];
+	stream.read_exact(&mut out).await.unwrap();
+	let started = wait_until(Duration::from_secs(3), || {
+		refresher.started.load(Ordering::SeqCst) == 1
+	})
+	.await;
+	assert!(started, "先読みで取り直しが始まらない");
+	// 取り直しが応答しなくても、読み手は先読みの結果で読み進める
+	let mut more = vec![0u8; 900];
+	stream.read_exact(&mut more).await.unwrap();
+	assert_eq!(&more[..], &bytes[600..1500]);
+	assert!(!refresher.dropped.load(Ordering::SeqCst));
+	cancel.cancel();
+	let stopped = wait_until(Duration::from_secs(1), || {
+		refresher.dropped.load(Ordering::SeqCst)
+	})
+	.await;
+	assert!(stopped, "取り消しても取り直しが続いている");
+}
+
+/// `(1000, 1999)` の範囲を要求した回数。
+fn second_chunk_fetches(server: &RangeServer) -> usize {
+	server
+		.ranges()
+		.iter()
+		.filter(|range| **range == (1000, 1999))
+		.count()
+}
+
+/// 先読みが失敗したら、読み手がそのチャンクに達する前に取り直すこと。
+#[tokio::test]
+async fn failed_prefetch_is_restarted_before_reader_reaches_it() {
+	let bytes = data(2000);
+	let server = RangeServer::start(bytes.clone()).await;
+	let mut stream = open(
+		resolved(server.url("/a"), 2000, None),
+		FakeRefresher::new(None),
+		ChunkConfig {
+			attempts: 1,
+			..config(1000)
+		},
+	);
+	let mut out = vec![0u8; 10];
+	stream.read_exact(&mut out).await.unwrap();
+	server.fail_disconnect(1);
+	let mut out = vec![0u8; 590];
+	stream.read_exact(&mut out).await.unwrap();
+	// バッファから少しずつ読み、先読みの失敗が見つかって取り直されるのを待つ
+	let mut pos = 600;
+	let began = Instant::now();
+	while second_chunk_fetches(&server) < 2 {
+		assert!(pos < 999, "読み手がバッファの終わりに着いた");
+		assert!(
+			began.elapsed() < Duration::from_secs(5),
+			"取り直さない: {:?}",
+			server.ranges()
+		);
+		let mut one = [0u8; 1];
+		stream.read_exact(&mut one).await.unwrap();
+		assert_eq!(one[0], bytes[pos]);
+		pos += 1;
+		tokio::time::sleep(Duration::from_millis(20)).await;
+	}
+	let mut rest = Vec::new();
+	stream.read_to_end(&mut rest).await.unwrap();
+	assert_eq!(rest, bytes[pos..]);
+	assert_eq!(second_chunk_fetches(&server), 2, "{:?}", server.ranges());
+}
+
+/// 読み手が達する前の取り直しは `PREFETCH_RESTART_MAX` 回までで、その後は読み手が達したときの 1 回だけ取り直すこと。
+#[tokio::test]
+async fn failed_prefetch_restarts_are_bounded() {
+	let bytes = data(2000);
+	let server = RangeServer::start(bytes.clone()).await;
+	let mut stream = open(
+		resolved(server.url("/a"), 2000, None),
+		FakeRefresher::new(None),
+		ChunkConfig {
+			attempts: 1,
+			..config(1000)
+		},
+	);
+	let mut out = vec![0u8; 10];
+	stream.read_exact(&mut out).await.unwrap();
+	let restarts = PREFETCH_RESTART_MAX as usize;
+	// 先読み、読み手が達する前の取り直し、読み手が達したときの取り直しをすべて失敗させる
+	server.fail_disconnect(PREFETCH_RESTART_MAX + 2);
+	let mut out = vec![0u8; 590];
+	stream.read_exact(&mut out).await.unwrap();
+	let mut pos = 600;
+	let began = Instant::now();
+	while second_chunk_fetches(&server) < 1 + restarts {
+		assert!(pos < 999, "読み手がバッファの終わりに着いた");
+		assert!(
+			began.elapsed() < Duration::from_secs(10),
+			"取り直さない: {:?}",
+			server.ranges()
+		);
+		let mut one = [0u8; 1];
+		stream.read_exact(&mut one).await.unwrap();
+		pos += 1;
+		tokio::time::sleep(Duration::from_millis(20)).await;
+	}
+	let mut rest = Vec::new();
+	let error = stream.read_to_end(&mut rest).await.unwrap_err();
+	assert!(
+		matches!(chunk_error(&error), Some(ChunkError::Request(_))),
+		"想定外のエラー: {error:?}"
+	);
+	assert_eq!(rest, bytes[pos..1000]);
+	assert_eq!(
+		second_chunk_fetches(&server),
+		restarts + 2,
+		"{:?}",
+		server.ranges()
+	);
+	assert!(stream.failure().get().is_some(), "失敗が記録されていない");
+}
+
+/// シークの先が境界の後半なら、読み手が待つ取得の終わりを位置の先まで延ばすこと (開始は境界のまま)。
+#[tokio::test]
+async fn seek_to_late_half_extends_blocking_fetch() {
+	let bytes = data(10_000);
+	let server = RangeServer::start(bytes.clone()).await;
+	let mut stream = open(
+		resolved(server.url("/a"), 10_000, None),
+		FakeRefresher::new(None),
+		ChunkConfig {
+			initial_chunk_size: 250,
+			..config(1000)
+		},
+	);
+	stream.seek(SeekFrom::Start(5700)).await.unwrap();
+	let mut out = vec![0u8; 100];
+	stream.read_exact(&mut out).await.unwrap();
+	assert_eq!(out, bytes[5700..5800]);
+	// 境界 5500 から、位置 5700 の先へ取得量の半分 (125) まで
+	assert_eq!(server.ranges().first(), Some(&(5500, 5824)));
+	let mut rest = Vec::new();
+	stream.read_to_end(&mut rest).await.unwrap();
+	assert_eq!(rest, bytes[5800..]);
+}
+
+/// 試験の最初のチャンクの設定 (読み手が待つ取得は 250 バイト)。
+fn first_chunk_config() -> ChunkConfig {
+	ChunkConfig {
+		initial_chunk_size: 250,
+		..config(1000)
+	}
+}
+
+/// 範囲の要求を数える。
+fn count_range(server: &RangeServer, range: (u64, u64)) -> usize {
+	server.ranges().iter().filter(|r| **r == range).count()
+}
+
+/// 預けた最初のチャンクの取得が終わっていれば、最初の取得は要求せずにその結果を使うこと。
+#[tokio::test]
+async fn first_chunk_replaces_first_request() {
+	let bytes = data(2500);
+	let server = RangeServer::start(bytes.clone()).await;
+	let client = http_client::new_client();
+	let stream = resolved(server.url("/a"), 2500, None);
+	let first = FirstChunk::spawn(&client, &stream, &first_chunk_config()).unwrap();
+	assert_eq!(first.end(), 250);
+	let fetched = wait_until(Duration::from_secs(3), || server.ranges() == vec![(0, 249)]).await;
+	assert!(
+		fetched,
+		"最初のチャンクを取っていない: {:?}",
+		server.ranges()
+	);
+	let mut input = ChunkedRequest::new(
+		client,
+		stream,
+		FakeRefresher::new(None),
+		first_chunk_config(),
+	)
+	.with_first_chunk(Some(first))
+	.into_stream();
+	let mut out = Vec::new();
+	input.read_to_end(&mut out).await.unwrap();
+	assert_eq!(out, bytes);
+	assert_eq!(count_range(&server, (0, 249)), 1, "{:?}", server.ranges());
+	assert_eq!(server.ranges()[1], (250, 1249));
+}
+
+/// 預けた最初のチャンクを取得中なら、同じ範囲を重ねて要求せずに終わりを待つこと。
+#[tokio::test]
+async fn first_chunk_in_flight_is_awaited() {
+	let bytes = data(2500);
+	let server = RangeServer::start(bytes.clone()).await;
+	server.set_delay(Duration::from_millis(300));
+	let client = http_client::new_client();
+	let stream = resolved(server.url("/a"), 2500, None);
+	let first = FirstChunk::spawn(&client, &stream, &first_chunk_config()).unwrap();
+	let mut input = ChunkedRequest::new(
+		client,
+		stream,
+		FakeRefresher::new(None),
+		first_chunk_config(),
+	)
+	.with_first_chunk(Some(first))
+	.into_stream();
+	let mut out = vec![0u8; 10];
+	input.read_exact(&mut out).await.unwrap();
+	assert_eq!(out, bytes[..10]);
+	// 半分より前のため先読みはまだ無い。要求は預けた取得の 1 回だけ
+	assert_eq!(server.ranges(), vec![(0, 249)]);
+}
+
+/// 範囲の違う預けは使わず、入力の範囲で要求すること。
+#[tokio::test]
+async fn first_chunk_with_other_range_is_not_used() {
+	let bytes = data(2500);
+	let server = RangeServer::start(bytes.clone()).await;
+	let client = http_client::new_client();
+	let stream = resolved(server.url("/a"), 2500, None);
+	let first = FirstChunk::spawn(&client, &stream, &first_chunk_config()).unwrap();
+	let mut input = ChunkedRequest::new(
+		client,
+		stream,
+		FakeRefresher::new(None),
+		ChunkConfig {
+			initial_chunk_size: 500,
+			..config(1000)
+		},
+	)
+	.with_first_chunk(Some(first))
+	.into_stream();
+	let mut out = vec![0u8; 10];
+	input.read_exact(&mut out).await.unwrap();
+	assert_eq!(out, bytes[..10]);
+	assert_eq!(count_range(&server, (0, 499)), 1, "{:?}", server.ranges());
+}
+
+/// 預けた最初のチャンクの取得が 403 なら、入力の手順で URL を取り直して同じ範囲を取ること。
+#[tokio::test]
+async fn forbidden_first_chunk_refreshes_and_retries() {
+	let bytes = data(2500);
+	let server = RangeServer::start(bytes.clone()).await;
+	server.fail_forbidden(1);
+	let client = http_client::new_client();
+	let stream = resolved(server.url("/a"), 2500, None);
+	let first = FirstChunk::spawn(&client, &stream, &first_chunk_config()).unwrap();
+	let refresher = FakeRefresher::new(Some(resolved(server.url("/b"), 2500, Some(now() + 3600))));
+	let mut input = ChunkedRequest::new(
+		client,
+		stream,
+		Arc::clone(&refresher) as Arc<dyn UrlRefresher>,
+		first_chunk_config(),
+	)
+	.with_first_chunk(Some(first))
+	.into_stream();
+	let mut out = Vec::new();
+	input.read_to_end(&mut out).await.unwrap();
+	assert_eq!(out, bytes);
+	assert_eq!(refresher.calls(), 1);
+	let requests = server.requests();
+	assert_eq!(requests[0].path, "/a");
+	assert_eq!(requests[0].range, Some((0, 249)));
+	assert_eq!(requests[1].path, "/b");
+	assert_eq!(requests[1].range, Some((0, 249)));
+}
+
+/// 預かりは曲と URL の両方が合うときだけ、1 回だけ返すこと。
+#[tokio::test]
+async fn first_chunks_take_matches_key_and_url() {
+	let server = RangeServer::start(data(2500)).await;
+	let client = http_client::new_client();
+	let stream = resolved(server.url("/a"), 2500, None);
+	let first_chunks = Arc::new(FirstChunks::default());
+	let first = FirstChunk::spawn(&client, &stream, &first_chunk_config()).unwrap();
+	first_chunks.store(stream.key.clone(), stream.url.clone(), first);
+	assert_eq!(first_chunks.len(), 1);
+	assert!(first_chunks
+		.take(&stream.key, &server.url("/other"))
+		.is_none());
+	assert!(first_chunks
+		.take(&TrackKey("other".to_owned()), &stream.url)
+		.is_none());
+	assert!(first_chunks.take(&stream.key, &stream.url).is_some());
+	assert!(first_chunks.take(&stream.key, &stream.url).is_none());
+	assert!(first_chunks.is_empty());
+}
+
+/// 件数の上限を超えたら古い預けから捨てること。
+#[tokio::test]
+async fn first_chunks_keep_at_most_max() {
+	let server = RangeServer::start(data(2500)).await;
+	let client = http_client::new_client();
+	let first_chunks = Arc::new(FirstChunks::with_limits(Duration::from_secs(30), 2));
+	let keys: Vec<TrackKey> = ["a", "b", "c"]
+		.iter()
+		.map(|key| TrackKey((*key).to_owned()))
+		.collect();
+	let url = server.url("/a");
+	for key in &keys {
+		let mut stream = resolved(url.clone(), 2500, None);
+		stream.key = key.clone();
+		let first = FirstChunk::spawn(&client, &stream, &first_chunk_config()).unwrap();
+		first_chunks.store(key.clone(), url.clone(), first);
+	}
+	assert_eq!(first_chunks.len(), 2);
+	assert!(
+		first_chunks.take(&keys[0], &url).is_none(),
+		"古い預けが残った"
+	);
+	assert!(first_chunks.take(&keys[2], &url).is_some());
+}
+
+/// 使われなかった預けは期限の後に捨てられること。
+#[tokio::test]
+async fn first_chunks_drop_unused_after_ttl() {
+	let server = RangeServer::start(data(2500)).await;
+	let client = http_client::new_client();
+	let stream = resolved(server.url("/a"), 2500, None);
+	let first_chunks = Arc::new(FirstChunks::with_limits(Duration::from_millis(200), 8));
+	let first = FirstChunk::spawn(&client, &stream, &first_chunk_config()).unwrap();
+	first_chunks.store(stream.key.clone(), stream.url.clone(), first);
+	assert_eq!(first_chunks.len(), 1);
+	let dropped = wait_until(Duration::from_secs(3), || first_chunks.is_empty()).await;
+	assert!(dropped, "期限を過ぎた預けが残っている");
 }

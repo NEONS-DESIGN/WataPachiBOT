@@ -424,6 +424,77 @@ fn lingering_child_with_zero_exit_is_not_failure() {
 	);
 }
 
+/// 標準出力へ `size` バイトを一度に書いて 0 で終わる子の起動方法。書く前に PID を `pid_file` へ書く。
+fn burst_spec(pid_file: &Path, size: usize) -> PipeSpec {
+	let path = pid_file.to_string_lossy().into_owned();
+	let script = format!(
+		"import os, sys\n\
+		 open({path:?}, 'w').write(str(os.getpid()))\n\
+		 sys.stdout.buffer.write(b'y' * {size})\n\
+		 sys.stdout.buffer.flush()\n\
+		 sys.exit(0)\n"
+	);
+	PipeSpec {
+		python: python::test_python(),
+		args: vec!["-c".to_owned(), script],
+		cookie_args: Vec::new(),
+		work: None,
+	}
+}
+
+/// 入力が読む前に、標準出力をリングへ先に読み込んでおくこと。
+///
+/// - 読み手 (ミキサー) が読まなくても、リングに収まる量なら子は書き終えて終われる
+///   (ミキサーのスレッドが OS のパイプの小さな詰まりを直に待たないため)
+#[test]
+fn stdout_is_read_ahead_into_ring() {
+	/// リング (256KiB) に収まり、OS のパイプの持ち分より大きい量
+	const BURST: usize = 192 * 1024;
+	let dir = tempfile::tempdir().unwrap();
+	let pid_file = dir.path().join("pid");
+	let job = Job::new().unwrap();
+	let input = PipeInput::spawn(&burst_spec(&pid_file, BURST), FIXTURE_URL, &job).unwrap();
+	let failure = input.failure();
+	let Input::Live(LiveInput::Raw(mut stream), None) = input.into_input() else {
+		panic!("Live(Raw) の入力であること");
+	};
+	let pid = read_pid(&pid_file);
+	// まだ 1 バイトも読んでいないのに、子が書き終えて終わる
+	let deadline = Instant::now() + Duration::from_secs(10);
+	while process_alive(pid) {
+		assert!(
+			Instant::now() < deadline,
+			"読み手が読むまで子が書き終えられない"
+		);
+		std::thread::sleep(Duration::from_millis(50));
+	}
+	let mut bytes = Vec::new();
+	stream.input.read_to_end(&mut bytes).unwrap();
+	assert_eq!(bytes.len(), BURST);
+	assert!(bytes.iter().all(|byte| *byte == b'y'));
+	assert!(
+		settled(&failure).get().is_none(),
+		"終了コード 0 の子を失敗として記録した: {:?}",
+		settled(&failure).get()
+	);
+}
+
+/// リングより大きい出力も、読み手が読み進めればすべて順に届くこと。
+#[test]
+fn output_larger_than_ring_arrives_in_order() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("big.bin");
+	let content: Vec<u8> = (0..(1024 * 1024 + 123)).map(|i| (i % 251) as u8).collect();
+	std::fs::write(&path, &content).unwrap();
+	let job = Job::new().unwrap();
+	let input = PipeInput::spawn(&fake_spec(), &fixture_url("file", &path), &job).unwrap();
+	let failure = input.failure();
+	let bytes = read_all_raw(input.into_input());
+	assert_eq!(bytes.len(), content.len());
+	assert!(bytes == content, "中身が違う");
+	assert!(settled(&failure).get().is_none());
+}
+
 /// 失敗の記録が確定するまで待って返す (`ChunkFailure::wait_settled` の同期の代わり。上限 2 秒)。
 fn settled(failure: &ChunkFailure) -> &ChunkFailure {
 	let started = Instant::now();

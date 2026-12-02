@@ -3,7 +3,8 @@
 //! - 取得の設定 (`ChunkConfig`)、エラー (`ChunkError`)、取り消し (`ChunkCancel`)、失敗の記録 (`ChunkFailure`)、
 //!   URL の取り直しの口 (`UrlRefresher`) を持つ
 //! - 期限の前の取り直しの判定 (`ExpiryGate`)、本文の読み取り (`read_exact_body`)、
-//!   `Content-Range` の読み取り (`parse_content_range`) を持つ
+//!   `Content-Range` の読み取り (`parse_content_range`)、Range 要求の 1 回の取得 (`fetch_range_once`。
+//!   取得先ごとの確かめは `RangeCheck`)、再試行の待ち (`retry_delay`) を持つ
 //! - Range 要求で読む入力の本体 (`RangeStream`・`RangeRequest`) を持つ。読み取り位置とバッファ、先読み、
 //!   取得中のタスクの入れ替え、再試行、403 での取り直し、取り消し、失敗の記録はここで 1 か所にまとめる。
 //!   取得先に固有の部分 (仮想のファイルの形、1 回の要求、URL の取り直し) は `RangeBackend` の実装に置く
@@ -47,8 +48,17 @@ use crate::domain::{ResolveError, ResolvedStream, TrackKey};
 use crate::resolver::cached::CachedResolver;
 use crate::resolver::Resolver;
 
-/// 再試行の前に待つ時間。設定項目に無いため固定値にする。
+/// 1 回目の再試行の前に待つ時間。2 回目からは倍ずつ延ばす (`retry_delay`)。設定項目に無いため固定値にする。
 pub(crate) const RETRY_DELAY: Duration = Duration::from_millis(500);
+/// 再試行の前に待つ時間の上限。延ばした待ちをこれで抑える。設定項目に無いため固定値にする。
+pub(crate) const RETRY_DELAY_MAX: Duration = Duration::from_secs(4);
+/// 失敗した先読みを、読み手が達する前に取り直す回数の上限 (取得ごと)。
+/// 使い切った後の失敗は、読み手が達したときの取り直し (1 回) に任せる。設定項目に無いため固定値にする。
+pub const PREFETCH_RESTART_MAX: u32 = 2;
+/// 読み手が待つ取得の終わりを、読み取り位置からこの割合 (分子 / 分母) の取得量の分だけ先まで取る。
+/// シークの先が境界の後半のとき、すぐに先読みの完了を待たないため。設定項目に無いため固定値にする。
+pub(crate) const BLOCKING_TAIL_NUMERATOR: u64 = 1;
+pub(crate) const BLOCKING_TAIL_DENOMINATOR: u64 = 2;
 /// 期限前の取り直しを試みた後、次に期限を確認するまでの間隔。設定項目に無いため固定値にする。
 /// 取り直した期限がまだ余裕の内側でも、チャンクごとに取り直さないようにする。
 pub const EXPIRY_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
@@ -165,6 +175,31 @@ impl ChunkConfig {
 			refresh_margin: Duration::from_secs(playback.url_refresh_margin_secs),
 			available_wait_max: Duration::from_secs(playback.available_wait_max_secs),
 			expiry_recheck_interval: EXPIRY_RECHECK_INTERVAL,
+		}
+	}
+
+	/// 先読みの 1 回の取得量を返す。
+	///
+	/// # 戻り値
+	/// `chunk_size`。0 の設定でも止まらないよう 1 以上にする
+	///
+	/// # 例
+	/// `let size = config.prefetch_size();`
+	pub fn prefetch_size(&self) -> u64 {
+		self.chunk_size.max(1)
+	}
+
+	/// 読み手が待つ取得の大きさ (曲の始め、シークの直後の取得量) を返す。
+	///
+	/// # 戻り値
+	/// `initial_chunk_size`。0 または `chunk_size` 以上なら `prefetch_size`
+	///
+	/// # 例
+	/// `let size = config.blocking_size();`
+	pub fn blocking_size(&self) -> u64 {
+		match self.initial_chunk_size {
+			0 => self.prefetch_size(),
+			size => size.min(self.prefetch_size()),
 		}
 	}
 
@@ -652,6 +687,117 @@ pub(crate) async fn read_exact_body(
 	Ok(data.freeze())
 }
 
+/// 再試行の前に待つ時間を返す。`RETRY_DELAY` から倍ずつ延ばし、`RETRY_DELAY_MAX` で抑える。
+///
+/// - 0.5・1・2・4・4… 秒 (既定の値のとき)
+/// - 一時的な失敗が続くとき、配信元に同じ間隔で要求を重ねないため
+///
+/// # 引数
+/// - `waits`: これまでに待った回数 (0 から数える)
+///
+/// # 戻り値
+/// 今回待つ時間
+///
+/// # 例
+/// `sleep(retry_delay(waits)).await;`
+pub fn retry_delay(waits: u32) -> Duration {
+	// 上限を超える倍数は上限で抑えるため、桁あふれしない範囲に止める
+	let factor = 1u32 << waits.min(u32::BITS - 1);
+	RETRY_DELAY.saturating_mul(factor).min(RETRY_DELAY_MAX)
+}
+
+/// Range 要求の応答の確かめのうち、取得先ごとに違う部分。`fetch_range_once` に渡す。
+///
+/// - 共通の側 (`fetch_range_once`) が行うもの: Range の付与、送信、403 の判別、206 以外の状態の判別、
+///   本文の長さの確かめと読み取り、上限時間
+/// - 取得先が決めるもの: 状態を見る前の確かめ (転送の検知など)、200 を受けるか、206 の `Content-Range` の確かめ
+pub(crate) trait RangeCheck: Sync {
+	/// 状態コードを見る前に応答を確かめる。既定は何もしない。
+	///
+	/// # エラー
+	/// 受け付けない応答 (転送された URL など)
+	///
+	/// # 例
+	/// `check.check_origin(&response)?;`
+	fn check_origin(&self, _response: &reqwest::Response) -> Result<(), ChunkError> {
+		Ok(())
+	}
+
+	/// 200 (範囲を無視した全体の応答) を受け付けるか。既定は false。
+	///
+	/// # 例
+	/// `if check.accepts_full() { ... }`
+	fn accepts_full(&self) -> bool {
+		false
+	}
+
+	/// 206 の応答の `Content-Range` を確かめる。
+	///
+	/// # 引数
+	/// - `headers`: 応答のヘッダー
+	///
+	/// # エラー
+	/// 無い・読めない、または範囲か全長が要求と違う
+	///
+	/// # 例
+	/// `check.check_content_range(response.headers())?;`
+	fn check_content_range(&self, headers: &reqwest::header::HeaderMap) -> Result<(), ChunkError>;
+}
+
+/// 範囲を Range 要求で 1 回だけ取る。チャンクの入力と HLS の断片の取得が共有する。
+///
+/// - 要求に `Range: bytes=<start>-<end - 1>` を付ける
+/// - 状態を見る前に `check.check_origin` を確かめる
+/// - 403 は `Forbidden`。206 は `check.check_content_range` を確かめ、200 は `check.accepts_full` のときだけ受ける。
+///   それ以外の状態は `Status`
+/// - 本文は `read_exact_body` で読む (`Content-Length` を先に確かめ、要求の範囲までしか読まない)
+/// - 送信から本文の読み終わりまでを `fetch_timeout` で打ち切る
+///
+/// # 引数
+/// - `request`: URL とヘッダーを付けた要求 (Range は付けない)
+/// - `start`: 開始バイト
+/// - `end`: 終了バイト (含まない)。`start < end` であること
+/// - `fetch_timeout`: 1 回の要求の上限
+/// - `check`: 取得先に固有の確かめ
+///
+/// # 戻り値
+/// 本文 (長さは `end - start`)
+///
+/// # エラー
+/// `Forbidden`、`Status`、`Request`、`Timeout`、`Length`、`check` の返すエラー
+///
+/// # 例
+/// `let data = fetch_range_once(client.get(url), 0, 1024, timeout, &check).await?;`
+pub(crate) async fn fetch_range_once<C: RangeCheck>(
+	request: reqwest::RequestBuilder,
+	start: u64,
+	end: u64,
+	fetch_timeout: Duration,
+	check: &C,
+) -> Result<Bytes, ChunkError> {
+	let request = request.header(
+		reqwest::header::RANGE,
+		format!("bytes={start}-{}", end.saturating_sub(1)),
+	);
+	let expected = end.saturating_sub(start);
+	tokio::time::timeout(fetch_timeout, async {
+		let response = request.send().await.map_err(ChunkError::request)?;
+		check.check_origin(&response)?;
+		let status = response.status();
+		if status == StatusCode::FORBIDDEN {
+			return Err(ChunkError::Forbidden);
+		}
+		if status == StatusCode::PARTIAL_CONTENT {
+			check.check_content_range(response.headers())?;
+		} else if !(status == StatusCode::OK && check.accepts_full()) {
+			return Err(ChunkError::Status(status.as_u16()));
+		}
+		read_exact_body(response, expected).await
+	})
+	.await
+	.map_err(|_| ChunkError::Timeout)?
+}
+
 /// `Content-Range: bytes a-b/total` を読む。全長が `*` (不明) の形も受ける。
 ///
 /// # 引数
@@ -913,32 +1059,69 @@ struct RangeCore<B> {
 	backend: B,
 	failure: ChunkFailure,
 	cancel: ChunkCancel,
+	/// 期限前の取り直しを別のタスクで進めている途中か。同時に 1 つだけ走らせる
+	refreshing: Arc<AtomicBool>,
+}
+
+/// 期限前の取り直しのタスクが持つ印。捨てると (終わる、取り消される、中断される) 途中の印を下ろす。
+struct RefreshSlot(Arc<AtomicBool>);
+
+impl Drop for RefreshSlot {
+	/// 途中の印を下ろし、次の期限前の取り直しを許す。
+	fn drop(&mut self) {
+		self.0.store(false, Ordering::Release);
+	}
 }
 
 impl<B: RangeBackend> RangeCore<B> {
-	/// 先読みの 1 回の取得量を返す。
-	///
-	/// # 戻り値
-	/// `chunk_size`。0 の設定でも止まらないよう 1 以上にする
+	/// 先読みの 1 回の取得量を返す (`ChunkConfig::prefetch_size`)。
 	///
 	/// # 例
 	/// `let size = core.chunk_size();`
 	fn chunk_size(&self) -> u64 {
-		self.backend.config().chunk_size.max(1)
+		self.backend.config().prefetch_size()
 	}
 
-	/// 読み手が待つ取得の大きさを返す。
-	///
-	/// # 戻り値
-	/// `initial_chunk_size`。0 または `chunk_size` 以上なら `chunk_size`
+	/// 読み手が待つ取得の大きさを返す (`ChunkConfig::blocking_size`)。
 	///
 	/// # 例
 	/// `let size = core.blocking_size();`
 	fn blocking_size(&self) -> u64 {
-		match self.backend.config().initial_chunk_size {
-			0 => self.chunk_size(),
-			size => size.min(self.chunk_size()),
+		self.backend.config().blocking_size()
+	}
+
+	/// 期限前の取り直しを別のタスクで始める。待たずに返る。
+	///
+	/// - 今の URL はまだ使えるため、取得は取り直しを待たずに今の URL で進める
+	/// - 取り直しが走っている間は新たに始めない
+	/// - 取り消し (`ChunkCancel`) で打ち切る。失敗は警告を残すだけ (今の URL を使い続ける)
+	/// - tokio のランタイムの中で呼ぶ
+	///
+	/// # 例
+	/// `self.spawn_early_refresh();`
+	fn spawn_early_refresh(self: &Arc<Self>) {
+		if self.refreshing.swap(true, Ordering::AcqRel) {
+			return;
 		}
+		let slot = RefreshSlot(Arc::clone(&self.refreshing));
+		let core = Arc::clone(self);
+		tokio::spawn(async move {
+			let _slot = slot;
+			let outcome = tokio::select! {
+				biased;
+				() = core.cancel.cancelled() => None,
+				result = core.backend.refresh(true) => Some(result),
+			};
+			match outcome {
+				Some(Ok(())) => {}
+				Some(Err(error)) => {
+					tracing::warn!(key = %core.backend.key().log_label(), %error, "{}", B::TEXTS.early_refresh_failed)
+				}
+				None => {
+					tracing::debug!(key = %core.backend.key().log_label(), "取り消したため期限前の取り直しを打ち切ります")
+				}
+			}
+		});
 	}
 
 	/// 範囲を取得する。再試行と URL の取り直しを含み、取り消しと競わせる。
@@ -974,11 +1157,12 @@ impl<B: RangeBackend> RangeCore<B> {
 	/// 範囲を取得する。再試行と URL の取り直しを含む。
 	///
 	/// - 初めに範囲を取得先の言葉に直し (`locate`)、通信せずに返せれば返す (`cached`)
-	/// - 試行の前に期限を確認し (`refresh_due`)、要れば先に取り直す。取り直しが失敗しても
-	///   期限の前なら警告して今の URL を使い続ける (まだ使えるため)。期限を過ぎていれば失敗を返す
+	/// - 試行の前に期限を確認し (`refresh_due`)、要れば取り直す。期限の前 (今の URL がまだ使える) なら、
+	///   取り直しは別のタスクに出して待たず、今の URL ですぐ取る (`spawn_early_refresh`)。
+	///   期限を過ぎていれば先に取り直し、失敗したらその失敗を返す
 	/// - 要求の直前に取得先の待ち (`before_fetch`) を行う
 	/// - 403 なら取り直して同じ範囲を待たずに要求する (最後の試行では取り直さない)。
-	///   一時的な失敗 (`is_transient`) は `RETRY_DELAY` 待って再試行する
+	///   一時的な失敗 (`is_transient`) は `retry_delay` の分 (0.5・1・2 秒…と延ばす) 待って再試行する
 	/// - 恒久的な失敗と、403 の後の取り直しの失敗は再試行せずに返す
 	///
 	/// # 引数
@@ -995,7 +1179,7 @@ impl<B: RangeBackend> RangeCore<B> {
 	/// # 例
 	/// `let data = self.fetch_with_retry(0, 1024, true).await?;`
 	async fn fetch_with_retry(
-		&self,
+		self: &Arc<Self>,
 		start: u64,
 		end: u64,
 		prefetch: bool,
@@ -1007,17 +1191,18 @@ impl<B: RangeBackend> RangeCore<B> {
 		}
 		let attempts = backend.config().attempts.max(1);
 		let mut last_error = ChunkError::Timeout;
+		let mut waits = 0;
 		for attempt in 0..attempts {
 			let is_last = attempt + 1 == attempts;
 			if attempt > 0 && !matches!(last_error, ChunkError::Forbidden) {
-				sleep(RETRY_DELAY).await;
+				sleep(retry_delay(waits)).await;
+				waits += 1;
 			}
 			if let Some(expires_at) = backend.refresh_due(prefetch) {
-				if let Err(error) = backend.refresh(true).await {
-					if now_secs() >= expires_at {
-						return Err(error);
-					}
-					tracing::warn!(key = %backend.key().log_label(), %error, "{}", B::TEXTS.early_refresh_failed);
+				if now_secs() < expires_at {
+					self.spawn_early_refresh();
+				} else {
+					backend.refresh(true).await?;
 				}
 			}
 			backend.before_fetch().await;
@@ -1045,13 +1230,19 @@ impl<B: RangeBackend> RangeCore<B> {
 
 /// 取得中のチャンク。
 ///
-/// - `prefetch` は先読みで始めた取得か。先読みの失敗は読み手が達したときに取り直す
+/// - `prefetch` は先読みで始めた取得か。先読みの失敗は、読み手がバッファから読む間に見つけて取り直し
+///   (`restarts` が `PREFETCH_RESTART_MAX` まで)、それでも失敗していれば読み手が達したときに取り直す
 /// - `end` は取得する範囲の終わり (含まない)
+/// - `done` は読み手が達する前に受け取った先読みの結果。`task` は終わっているため、もう待たない
+///   (終わった `JoinHandle` を再び待つと panic するため、結果はここから取る)
 struct Pending {
 	start: u64,
 	end: u64,
 	prefetch: bool,
+	/// 失敗した先読みを、読み手が達する前に取り直した回数
+	restarts: u32,
 	task: JoinHandle<Result<Bytes, ChunkError>>,
+	done: Option<Result<Bytes, ChunkError>>,
 }
 
 /// Range 要求で読み進めるストリーム。`AsyncRead + AsyncSeek + AsyncMediaSource`。
@@ -1115,18 +1306,18 @@ impl<B: RangeBackend> RangeStream<B> {
 	/// - 同じ位置を取得中なら何もしない (先読みかどうかも始めたときのまま)
 	/// - 範囲の終わりは取得先が決める (`chunk_end`)。決められなければ、取得中のタスクを残したまま失敗を返す
 	/// - 別の位置を取得中なら中断する。中断した結果は読まない
-	/// - 先読みは `chunk_size`、読み手が待つ取得は `blocking_size` を取得先に渡す
 	///
 	/// # 引数
 	/// - `start`: 仮想のファイルの開始バイト。全長より小さいこと
+	/// - `size`: 取得先に渡す取得量 (先読みは `chunk_size`、読み手が待つ取得は `blocking_size_at`)。1 以上
 	/// - `prefetch`: 先読みとして始めるか
 	///
 	/// # エラー
 	/// `chunk_end` のエラー
 	///
 	/// # 例
-	/// `self.request_chunk(1024, false)?;`
-	fn request_chunk(&mut self, start: u64, prefetch: bool) -> Result<(), ChunkError> {
+	/// `self.request_chunk(1024, size, false)?;`
+	fn request_chunk(&mut self, start: u64, size: u64, prefetch: bool) -> Result<(), ChunkError> {
 		if self
 			.pending
 			.as_ref()
@@ -1134,23 +1325,91 @@ impl<B: RangeBackend> RangeStream<B> {
 		{
 			return Ok(());
 		}
-		let size = if prefetch {
-			self.core.chunk_size()
-		} else {
-			self.core.blocking_size()
-		};
 		let end = self.core.backend.chunk_end(start, size)?;
 		if let Some(previous) = self.pending.take() {
 			previous.task.abort();
 		}
-		let task = tokio::spawn(Arc::clone(&self.core).fetch(start, end, prefetch));
-		self.pending = Some(Pending {
+		self.pending = Some(self.spawn_fetch(start, end, prefetch, 0));
+		Ok(())
+	}
+
+	/// 範囲の取得のタスクを起動し、取得中のチャンクとして返す。
+	///
+	/// # 引数
+	/// - `start`: 仮想のファイルの開始バイト
+	/// - `end`: 終了バイト (含まない)。`chunk_end` で決めた値
+	/// - `prefetch`: 先読みか
+	/// - `restarts`: 失敗した先読みを読み手が達する前に取り直した回数
+	///
+	/// # 例
+	/// `self.pending = Some(self.spawn_fetch(start, end, true, 0));`
+	fn spawn_fetch(&self, start: u64, end: u64, prefetch: bool, restarts: u32) -> Pending {
+		Pending {
 			start,
 			end,
 			prefetch,
-			task,
-		});
-		Ok(())
+			restarts,
+			task: tokio::spawn(Arc::clone(&self.core).fetch(start, end, prefetch)),
+			done: None,
+		}
+	}
+
+	/// 読み手が待つ取得の取得量を返す。
+	///
+	/// - `blocking_size` を基本にし、終わりが読み取り位置から `blocking_size` の
+	///   `BLOCKING_TAIL_NUMERATOR / BLOCKING_TAIL_DENOMINATOR` より手前になるなら、そこまで延ばす。
+	///   開始は境界にそろえたまま (シークの先が境界の後半でも、すぐに先読みの完了を待たないため)
+	///
+	/// # 引数
+	/// - `start`: 取得の開始バイト (`chunk_start` の値。`pos` 以下)
+	/// - `pos`: 読み取り位置
+	///
+	/// # 戻り値
+	/// `max(blocking_size, pos - start + blocking_size * 分子 / 分母)`
+	///
+	/// # 例
+	/// `let size = self.blocking_size_at(start, self.pos);`
+	fn blocking_size_at(&self, start: u64, pos: u64) -> u64 {
+		let size = self.core.blocking_size();
+		let tail = size * BLOCKING_TAIL_NUMERATOR / BLOCKING_TAIL_DENOMINATOR;
+		size.max(pos.saturating_sub(start).saturating_add(tail))
+	}
+
+	/// 先読みのタスクが終わっていれば結果を受け取り、取り直せる失敗なら読み手が達する前に取り直す。
+	///
+	/// - バッファから返す読み取りのたびに呼ぶ。終わっていなければ何もしない (待たない)
+	/// - 成功、取り直せない失敗、取り直しの回数 (`PREFETCH_RESTART_MAX`) を使い切った失敗は `done` に置き、
+	///   読み手が達したときに使う (失敗なら今までどおり、取り直せるものを 1 回だけ取り直す)
+	/// - 取り消した後は取り直さない
+	///
+	/// # 引数
+	/// - `cx`: 読み取りの文脈。終わったタスクの結果の受け取りに使う
+	///
+	/// # 例
+	/// `this.check_prefetch(cx);`
+	fn check_prefetch(&mut self, cx: &mut Context<'_>) {
+		let Some(pending) = self.pending.as_mut() else {
+			return;
+		};
+		if !pending.prefetch || pending.done.is_some() || !pending.task.is_finished() {
+			return;
+		}
+		let Poll::Ready(joined) = Pin::new(&mut pending.task).poll(cx) else {
+			return;
+		};
+		let result = joined.unwrap_or_else(|error| Err(ChunkError::Task(error.to_string())));
+		match result {
+			Err(error)
+				if error.is_recoverable()
+					&& pending.restarts < PREFETCH_RESTART_MAX
+					&& !self.core.cancel.is_cancelled() =>
+			{
+				let (start, end, restarts) = (pending.start, pending.end, pending.restarts + 1);
+				tracing::warn!(key = %self.core.backend.key().log_label(), start, restarts, %error, "先読みが失敗したため、読み手が達する前に取り直します");
+				self.pending = Some(self.spawn_fetch(start, end, true, restarts));
+			}
+			other => pending.done = Some(other),
+		}
 	}
 
 	/// 位置を読むために待つ取得の開始バイトを返す。
@@ -1216,9 +1475,11 @@ impl<B: RangeBackend> AsyncRead for RangeStream<B> {
 	/// - `AsyncAdapterStream` 経由では、このエラーで非同期側が止まり、トラックは終端として終わる。
 	///   失敗か終端かは `ChunkFailure` で判別する
 	/// - 直接使う場合は、エラーの後の読み取りで同じチャンクの取得をやり直す
-	/// - 先読みが失敗していたチャンクは、読み手が達したときに 1 回だけ取り直す。
+	/// - 先読みの失敗は、バッファから返す間に見つけてすぐ取り直す (`check_prefetch`。回数の上限つき)。
+	///   それでも失敗していたチャンクは、読み手が達したときに 1 回だけ取り直す。
 	///   先読みは読み手より数十秒早く走るため、その間の一時的な回線断で入力を失敗させない。
 	///   取り直すのは、やり直せば直りうる失敗 (`ChunkError::is_recoverable`) だけ
+	/// - 読み手が待つ取得は境界から始め、終わりは読み取り位置の先まで延ばす (`blocking_size_at`)
 	/// - 取り消した後は新しい取得を始めず `Cancelled` を返す (記録しない)。見出しの範囲は取り消した後も読める
 	fn poll_read(
 		self: Pin<&mut Self>,
@@ -1255,17 +1516,20 @@ impl<B: RangeBackend> AsyncRead for RangeStream<B> {
 					&& !this.core.cancel.is_cancelled()
 				{
 					// 先読みを始められない位置なら何もしない (読み手が達したときに待つ取得で失敗を返す)
-					let _ = this.request_chunk(buffer_end, true);
+					let size = this.core.chunk_size();
+					let _ = this.request_chunk(buffer_end, size, true);
 				}
+				this.check_prefetch(cx);
 				return Poll::Ready(Ok(()));
 			}
 			if this.core.cancel.is_cancelled() {
 				return Poll::Ready(Err(this.fail(ChunkError::Cancelled)));
 			}
-			let start = match this
-				.chunk_start(this.pos)
-				.and_then(|start| this.request_chunk(start, false).map(|()| start))
-			{
+			let pos = this.pos;
+			let start = match this.chunk_start(pos).and_then(|start| {
+				let size = this.blocking_size_at(start, pos);
+				this.request_chunk(start, size, false).map(|()| start)
+			}) {
 				Ok(start) => start,
 				Err(error) => return Poll::Ready(Err(this.fail(error))),
 			};
@@ -1274,25 +1538,27 @@ impl<B: RangeBackend> AsyncRead for RangeStream<B> {
 					this.fail(ChunkError::Task("取得タスクがありません".to_owned()))
 				));
 			};
-			match Pin::new(&mut pending.task).poll(cx) {
-				Poll::Pending => return Poll::Pending,
-				Poll::Ready(joined) => {
-					let prefetch = pending.prefetch;
-					this.pending = None;
-					let result =
-						joined.unwrap_or_else(|error| Err(ChunkError::Task(error.to_string())));
-					match result {
-						Ok(data) => {
-							this.buffer = data;
-							this.buffer_start = start;
-						}
-						Err(error) if prefetch && error.is_recoverable() => {
-							// pending を空にしたため、次の周回で先読みでない取得を始める
-							tracing::warn!(key = %this.core.backend.key().log_label(), start, %error, "先読みが失敗していたため取り直します");
-						}
-						Err(error) => return Poll::Ready(Err(this.fail(error))),
+			let result = match pending.done.take() {
+				Some(result) => result,
+				None => match Pin::new(&mut pending.task).poll(cx) {
+					Poll::Pending => return Poll::Pending,
+					Poll::Ready(joined) => {
+						joined.unwrap_or_else(|error| Err(ChunkError::Task(error.to_string())))
 					}
+				},
+			};
+			let prefetch = pending.prefetch;
+			this.pending = None;
+			match result {
+				Ok(data) => {
+					this.buffer = data;
+					this.buffer_start = start;
 				}
+				Err(error) if prefetch && error.is_recoverable() => {
+					// pending を空にしたため、次の周回で先読みでない取得を始める
+					tracing::warn!(key = %this.core.backend.key().log_label(), start, %error, "先読みが失敗していたため取り直します");
+				}
+				Err(error) => return Poll::Ready(Err(this.fail(error))),
 			}
 		}
 	}
@@ -1369,9 +1635,18 @@ impl<B: RangeBackend> RangeRequest<B> {
 				backend,
 				failure: ChunkFailure::default(),
 				cancel: ChunkCancel::new(),
+				refreshing: Arc::new(AtomicBool::new(false)),
 			}),
 			activity,
 		}
+	}
+
+	/// 取得先を返す。作った後に取得先へ付属物 (預けた最初のチャンクなど) を渡すときに使う。
+	///
+	/// # 例
+	/// `request.backend().set_first_chunk(first);`
+	pub(crate) fn backend(&self) -> &B {
+		&self.core.backend
 	}
 
 	/// 読み取りの見張りを返す。`Input` に変換する前に取っておき、位置の問い合わせで

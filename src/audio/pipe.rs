@@ -14,6 +14,11 @@
 //! - EOF の時点で子がまだ終わっていなければ、終了の確認を別のスレッドへ渡し、読み取りはすぐに EOF を返す。
 //!   ミキサーのスレッド (ほかのギルドの曲も同じスレッドで混ぜる) を待たせないため。
 //!   確認が済むまで `ChunkFailure::get` が待つので、曲の終わりのイベントは終了コードを見てから決まる
+//! - 子の標準出力は専用のスレッド (`pipe-stdout`) が有限のリング (`PIPE_RING_CAPACITY`) へ先に読み込み、
+//!   ミキサーはリングから読む。ミキサーのスレッドが子の書き込みの遅れ (OS のパイプの小さな詰まり) で止まらないようにするため。
+//!   リングが空のときだけ、読み込みのスレッドが書くのを待つ。EOF・読み取りのエラー・終了コードの扱いは読み込みのスレッドで
+//!   今までどおり行い (`PipeReader`)、終わりはリングの中身を読み切った後に読み手へ渡す
+//! - 読み手 (入力) が EOF の前に捨てられたら、取り消しの口で子のツリーを終わらせる (読み込みのスレッドを止めるため)
 //! - 子の標準エラーは読み取りスレッドで 1 行ずつ `tracing::debug!` へ流す。URL は出さない
 //! - URL は http / https だけを受け、`--` の後に渡す (オプションやローカルのファイルとして読ませない)
 //! - 作業ディレクトリは子ごとの専用のディレクトリ (`PipeWorkDirs`) にする。yt-dlp が HLS の断片を
@@ -35,12 +40,13 @@
 //! # }
 //! ```
 
-use std::io::{BufRead, BufReader, ErrorKind, Read, Result as IoResult};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Error as IoError, ErrorKind, Read, Result as IoResult};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use songbird::input::{AudioStream, ChildContainer, Input, LiveInput};
@@ -48,7 +54,7 @@ use symphonia::core::io::{MediaSource, ReadOnlySource};
 
 use crate::audio::backend::AudioError;
 use crate::audio::pipe_work::{PipeWorkDir, PipeWorkDirs};
-use crate::audio::ranged::{ChunkError, ChunkFailure};
+use crate::audio::ranged::{ChunkError, ChunkFailure, ADAPTER_BUFFER};
 use crate::audio::watch::{ReadActivity, WatchedSource};
 use crate::config::Config;
 use crate::platform::job::Job;
@@ -72,6 +78,13 @@ const EXIT_POLL: Duration = Duration::from_millis(10);
 const EXIT_WATCH_THREAD: &str = "pipe-exit";
 /// 読み取りの見張りのログに添える入力の名前 (URL は署名を含みうるため出さない)。
 const ACTIVITY_LABEL: &str = "PipeInput";
+/// 標準出力を先に読み込んでおくリングの大きさ。チャンクの入力のアダプターと同じ (Opus 160kbps で約 13 秒)。
+/// 設定項目に無いため固定値にする。
+const PIPE_RING_CAPACITY: usize = ADAPTER_BUFFER;
+/// 読み込みのスレッドが標準出力から 1 回に読む量の上限。設定項目に無いため固定値にする。
+const PIPE_READ_BLOCK: usize = 32 * 1024;
+/// 標準出力をリングへ読み込むスレッドの名前。
+const STDOUT_THREAD: &str = "pipe-stdout";
 
 /// 子の起動方法。
 #[derive(Debug, Clone)]
@@ -378,6 +391,228 @@ impl Read for PipeReader {
 	}
 }
 
+/// 読み込みのスレッドの終わり方。リングの中身を読み切った後に読み手へ渡す。
+enum RingEnd {
+	/// 標準出力の終わり
+	Eof,
+	/// 標準出力の読み取りのエラー (種類と文言)
+	Error(ErrorKind, String),
+}
+
+/// リングの中身と、書き手・読み手の状態。
+struct RingState {
+	/// 読み込んだがまだ読み手が読んでいないバイト列。`PIPE_RING_CAPACITY` までしか溜めない
+	data: VecDeque<u8>,
+	/// 書き手 (読み込みのスレッド) の終わり。None はまだ読み込み中
+	end: Option<RingEnd>,
+	/// 読み手 (入力) が捨てられたか。書き手はこれを見て読み込みをやめる
+	closed: bool,
+}
+
+/// 子の標準出力を先に読み込んでおく有限のリング。読み込みのスレッドと読み手 (`RingReader`) が共有する。
+struct Ring {
+	capacity: usize,
+	state: Mutex<RingState>,
+	/// 中身が増えた、または書き手が終わった
+	readable: Condvar,
+	/// 空きができた、または読み手が捨てられた
+	writable: Condvar,
+}
+
+impl Ring {
+	/// 空のリングを作る。
+	///
+	/// # 引数
+	/// - `capacity`: 溜める量の上限 (バイト)。0 は 1 として扱う
+	///
+	/// # 例
+	/// `let ring = Arc::new(Ring::new(PIPE_RING_CAPACITY));`
+	fn new(capacity: usize) -> Self {
+		let capacity = capacity.max(1);
+		Self {
+			capacity,
+			state: Mutex::new(RingState {
+				data: VecDeque::with_capacity(capacity),
+				end: None,
+				closed: false,
+			}),
+			readable: Condvar::new(),
+			writable: Condvar::new(),
+		}
+	}
+
+	/// 状態をロックする。毒されていても中身を使う (片方の panic で、もう片方を止め続けないため)。
+	///
+	/// # 例
+	/// `let state = ring.lock();`
+	fn lock(&self) -> MutexGuard<'_, RingState> {
+		self.state.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
+	/// 書き手の終わりを記録し、待っている読み手を起こす。
+	///
+	/// # 引数
+	/// - `end`: 終わり方
+	///
+	/// # 例
+	/// `ring.finish(RingEnd::Eof);`
+	fn finish(&self, end: RingEnd) {
+		self.lock().end = Some(end);
+		self.readable.notify_all();
+	}
+}
+
+/// 標準出力をリングへ読み込み続ける。読み込みのスレッドの本体。
+///
+/// - リングに空きがあるだけ読む (1 回は `PIPE_READ_BLOCK` まで)。空きが無ければ読み手が読むのを待つ
+/// - EOF・読み取りのエラーは `PipeReader` が今までどおり扱い (終了コードの確認、失敗の記録)、
+///   その後にリングへ終わりを記録する。読み手はリングの中身を読み切ってから終わりを受け取る
+/// - 読み手が捨てられたら読み込みをやめる。戻ると `reader` が捨てられ、EOF の前なら子が kill される
+///
+/// # 引数
+/// - `reader`: 子の標準出力
+/// - `ring`: 書き込み先
+///
+/// # 例
+/// `pump_stdout(reader, &ring);`
+fn pump_stdout(mut reader: PipeReader, ring: &Ring) {
+	let mut block = vec![0u8; PIPE_READ_BLOCK];
+	loop {
+		let room = {
+			let mut state = ring.lock();
+			loop {
+				if state.closed {
+					return;
+				}
+				let room = ring.capacity.saturating_sub(state.data.len());
+				if room > 0 {
+					break room;
+				}
+				state = ring
+					.writable
+					.wait(state)
+					.unwrap_or_else(PoisonError::into_inner);
+			}
+		};
+		let want = room.min(block.len());
+		match reader.read(&mut block[..want]) {
+			Ok(0) => {
+				ring.finish(RingEnd::Eof);
+				return;
+			}
+			Ok(count) => {
+				ring.lock().data.extend(&block[..count]);
+				ring.readable.notify_all();
+			}
+			Err(error) if error.kind() == ErrorKind::Interrupted => {}
+			Err(error) => {
+				ring.finish(RingEnd::Error(error.kind(), error.to_string()));
+				return;
+			}
+		}
+	}
+}
+
+/// リングから読む `Read`。ミキサー (と Songbird の入力の解析) が読む。
+///
+/// - 中身があればすぐ返す。空なら書き手が書くか終わるまで待つ (子の詰まりを待つのはこのときだけ)
+/// - 書き手の終わりは、中身を読み切った後に返す (EOF は 0、エラーは同じ種類と文言の `io::Error`)
+/// - 捨てると書き手を止める。書き手が終わる前なら取り消しの口で子のツリーを終わらせる
+///   (子の書き込みの待ちで止まっている書き手も、書き手が消えて読み取りが返る)
+struct RingReader {
+	ring: Arc<Ring>,
+	cancel: PipeCancel,
+}
+
+impl Read for RingReader {
+	/// リングから読む。空なら書き手を待つ。
+	///
+	/// # エラー
+	/// 書き手が標準出力の読み取りのエラーで終わったとき (中身を読み切った後)
+	fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+		if buf.is_empty() {
+			return Ok(0);
+		}
+		let mut state = self.ring.lock();
+		loop {
+			if !state.data.is_empty() {
+				let count = buf.len().min(state.data.len());
+				let (front, back) = state.data.as_slices();
+				let head = count.min(front.len());
+				buf[..head].copy_from_slice(&front[..head]);
+				buf[head..count].copy_from_slice(&back[..count - head]);
+				state.data.drain(..count);
+				drop(state);
+				self.ring.writable.notify_all();
+				return Ok(count);
+			}
+			match &state.end {
+				Some(RingEnd::Eof) => return Ok(0),
+				Some(RingEnd::Error(kind, message)) => {
+					return Err(IoError::new(*kind, message.clone()))
+				}
+				None => {}
+			}
+			state = self
+				.ring
+				.readable
+				.wait(state)
+				.unwrap_or_else(PoisonError::into_inner);
+		}
+	}
+}
+
+impl Drop for RingReader {
+	/// 書き手を止める。書き手が終わる前なら子のツリーを終わらせる。
+	///
+	/// - 書き手の終わり (EOF) の後は終わらせない。終了コードの確認 (`watch_exit`) を邪魔しないため
+	fn drop(&mut self) {
+		let unfinished = {
+			let mut state = self.ring.lock();
+			state.closed = true;
+			state.data.clear();
+			state.end.is_none()
+		};
+		self.ring.writable.notify_all();
+		if unfinished {
+			self.cancel.cancel();
+		}
+	}
+}
+
+/// 標準出力をリングへ読み込むスレッドを起動し、リングから読む口を返す。
+///
+/// - スレッドを起動できなければ警告を残し、失敗 (`ChunkError::Pipe`) を記録して、読むとエラーを返す口にする
+///   (起動に渡した `reader` は捨てられ、子は kill される)
+///
+/// # 引数
+/// - `reader`: 子の標準出力
+///
+/// # 戻り値
+/// リングから読む口
+///
+/// # 例
+/// `let source = spawn_ring(self.reader);`
+fn spawn_ring(reader: PipeReader) -> RingReader {
+	let ring = Arc::new(Ring::new(PIPE_RING_CAPACITY));
+	let failure = reader.failure.clone();
+	let consumer = RingReader {
+		ring: Arc::clone(&ring),
+		cancel: reader.cancel.clone(),
+	};
+	let writer = Arc::clone(&ring);
+	let spawned = std::thread::Builder::new()
+		.name(STDOUT_THREAD.to_owned())
+		.spawn(move || pump_stdout(reader, &writer));
+	if let Err(error) = spawned {
+		tracing::warn!(%error, "yt-dlp の標準出力を読み込むスレッドを起動できません");
+		let message = format!("標準出力を読み込むスレッドを起動できません: {error}");
+		failure.record(ChunkError::Pipe(message.clone()));
+		ring.finish(RingEnd::Error(ErrorKind::Other, message));
+	}
+	consumer
+}
+
 /// 子の実行ファイルのパスを、作業ディレクトリを変えても同じものを指す形にする。
 ///
 /// - 親のある相対パス (`worker/envs/.../python.exe`) は、Bot の作業ディレクトリを基準に絶対パスにする
@@ -528,14 +763,16 @@ impl PipeInput {
 
 	/// Songbird の入力にする。シークできない。
 	///
-	/// - 入力を捨てると子が kill される
+	/// - 標準出力を読み込むスレッドを起動し、入力はそのリングから読む (`spawn_ring`)
+	/// - 入力を捨てると子が終わる (標準出力の終わりの前なら子のツリーを終わらせる)
 	///
 	/// # 例
 	/// `let input: Input = pipe.into_input();`
 	pub fn into_input(self) -> Input {
+		let source = spawn_ring(self.reader);
 		let stream = AudioStream {
 			input: Box::new(ReadOnlySource::new(WatchedSource::new(
-				self.reader,
+				source,
 				self.activity,
 			))) as Box<dyn MediaSource>,
 		};

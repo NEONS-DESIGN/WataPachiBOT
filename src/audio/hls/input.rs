@@ -52,8 +52,8 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
-use reqwest::header::{CONTENT_RANGE, RANGE};
-use reqwest::{Client, StatusCode};
+use reqwest::header::CONTENT_RANGE;
+use reqwest::Client;
 use tokio::time::timeout;
 use url::Url;
 
@@ -64,8 +64,8 @@ use super::{
 	SegmentCipher,
 };
 use crate::audio::ranged::{
-	read_exact_body, ChunkConfig, ChunkError, ExpiryGate, RangeBackend, RangeRequest, RangeStream,
-	RangeTexts, UrlRefresher,
+	fetch_range_once, ChunkConfig, ChunkError, ExpiryGate, RangeBackend, RangeCheck, RangeRequest,
+	RangeStream, RangeTexts, UrlRefresher,
 };
 use crate::config::{Config, HlsSourceConfig};
 use crate::domain::{HlsCookie, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey};
@@ -564,46 +564,21 @@ impl HlsBackend {
 		if !self.hls.policy.allows(url) {
 			return Err(HlsError::HostNotAllowed.into());
 		}
-		let file_len = indexed.file_len();
-		let expected = end - start;
-		let request = self
-			.client
-			.get(url.clone())
-			.header(RANGE, format!("bytes={start}-{}", end - 1));
-		timeout(self.chunk.fetch_timeout, async {
-			let response = request.send().await.map_err(ChunkError::request)?;
-			if response.url() != url {
-				return Err(HlsError::HostNotAllowed.into());
-			}
-			let status = response.status();
-			if status == StatusCode::FORBIDDEN {
-				return Err(ChunkError::Forbidden);
-			}
-			if status != StatusCode::PARTIAL_CONTENT {
-				return Err(ChunkError::Status(status.as_u16()));
-			}
-			let (range_start, range_end, total) = response
-				.headers()
-				.get(CONTENT_RANGE)
-				.and_then(|value| value.to_str().ok())
-				.and_then(parse_content_range)
-				.ok_or_else(|| {
-					ChunkError::from(HlsError::UnexpectedShape("invalid Content-Range"))
-				})?;
-			if total != file_len {
-				return Err(ChunkError::SegmentLengthChanged {
-					segment,
-					old: file_len,
-					new: total,
-				});
-			}
-			if range_start != start || range_end.saturating_add(1) != end {
-				return Err(HlsError::UnexpectedShape("unexpected Content-Range").into());
-			}
-			read_exact_body(response, expected).await
-		})
+		let check = SegmentRange {
+			url,
+			segment,
+			start,
+			end,
+			file_len: indexed.file_len(),
+		};
+		fetch_range_once(
+			self.client.get(url.clone()),
+			start,
+			end,
+			self.chunk.fetch_timeout,
+			&check,
+		)
 		.await
-		.map_err(|_| ChunkError::Timeout)?
 	}
 
 	/// 仮想のファイルの範囲を、断片の番号とそのファイルの中の範囲に直す。
@@ -637,6 +612,50 @@ impl HlsBackend {
 			.checked_add(start - indexed.virtual_offset())?;
 		let file_end = file_start.checked_add(end - start)?;
 		Some((segment, file_start, file_end))
+	}
+}
+
+/// 断片のファイルの範囲の要求の、応答の確かめ方。`fetch_range_once` に渡す。
+///
+/// - 応答の URL が要求の URL と違えば (転送をたどる client で転送された) `HostNotAllowed`
+/// - 206 だけを受け付ける (200 は受けない)
+/// - `Content-Range` が無い・読めない (全長が `*` を含む) なら `UnexpectedShape`、
+///   全長が目録の断片の全長と違えば `SegmentLengthChanged`、開始・終了が要求と違えば `UnexpectedShape`
+struct SegmentRange<'a> {
+	url: &'a Url,
+	segment: usize,
+	start: u64,
+	end: u64,
+	file_len: u64,
+}
+
+impl RangeCheck for SegmentRange<'_> {
+	/// 応答の URL が要求の URL と同じことを確かめる。
+	fn check_origin(&self, response: &reqwest::Response) -> Result<(), ChunkError> {
+		if response.url() != self.url {
+			return Err(HlsError::HostNotAllowed.into());
+		}
+		Ok(())
+	}
+
+	/// 全長、開始・終了の順に `Content-Range` を確かめる。
+	fn check_content_range(&self, headers: &reqwest::header::HeaderMap) -> Result<(), ChunkError> {
+		let (range_start, range_end, total) = headers
+			.get(CONTENT_RANGE)
+			.and_then(|value| value.to_str().ok())
+			.and_then(parse_content_range)
+			.ok_or_else(|| ChunkError::from(HlsError::UnexpectedShape("invalid Content-Range")))?;
+		if total != self.file_len {
+			return Err(ChunkError::SegmentLengthChanged {
+				segment: self.segment,
+				old: self.file_len,
+				new: total,
+			});
+		}
+		if range_start != self.start || range_end.saturating_add(1) != self.end {
+			return Err(HlsError::UnexpectedShape("unexpected Content-Range").into());
+		}
+		Ok(())
 	}
 }
 

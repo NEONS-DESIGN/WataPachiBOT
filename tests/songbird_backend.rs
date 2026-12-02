@@ -40,14 +40,15 @@ use watapachi_bot::audio::backend::{AudioError, AudioEvent, DisconnectKind, Play
 use watapachi_bot::audio::chunked::{
 	ChunkConfig, ChunkError, ChunkFailure, UrlRefresher, EXPIRY_RECHECK_INTERVAL,
 };
+use watapachi_bot::audio::first_chunk::FirstChunks;
 use watapachi_bot::audio::hls::{Encryption, HlsRefreshConfig};
 use watapachi_bot::audio::limits::{VoiceLimits, OUTER_MARGIN};
 use watapachi_bot::audio::pipe::PipeSpec;
 use watapachi_bot::audio::songbird_backend::{
 	disconnect_is_left, disconnect_kind, effective_position, ended_event, is_left_channel,
 	moved_channel, must_deliver, session_from_call, settle_call_channel, track_start_ready,
-	CallChannel, CallOwners, CallPort, EventSink, InputCancel, InputFactory, SongbirdBackend,
-	TrackGate, MOVE_SETTLE,
+	BuiltInput, CallChannel, CallOwners, CallPort, EventSink, InputCancel, InputFactory,
+	SongbirdBackend, TrackGate, MOVE_SETTLE,
 };
 use watapachi_bot::config::{HlsSourceConfig, SoundCloudConfig, VoiceConfig};
 use watapachi_bot::domain::ChannelId;
@@ -1295,7 +1296,11 @@ fn keyed_request(key: TrackKey, url: String, use_pipe: bool) -> PlayRequest {
 
 /// 入力を作り、先頭の数バイトを読む (最初の取得を起こす)。
 async fn read_head(inputs: &InputFactory, request: &PlayRequest) -> Vec<u8> {
-	let built = inputs.build(request).unwrap();
+	read_built_head(inputs.build(request).unwrap()).await
+}
+
+/// 作った入力の先頭の数バイトを読む (最初の取得を起こす)。
+async fn read_built_head(built: BuiltInput) -> Vec<u8> {
 	let Input::Lazy(mut compose) = built.input else {
 		panic!("Lazy の入力であること");
 	};
@@ -1307,6 +1312,71 @@ async fn read_head(inputs: &InputFactory, request: &PlayRequest) -> Vec<u8> {
 	})
 	.await
 	.unwrap()
+}
+
+/// 接続の待ちの間に YouTube の曲の最初のチャンクを取り始めて預け、入力の最初の取得が要求の代わりにそれを使うこと。
+#[tokio::test(flavor = "multi_thread")]
+async fn warmed_first_chunk_is_used_by_input() {
+	let server = RangeServer::start(audio_data(1024)).await;
+	let inputs = factory("https://www.youtube.com/watch?v={id}");
+	let first_chunks = Arc::new(FirstChunks::default());
+	let stream = resolved(&server.url("/a"));
+	inputs.warm_up(&stream, &first_chunks);
+	assert_eq!(first_chunks.len(), 1, "預けていない");
+	// 温めが重なっても、取り始めた取得を捨てて取り直さない (下で要求が 1 回だけのことを確かめる)
+	inputs.warm_up(&stream, &first_chunks);
+	assert_eq!(first_chunks.len(), 1);
+	// 全長 (1024) が読み手の待つ取得の大きさより小さいため、範囲は全体
+	let fetched = wait_until_async(|| server.ranges() == vec![(0, 1023)]).await;
+	assert!(
+		fetched,
+		"最初のチャンクを取っていない: {:?}",
+		server.ranges()
+	);
+	let built = inputs
+		.build_warmed(&request(Some(stream), false), Some(&first_chunks))
+		.unwrap();
+	assert!(first_chunks.is_empty(), "預けを取り出していない");
+	let head = read_built_head(built).await;
+	assert_eq!(head, b"ID3");
+	assert_eq!(server.ranges(), vec![(0, 1023)], "同じ範囲を重ねて要求した");
+}
+
+/// `ChunkedRequest` で流さない曲と、まだ使えない URL の曲は、最初のチャンクを取らないこと。
+#[tokio::test]
+async fn warm_up_skips_tracks_not_streamed_by_chunks() {
+	let server = RangeServer::start(audio_data(1024)).await;
+	let inputs = factory("https://www.youtube.com/watch?v={id}");
+	let first_chunks = Arc::new(FirstChunks::default());
+	let direct = ResolvedStream {
+		key: TrackKey(server.url("/a.mp3")),
+		..resolved(&server.url("/a.mp3"))
+	};
+	let piped = ResolvedStream {
+		protocol: "m3u8_native".to_owned(),
+		..resolved(&server.url("/b"))
+	};
+	let not_yet = ResolvedStream {
+		available_at: Some(i64::MAX / 1000),
+		..resolved(&server.url("/c"))
+	};
+	for stream in [direct, piped, not_yet] {
+		inputs.warm_up(&stream, &first_chunks);
+	}
+	// 取るかどうかは呼び出しの中で決まり、取るときはその場で預ける
+	assert!(first_chunks.is_empty(), "取らない曲を預けた");
+}
+
+/// 条件が成り立つまで最大 3 秒待つ。
+async fn wait_until_async(mut condition: impl FnMut() -> bool) -> bool {
+	let began = std::time::Instant::now();
+	while began.elapsed() < Duration::from_secs(3) {
+		if condition() {
+			return true;
+		}
+		tokio::time::sleep(Duration::from_millis(20)).await;
+	}
+	condition()
 }
 
 /// 直リンクと添付の曲は LAN を断る Client で取得し、YouTube の曲は今の Client で取得すること。

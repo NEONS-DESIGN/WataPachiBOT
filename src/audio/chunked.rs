@@ -12,7 +12,10 @@
 //! - 再試行はこの入力の内部で完結させる。`AsyncAdapterSink::try_resume` には頼らない
 //!   (`seen_bytes` がシーク後に誤った位置になりうるため)
 //! - URL は `ArcSwap` に持つ。期限が近いとき、403 を受けたときは `UrlRefresher` で取り直す。
-//!   取り直しの上限は `refresh_timeout` (ワーカーの応答の上限に、全長を取る前の `available_at` の待ちの上限を足す)
+//!   取り直しの上限は `refresh_timeout` (ワーカーの応答の上限に、全長を取る前の `available_at` の待ちの上限を足す)。
+//!   期限が近いときの取り直しは先読みのときに別のタスクで行い、先読みは待たずに今の URL で取る
+//! - 接続の待ちの間に取り始めた最初のチャンク (`first_chunk::FirstChunk`) を渡されたら、最初の取得は
+//!   範囲が合えば要求の代わりにその結果を使う (`with_first_chunk`)
 //! - 解決結果の `available_at` (YouTube が URL を 403 で拒む期間の終わり) までは取得を始めない。
 //!   待つのは取得の前で、読み手と先読みのどちらが先でも同じ時刻まで待つ。上限は `available_wait_max`。
 //!   403 での取り直しで `available_at` が得られたら、次の取得の前に同じく待つ
@@ -21,7 +24,8 @@
 //! - 取り直しで全長が変わったらバイト位置が使えないため、入力を失敗させる。
 //!   206 の応答の `Content-Range` の開始・終了、分かれば全長が要求と違うときも同じく失敗させる
 //! - 再試行するのは一時的な失敗 (送信・受信の失敗、時間切れ、5xx、429) だけ。恒久的な 4xx、
-//!   全長の変化、取り直しの失敗はその場で入力を失敗させる (`ChunkError::is_transient`)
+//!   全長の変化、取り直しの失敗はその場で入力を失敗させる (`ChunkError::is_transient`)。
+//!   再試行の前の待ちは 0.5・1・2 秒…と延ばす (`retry_delay`)
 //! - 曲を止めたら `ChunkCancel` で取り消す。進行中の取得・`available_at` の待ち・取り直しを打ち切り、
 //!   同期で読んでいるミキサーをすぐに解放する。取り消しは失敗として記録しない
 //! - 読み取りの失敗は `ChunkFailure` に記録する。`AsyncAdapterStream` は読み取りのエラーを
@@ -45,25 +49,26 @@
 //! ```
 
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::Bytes;
-use reqwest::header::{HeaderMap, CONTENT_RANGE, RANGE};
-use reqwest::{Client, StatusCode};
+use reqwest::header::{HeaderMap, CONTENT_RANGE};
+use reqwest::Client;
 use tokio::time::{sleep, timeout};
 
+use crate::audio::first_chunk::FirstChunk;
 use crate::audio::ranged::{
-	header_map, parse_content_range, read_exact_body, ExpiryGate, RangeBackend, RangeRequest,
-	RangeStream, RangeTexts,
+	fetch_range_once, header_map, parse_content_range, ExpiryGate, RangeBackend, RangeCheck,
+	RangeRequest, RangeStream, RangeTexts,
 };
 use crate::db::now_secs;
 use crate::domain::{ResolveError, ResolvedStream, TrackKey};
 
 pub use crate::audio::ranged::{
-	ChunkCancel, ChunkConfig, ChunkError, ChunkFailure, InFlight, SourceError, UrlRefresher,
-	EXPIRY_RECHECK_INTERVAL,
+	retry_delay, ChunkCancel, ChunkConfig, ChunkError, ChunkFailure, InFlight, SourceError,
+	UrlRefresher, EXPIRY_RECHECK_INTERVAL, PREFETCH_RESTART_MAX,
 };
 
 /// チャンク単位で読むストリーム。`AsyncRead + AsyncSeek + AsyncMediaSource`。
@@ -160,6 +165,8 @@ pub struct ChunkedBackend {
 	ready_at_ms: AtomicI64,
 	/// 期限前の取り直しで得た、まだ使えない取得先
 	pending_source: ArcSwapOption<PendingSource>,
+	/// 接続の待ちの間に取り始めた、最初のチャンク。最初の取得が 1 回だけ使う
+	first_chunk: Mutex<Option<FirstChunk>>,
 }
 
 impl ChunkedBackend {
@@ -287,47 +294,132 @@ impl ChunkedBackend {
 		sleep(Duration::from_millis(wait_ms)).await;
 	}
 
-	/// 範囲を 1 回だけ要求する。
+	/// 範囲を今の URL へ 1 回だけ要求する (`fetch_file_range`)。
 	///
 	/// # 引数
 	/// - `start`: 開始バイト
 	/// - `end`: 終了バイト (終端を含まない)。`start < end` であること
 	///
-	/// - 206 だけを受け付ける。200 は範囲がファイル全体のときだけ受け付ける
-	/// - 206 では `Content-Range` の開始・終了が要求と同じで、全長が分かればそれが `filesize` と同じことを確かめる
-	///   (位置の違う範囲を返す配信元から、壊れた音を流さないため)
-	/// - 本文を読む前に `Content-Length` を確かめ、読む量も要求の範囲までに抑える
-	///
 	/// # エラー
-	/// `Forbidden`、`Status`、`Request`、`Timeout`、`Length`、`ContentRange`
+	/// `fetch_file_range` のエラー
 	///
 	/// # 例
 	/// `let data = self.fetch_range(0, 1024).await?;`
 	async fn fetch_range(&self, start: u64, end: u64) -> Result<Bytes, ChunkError> {
 		let source = self.source.load_full();
-		let request = self
-			.client
-			.get(&source.url)
-			.headers(source.headers.clone())
-			.header(RANGE, format!("bytes={start}-{}", end - 1));
-		let expected = end - start;
-		let whole_file = start == 0 && end == self.filesize;
-		timeout(self.config.fetch_timeout, async {
-			let response = request.send().await.map_err(ChunkError::request)?;
-			let status = response.status();
-			if status == StatusCode::FORBIDDEN {
-				return Err(ChunkError::Forbidden);
-			}
-			if status == StatusCode::PARTIAL_CONTENT {
-				check_content_range(response.headers(), start, end, self.filesize)?;
-			} else if !(status == StatusCode::OK && whole_file) {
-				return Err(ChunkError::Status(status.as_u16()));
-			}
-			read_exact_body(response, expected).await
-		})
+		fetch_file_range(
+			&self.client,
+			&source.url,
+			&source.headers,
+			FileRange {
+				start,
+				end,
+				filesize: self.filesize,
+			},
+			self.config.fetch_timeout,
+		)
 		.await
-		.map_err(|_| ChunkError::Timeout)?
 	}
+
+	/// 預けた最初のチャンクが範囲に合えば、その取得の結果を返す。取得中なら終わりを待つ。
+	///
+	/// - 使うのは開始が 0 で、終わりが預けた範囲と同じ取得だけ。合わなければ捨てる (取得も止まる)
+	/// - 1 回だけ使う (取り出した後は持たない)。結果が失敗なら、その失敗をこの試行の失敗として返す
+	///   (403 なら取り直し、一時的な失敗なら再試行の手順に乗る)
+	/// - 取得のタスクが結果を残さずに終わっていたら None (通常の取得に任せる)
+	///
+	/// # 引数
+	/// - `start`: 開始バイト
+	/// - `end`: 終了バイト (含まない)
+	///
+	/// # 戻り値
+	/// 預けた取得の結果。使える預けが無ければ None
+	///
+	/// # 例
+	/// `if let Some(result) = self.take_first_chunk(0, end).await { return result; }`
+	async fn take_first_chunk(&self, start: u64, end: u64) -> Option<Result<Bytes, ChunkError>> {
+		if start != 0 {
+			return None;
+		}
+		let first = {
+			let mut slot = self
+				.first_chunk
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner);
+			slot.take()
+		}?;
+		if first.end() != end {
+			tracing::debug!(key = %self.key.log_label(), "最初のチャンクの範囲が違うため、預けた取得を使いません");
+			return None;
+		}
+		let began = Instant::now();
+		let result = first.wait().await?;
+		tracing::info!(
+			key = %self.key.log_label(),
+			waited_ms = began.elapsed().as_millis(),
+			ok = result.is_ok(),
+			"接続の待ちの間に取り始めた最初のチャンクを使います"
+		);
+		Some(result)
+	}
+}
+
+/// 1 つの URL のファイルの範囲。`fetch_file_range` の応答の確かめに使う。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FileRange {
+	/// 開始バイト
+	pub start: u64,
+	/// 終了バイト (含まない)。`start < end` であること
+	pub end: u64,
+	/// 解決結果の全長
+	pub filesize: u64,
+}
+
+impl RangeCheck for FileRange {
+	/// 範囲がファイル全体のときだけ 200 を受け付ける。
+	fn accepts_full(&self) -> bool {
+		self.start == 0 && self.end == self.filesize
+	}
+
+	/// `Content-Range` の開始・終了が要求と同じで、全長が分かればそれが `filesize` と同じことを確かめる
+	/// (`check_content_range`)。
+	fn check_content_range(&self, headers: &HeaderMap) -> Result<(), ChunkError> {
+		check_content_range(headers, self.start, self.end, self.filesize)
+	}
+}
+
+/// 1 つの URL のファイルの範囲を Range 要求で 1 回だけ取る。チャンクの入力と、接続の待ちの間の最初のチャンクの取得が使う。
+///
+/// - 206 だけを受け付ける。200 は範囲がファイル全体のときだけ受け付ける
+/// - 206 では `Content-Range` の開始・終了が要求と同じで、全長が分かればそれが `filesize` と同じことを確かめる
+///   (位置の違う範囲を返す配信元から、壊れた音を流さないため)
+/// - 本文を読む前に `Content-Length` を確かめ、読む量も要求の範囲までに抑える
+/// - 送信から本文の読み終わりまでを `fetch_timeout` で打ち切る
+///
+/// # 引数
+/// - `client`: HTTP のクライアント
+/// - `url`: 取得先の URL (ログにもエラーにも出さない)
+/// - `headers`: 要求に付けるヘッダー
+/// - `range`: 範囲と全長
+/// - `fetch_timeout`: 1 回の要求の上限
+///
+/// # 戻り値
+/// 範囲のバイト列 (長さは `end - start`)
+///
+/// # エラー
+/// `Forbidden`、`Status`、`Request`、`Timeout`、`Length`、`ContentRange`
+///
+/// # 例
+/// `let data = fetch_file_range(&client, &url, &headers, FileRange { start: 0, end: 1024, filesize }, timeout).await?;`
+pub(crate) async fn fetch_file_range(
+	client: &Client,
+	url: &str,
+	headers: &HeaderMap,
+	range: FileRange,
+	fetch_timeout: Duration,
+) -> Result<Bytes, ChunkError> {
+	let request = client.get(url).headers(headers.clone());
+	fetch_range_once(request, range.start, range.end, fetch_timeout, &range).await
 }
 
 impl RangeBackend for ChunkedBackend {
@@ -426,12 +518,15 @@ impl RangeBackend for ChunkedBackend {
 		self.wait_until_available().await;
 	}
 
-	/// 範囲を 1 回だけ要求する (`fetch_range`)。
+	/// 範囲を 1 回だけ要求する (`fetch_range`)。預けた最初のチャンクが範囲に合えば、要求せずにその結果を使う。
 	///
 	/// # 例
 	/// `let data = backend.fetch_once(&(0, 1024)).await?;`
 	async fn fetch_once(&self, target: &Self::Target) -> Result<Bytes, ChunkError> {
 		let (start, end) = *target;
+		if let Some(result) = self.take_first_chunk(start, end).await {
+			return result;
+		}
 		self.fetch_range(start, end).await
 	}
 
@@ -518,6 +613,31 @@ impl RangeRequest<ChunkedBackend> {
 			expiry: ExpiryGate::new(),
 			ready_at_ms: AtomicI64::new(ready),
 			pending_source: ArcSwapOption::empty(),
+			first_chunk: Mutex::new(None),
 		})
+	}
+
+	/// 接続の待ちの間に取り始めた最初のチャンクを渡す。最初の取得 (開始 0) が、範囲が合えば要求の代わりに使う。
+	///
+	/// - None なら何もしない (通常の取得のまま)
+	/// - `FirstChunk::spawn` に渡した解決結果と設定は、この入力と同じものであること (範囲が合わなければ使わない)
+	///
+	/// # 引数
+	/// - `first`: 預けていた最初のチャンクの取得
+	///
+	/// # 戻り値
+	/// 渡した入力
+	///
+	/// # 例
+	/// `let request = ChunkedRequest::new(client, stream, resolver, config).with_first_chunk(first);`
+	pub fn with_first_chunk(self, first: Option<FirstChunk>) -> Self {
+		if first.is_some() {
+			*self
+				.backend()
+				.first_chunk
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner) = first;
+		}
+		self
 	}
 }

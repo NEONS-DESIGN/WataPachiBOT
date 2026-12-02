@@ -284,7 +284,7 @@ async fn refresh_with_changed_segment_count_fails_input() {
 	);
 }
 
-/// 目録の期限が今から margin 以内なら、先読みの前に一覧を取り直すこと。最初の読み取りは取り直しを待たずに今の URL で取ること。
+/// 目録の期限が今から margin 以内なら、先読みのときに一覧を取り直すこと。最初の読み取りは取り直しを待たずに今の URL で取ること。
 #[tokio::test]
 async fn refresh_before_expiry_margin() {
 	let (server, index) = fixture_index_expiring_in(Duration::from_secs(10)).await;
@@ -296,7 +296,9 @@ async fn refresh_before_expiry_margin() {
 		bytes[..],
 		expected_virtual_bytes(&server, &index)[..bytes.len()]
 	);
-	// 読み取りは先読みの結果を待つため、読み終えた時点で先読みの前の取り直しは済んでいる
+	// 取り直しは先読みが別のタスクで始め、先読みは待たない。終わるのを待ってから数える
+	let refreshed = wait_until(Duration::from_secs(3), || server.playlist_fetches() >= 1).await;
+	assert!(refreshed, "一覧を取り直していない");
 	assert_eq!(server.playlist_fetches(), 1);
 	assert_eq!(refresher.calls(), 1);
 	let requests = &server.requests()[mark..];
@@ -309,6 +311,28 @@ async fn refresh_before_expiry_margin() {
 		.position(|r| r.path == "/playlist.m3u8")
 		.unwrap();
 	assert!(playlist_at >= 1, "{requests:?}");
+}
+
+/// 先読みは期限前の一覧の取り直し (ワーカーの解決) を待たず、今の URL で取ること。
+#[tokio::test]
+async fn prefetch_does_not_wait_for_playlist_refresh() {
+	let refresh_delay = Duration::from_secs(3);
+	let (server, index) = fixture_index_expiring_in(Duration::from_secs(10)).await;
+	let refresher = server.slow_fresh_refresher(refresh_delay);
+	let began = Instant::now();
+	// 見出しの後の中身を、先読みの結果も含めて読む
+	let bytes =
+		read_some(request_with_refresher(&server, &index, refresher.clone()).into_stream()).await;
+	let elapsed = began.elapsed();
+	assert_eq!(
+		bytes[..],
+		expected_virtual_bytes(&server, &index)[..bytes.len()]
+	);
+	assert_eq!(refresher.calls(), 1, "先読みで取り直しを始めていない");
+	assert!(
+		elapsed < refresh_delay / 2,
+		"先読みが取り直しを待った: {elapsed:?}"
+	);
 }
 
 /// 期限の余裕の内側でも、まだ期限を過ぎていない URL なら、読み手が待つ取得は取り直し (ワーカーの解決) を待たないこと。
