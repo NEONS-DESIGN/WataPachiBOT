@@ -802,6 +802,22 @@ pub struct UiConfig {
 	/// 添付のメッセージへのリンクの雛形。`{guild}`、`{channel}`、`{message}` を置き換える。省略時は既定値
 	#[serde(default = "default_message_url")]
 	pub message_url: String,
+	/// 画像の付いたカードを送ってから、Discord が画像を取れたか確かめるまでの待ち (秒)。
+	/// 取れていなければ同じ内容で 1 回だけ編集し直し、取り直させる。0 なら確かめない。
+	/// 省略時は `DEFAULT_IMAGE_RECHECK_SECS`
+	#[serde(default = "default_image_recheck")]
+	pub image_recheck_secs: u64,
+}
+
+/// `ui.image_recheck_secs` の省略時の値 (秒)。
+/// - Discord は送信の応答の後に画像を取りに行き、普段は 3 秒以内に大きさが埋まる
+pub const DEFAULT_IMAGE_RECHECK_SECS: u64 = 5;
+/// `ui.image_recheck_secs` の上限 (秒)。
+pub const MAX_IMAGE_RECHECK_SECS: u64 = 60;
+
+/// serde の既定値。`DEFAULT_IMAGE_RECHECK_SECS` を返す。
+fn default_image_recheck() -> u64 {
+	DEFAULT_IMAGE_RECHECK_SECS
 }
 
 /// `[gateway]` Discord の Gateway の受信。
@@ -1149,6 +1165,11 @@ impl Config {
 				.all(|p| ui.message_url.contains(p)),
 			"ui.message_url",
 			"{guild}・{channel}・{message} をすべて含む URL の雛形",
+		)?;
+		check(
+			ui.image_recheck_secs <= MAX_IMAGE_RECHECK_SECS,
+			"ui.image_recheck_secs",
+			&format!("0 以上 {MAX_IMAGE_RECHECK_SECS} 以下"),
 		)?;
 
 		let d = &self.direct;

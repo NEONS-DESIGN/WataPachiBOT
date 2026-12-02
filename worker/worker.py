@@ -218,6 +218,10 @@ NICONICO_FORMAT = "bestaudio[format_id^=audio-aac]/bestaudio"
 PUBLIC_AVAILABILITY = "public"
 # 応答の hls_cookie に残す Cookie の名前。一覧と鍵の取得に要るのはこれだけで、他のログインの Cookie は渡さない
 NICONICO_HLS_COOKIE_NAME = "domand_bid"
+# ニコニコ動画のサムネイルとして選ぶ候補の id (yt-dlp の thumbnails の id)。前ほど優先する。
+# - ogp は使わない。投稿者が大きい画像を用意していない動画では、再生マークを焼き込んだ画像になる
+# - player は 960x540 で再生マークが無い。largeUrl 以降は小さく、古い動画には無いことがある
+NICONICO_THUMBNAIL_IDS = ("player", "largeUrl", "middleUrl", "url")
 # HLS の protocol 名。期限と大きさは Rust 側が一覧から決めるため、応答では None にする
 HLS_PROTOCOLS = ("m3u8", "m3u8_native")
 
@@ -877,6 +881,34 @@ def niconico_hls_cookie(cookies: object) -> str | None:
 	return None
 
 
+def niconico_thumbnail(info: dict[str, Any]) -> Any:
+	"""
+	ニコニコ動画の解決結果から、カードに出すサムネイルの URL を選ぶ。
+	- thumbnails のうち id が NICONICO_THUMBNAIL_IDS にあり、url が文字列のものを、その並びの順に探す
+	- 1 つも無ければ yt-dlp が選んだ thumbnail (ogp) をそのまま返す
+
+	Args:
+		info: yt-dlp の情報の辞書 (ニコニコ動画の 1 本)
+	Returns:
+		サムネイルの URL。候補が無ければ info の thumbnail (None や文字列以外もありうる)
+	Raises:
+		なし
+	Example:
+		niconico_thumbnail({"thumbnails": [{"id": "player", "url": "https://a.invalid/p"}]}) -> "https://a.invalid/p"
+	"""
+	thumbnails = info.get("thumbnails")
+	if isinstance(thumbnails, list):
+		by_id = {
+			item.get("id"): item.get("url")
+			for item in thumbnails
+			if isinstance(item, dict) and isinstance(item.get("url"), str) and item.get("url")
+		}
+		for thumbnail_id in NICONICO_THUMBNAIL_IDS:
+			if thumbnail_id in by_id:
+				return by_id[thumbnail_id]
+	return info.get("thumbnail")
+
+
 class SoundCloudStderrLogger(StderrLogger):
 	"""
 	SoundCloud の取得に使うロガー。標準エラーへ出す前に限定公開の鍵を伏せる。
@@ -1310,6 +1342,7 @@ class Worker:
 			(有料・会員限定は paid、センシティブは age_restricted、他は文言の分類)
 		- HLS の filesize と expires_at は None にする。hls_cookie には domand_bid だけを入れる (ほかの Cookie は応答に出さない)
 		- http_headers の Cookie は取り除く
+		- thumbnail は niconico_thumbnail で選び直す (再生マークの入った ogp を避ける)
 
 		Args:
 			url: 検査済みのニコニコ動画の動画の URL
@@ -1335,6 +1368,7 @@ class Worker:
 			raise NiconicoFailedError("niconico: playback cookie is missing", "internal")
 		result = stream_result(info, False, length_from_list=True)
 		result["hls_cookie"] = hls_cookie
+		result["thumbnail"] = niconico_thumbnail(info)
 		headers = result.get("http_headers")
 		if isinstance(headers, dict):
 			result["http_headers"] = {key: value for key, value in headers.items() if str(key).lower() != "cookie"}

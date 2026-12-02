@@ -7,6 +7,9 @@
 //! - 再試行は twilight-http に任せる。twilight-http の時間切れは HTTP の要求だけに掛かり、
 //!   レート制限の待ちと 429 の後の再送には掛からないため、送信 1 回の全体を `SEND_TIMEOUT` で打ち切る
 //! - 失敗は warn のログを残し、None / false を返す
+//! - 画像の付いた Embed を送ったり書き換えたりしたら、`ui.image_recheck_secs` の後にメッセージを読み、
+//!   Discord が画像を取れていなければ (幅と高さが 0)、同じ Embed で 1 回だけ編集し直す。
+//!   Discord は編集のたびに画像を取り直すため、一時的な取得の失敗で画像の無いカードが残るのを防ぐ
 
 use std::future::IntoFuture;
 use std::sync::Arc;
@@ -344,10 +347,15 @@ impl DiscordNotifier {
 			}
 		};
 		match model {
-			Ok(message) => Delivery::Done(Some(MessageRef {
-				channel,
-				message: message.id,
-			})),
+			Ok(message) => {
+				let sent = MessageRef {
+					channel,
+					message: message.id,
+				};
+				let [embed] = embeds;
+				self.watch_image(sent, embed);
+				Delivery::Done(Some(sent))
+			}
 			Err(error) => {
 				tracing::warn!(channel = channel.get(), %error, "送ったメッセージの応答を読めませんでした");
 				Delivery::Failed
@@ -385,7 +393,11 @@ impl DiscordNotifier {
 			return Delivery::Failed;
 		};
 		match result {
-			Ok(_) => Delivery::Done(None),
+			Ok(_) => {
+				let [embed] = embeds;
+				self.watch_image(target, embed);
+				Delivery::Done(None)
+			}
 			Err(error) => {
 				tracing::warn!(
 					channel = target.channel.get(),
@@ -397,6 +409,172 @@ impl DiscordNotifier {
 			}
 		}
 	}
+
+	/// 画像の付いた Embed を届けたメッセージについて、画像の取り直しの見張りを別のタスクで始める。
+	///
+	/// - 画像が無い Embed と、`ui.image_recheck_secs` が 0 のときは何もしない
+	/// - 待たずに戻る (送信の流れを止めない)
+	///
+	/// # 引数
+	/// - `target`: 届けたメッセージ
+	/// - `embed`: 届けた Embed
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// self.watch_image(sent, embed);
+	/// ```
+	fn watch_image(&self, target: MessageRef, embed: Embed) {
+		if embed.image.is_none() || self.ui.image_recheck_secs == 0 {
+			return;
+		}
+		let delay = Duration::from_secs(self.ui.image_recheck_secs);
+		tokio::spawn(recheck_image(Arc::clone(&self.http), target, embed, delay));
+	}
+}
+
+/// メッセージを読み直し、その Embed の一覧を返す。
+///
+/// - `SEND_TIMEOUT` で打ち切る。失敗は debug のログだけ残す
+///
+/// # 引数
+/// - `http`: Discord の HTTP クライアント
+/// - `target`: 読むメッセージ
+///
+/// # 戻り値
+/// メッセージの Embed の一覧。読めなければ None
+///
+/// # 呼び出し例
+/// ```ignore
+/// let Some(current) = fetch_embeds(&http, target).await else { return };
+/// ```
+async fn fetch_embeds(http: &Client, target: MessageRef) -> Option<Vec<Embed>> {
+	let fetched = within_send_timeout(async {
+		match http.message(target.channel, target.message).await {
+			Ok(response) => response.model().await.map_err(|error| error.to_string()),
+			Err(error) => Err(error.to_string()),
+		}
+	})
+	.await;
+	match fetched {
+		Some(Ok(message)) => Some(message.embeds),
+		Some(Err(error)) => {
+			tracing::debug!(
+				channel = target.channel.get(),
+				message = target.message.get(),
+				%error,
+				"画像を確かめるためにメッセージを読めませんでした"
+			);
+			None
+		}
+		None => {
+			tracing::debug!(
+				channel = target.channel.get(),
+				message = target.message.get(),
+				"画像を確かめるためのメッセージの読み込みが上限時間を過ぎました"
+			);
+			None
+		}
+	}
+}
+
+/// 送った Embed の画像を Discord が取れていなければ、同じ Embed で 1 回だけ編集し直す。
+///
+/// - `delay` 待ってからメッセージを読み、`needs_image_retry` が true なら編集し直す。
+///   編集の後にもう一度 `delay` 待って読み、取り直せたかをログに残す (それ以上はやり直さない)
+/// - メッセージが別の内容に書き換わっていたら (画像の URL が違う) 何もしない
+/// - 失敗 (削除済み、通信の失敗など) はログだけ残して終わる
+///
+/// # 引数
+/// - `http`: Discord の HTTP クライアント
+/// - `target`: 確かめるメッセージ
+/// - `embed`: 届けた Embed (編集し直すときにそのまま送る)
+/// - `delay`: 届けてから確かめるまでの待ち
+///
+/// # 呼び出し例
+/// ```ignore
+/// tokio::spawn(recheck_image(Arc::clone(&self.http), sent, embed, delay));
+/// ```
+async fn recheck_image(http: Arc<Client>, target: MessageRef, embed: Embed, delay: Duration) {
+	tokio::time::sleep(delay).await;
+	let Some(current) = fetch_embeds(&http, target).await else {
+		return;
+	};
+	if !needs_image_retry(&embed, &current) {
+		return;
+	}
+	tracing::info!(
+		channel = target.channel.get(),
+		message = target.message.get(),
+		"Discord がカードの画像を取れなかったため、編集し直して取り直させます"
+	);
+	let embeds = [embed];
+	let request = http
+		.update_message(target.channel, target.message)
+		.embeds(Some(&embeds));
+	match within_send_timeout(request).await {
+		Some(Ok(_)) => {}
+		Some(Err(error)) => {
+			tracing::warn!(
+				channel = target.channel.get(),
+				message = target.message.get(),
+				%error,
+				"画像を取り直すための編集ができませんでした"
+			);
+			return;
+		}
+		None => {
+			tracing::warn!(
+				channel = target.channel.get(),
+				message = target.message.get(),
+				"画像を取り直すための編集が上限時間を過ぎました"
+			);
+			return;
+		}
+	}
+	tokio::time::sleep(delay).await;
+	let Some(current) = fetch_embeds(&http, target).await else {
+		return;
+	};
+	let [embed] = embeds;
+	if needs_image_retry(&embed, &current) {
+		tracing::warn!(
+			channel = target.channel.get(),
+			message = target.message.get(),
+			"編集し直してもカードの画像を取れませんでした"
+		);
+	} else {
+		tracing::info!(
+			channel = target.channel.get(),
+			message = target.message.get(),
+			"カードの画像を取り直せました"
+		);
+	}
+}
+
+/// 届けた Embed の画像を、Discord が取れなかったか。
+///
+/// - 今のメッセージの最初の Embed の画像の URL が、届けた画像の URL と同じで、幅と高さがともに 0 (または無い) なら true
+/// - 届けた Embed に画像が無い、今のメッセージに Embed や画像が無い、URL が違う (別の内容に書き換わった) なら false
+///
+/// # 引数
+/// - `sent`: 届けた Embed
+/// - `current`: 今のメッセージの Embed の一覧
+///
+/// # 戻り値
+/// 同じ画像を取れていなければ true
+///
+/// # 呼び出し例
+/// ```ignore
+/// if needs_image_retry(&embed, &message.embeds) { /* 編集し直す */ }
+/// ```
+pub fn needs_image_retry(sent: &Embed, current: &[Embed]) -> bool {
+	let Some(sent_image) = &sent.image else {
+		return false;
+	};
+	let Some(image) = current.first().and_then(|embed| embed.image.as_ref()) else {
+		return false;
+	};
+	image.url == sent_image.url && image.width.unwrap_or(0) == 0 && image.height.unwrap_or(0) == 0
 }
 
 /// Discord の応答の状態が、中身を拒んだもの (簡易表示で送り直す価値がある) か。
@@ -497,6 +675,8 @@ impl Notifier for DiscordNotifier {
 mod tests {
 	use std::path::Path;
 
+	use twilight_model::channel::message::embed::EmbedImage;
+
 	use super::*;
 	use crate::config::Config;
 	use crate::lang::Lang;
@@ -528,6 +708,71 @@ mod tests {
 		assert!(std::ptr::eq(
 			notifier.messages_for(None, channel),
 			catalog.get(Lang::Ja)
+		));
+	}
+
+	/// 試験用の Embed。`image` があれば、その URL と大きさの画像を付ける。
+	fn embed_with(image: Option<(&str, Option<u64>, Option<u64>)>) -> Embed {
+		Embed {
+			author: None,
+			color: None,
+			description: None,
+			fields: Vec::new(),
+			flags: None,
+			footer: None,
+			image: image.map(|(url, width, height)| EmbedImage {
+				height,
+				proxy_url: None,
+				url: url.to_owned(),
+				width,
+				content_type: None,
+				placeholder: None,
+				placeholder_version: None,
+				flags: None,
+			}),
+			kind: "rich".to_owned(),
+			provider: None,
+			thumbnail: None,
+			timestamp: None,
+			title: Some("t".to_owned()),
+			url: None,
+			video: None,
+		}
+	}
+
+	/// 同じ画像の幅と高さが 0 (または無い) ときだけ取り直す。
+	#[test]
+	fn image_retry_only_when_same_image_failed() {
+		const URL: &str = "https://img.invalid/a.jpg";
+		let sent = embed_with(Some((URL, None, None)));
+		assert!(needs_image_retry(
+			&sent,
+			&[embed_with(Some((URL, Some(0), Some(0))))]
+		));
+		assert!(needs_image_retry(
+			&sent,
+			&[embed_with(Some((URL, None, None)))]
+		));
+		// 取れていれば取り直さない
+		assert!(!needs_image_retry(
+			&sent,
+			&[embed_with(Some((URL, Some(1280), Some(720))))]
+		));
+		// 別の内容に書き換わっていたら触らない
+		assert!(!needs_image_retry(
+			&sent,
+			&[embed_with(Some((
+				"https://img.invalid/b.jpg",
+				Some(0),
+				Some(0)
+			)))]
+		));
+		assert!(!needs_image_retry(&sent, &[embed_with(None)]));
+		assert!(!needs_image_retry(&sent, &[]));
+		// 画像を送っていなければ取り直さない
+		assert!(!needs_image_retry(
+			&embed_with(None),
+			&[embed_with(Some((URL, Some(0), Some(0))))]
 		));
 	}
 }

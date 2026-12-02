@@ -1672,6 +1672,33 @@ def test_niconico_response_hls_fields(monkeypatch, deno_on_path) -> None:
 	assert result["fallback"] is False
 
 
+NICONICO_OGP_URL = "https://goptim.video.nimg.jp/thumbnail/1280x720?s=blur"
+NICONICO_PLAYER_URL = "https://img.cdn.nimg.jp/s/nicovideo/thumbnails/9/9.original/a960x540l.webp?key=k"
+NICONICO_LARGE_URL = "https://nicovideo.cdn.nimg.jp/thumbnails/9/9.L"
+
+
+def test_niconico_thumbnail_prefers_player(monkeypatch, deno_on_path) -> None:
+	"""サムネイルは再生マークの入る ogp ではなく player を選ぶ。player が無ければ largeUrl、候補が無ければ ogp のまま"""
+	thumbnails = [
+		{"id": "url", "url": "https://nicovideo.cdn.nimg.jp/thumbnails/9/9"},
+		{"id": "largeUrl", "url": NICONICO_LARGE_URL},
+		{"id": "player", "url": NICONICO_PLAYER_URL},
+		{"id": "ogp", "url": NICONICO_OGP_URL},
+	]
+	info = {**NICONICO_INFO, "thumbnail": NICONICO_OGP_URL, "thumbnails": thumbnails}
+	import worker as worker_module
+
+	worker, _ = niconico_worker(monkeypatch, {NICONICO_VIDEO_URL: info})
+	assert worker.resolve(NICONICO_VIDEO_URL, None)["thumbnail"] == NICONICO_PLAYER_URL
+
+	without_player = [item for item in thumbnails if item["id"] != "player"]
+	assert worker_module.niconico_thumbnail({**info, "thumbnails": without_player}) == NICONICO_LARGE_URL
+	broken = [{"id": "player", "url": None}, "x", {"id": "ogp", "url": NICONICO_OGP_URL}]
+	assert worker_module.niconico_thumbnail({**info, "thumbnails": broken}) == NICONICO_OGP_URL
+	assert worker_module.niconico_thumbnail({"thumbnail": NICONICO_OGP_URL}) == NICONICO_OGP_URL
+	assert worker_module.niconico_thumbnail({}) is None
+
+
 def test_niconico_mylist_entries_keep_unavailable(monkeypatch, deno_on_path) -> None:
 	"""マイリストの一覧の要素は、有料や削除済みの動画も含めてすべて url を持って返る"""
 	entries = [

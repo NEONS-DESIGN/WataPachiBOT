@@ -114,6 +114,7 @@ user_avatar_url = "https://cdn.discordapp.com/avatars/{user}/{hash}.png"  # カ�
 member_avatar_url = "https://cdn.discordapp.com/guilds/{guild}/users/{user}/avatars/{hash}.png"
 default_avatar_url = "https://cdn.discordapp.com/embed/avatars/{index}.png"  # {index} は (ユーザー ID >> 22) % 6
 message_url = "https://discord.com/channels/{guild}/{channel}/{message}"  # 省略できる。添付の曲の元のメッセージへのリンク
+image_recheck_secs = 5  # 画像の付いたカードを送ってから、Discord が画像を取れたか確かめるまでの秒数。取れていなければ 1 回だけ編集し直して取り直させる。0 で確かめない。0〜60。省略時 5
 
 # 添付ファイルと音声ファイルの URL の再生。節ごと省略できる (省略時は下の値)
 [direct]
