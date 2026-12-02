@@ -431,6 +431,64 @@ fn invalid_key(text: &str) -> Option<String> {
 	}
 }
 
+/// 例の設定の 1 行だけ差し替えた設定が、誤りの項目名 `key` で拒否されること (None なら受理されること) を確かめる。
+fn assert_line_verdict(name: &str, value: &str, key: Option<&str>) {
+	assert_eq!(
+		invalid_key(&replace_line(name, value)).as_deref(),
+		key,
+		"{name} = {value}"
+	);
+}
+
+#[test]
+fn rejects_out_of_range_values() {
+	// (行の名前, 差し替える値の TOML 表記, 拒否されるときの項目名)
+	let rejected = [
+		("time", "\"24:00\"", "update.time"),
+		("time", "\"9:00\"", "update.time"),
+		("time", "\"12:60\"", "update.time"),
+		("time", "\"１２:００\"", "update.time"),
+		("time", "\"12:5\"", "update.time"),
+		("time", "\"1200\"", "update.time"),
+		("volume", "nan", "defaults.volume"),
+		("volume", "inf", "defaults.volume"),
+		("volume", "-0.01", "defaults.volume"),
+		("volume", "1.01", "defaults.volume"),
+		("queue_limit", "0", "defaults.queue_limit"),
+		("queue_limit", "10001", "defaults.queue_limit"),
+		("playlist_limit", "0", "defaults.playlist_limit"),
+		("playlist_limit", "5001", "defaults.playlist_limit"),
+		("actor_mailbox", "0", "limits.actor_mailbox"),
+		("unhealthy_checks", "0", "health.unhealthy_checks"),
+		("chunk_size_bytes", "0", "playback.chunk_size_bytes"),
+		("chunk_fetch_attempts", "0", "playback.chunk_fetch_attempts"),
+		("pipe_format", "\"\"", "playback.pipe_format"),
+		("prefix", "\"\"", "bot.prefix"),
+	];
+	for (name, value, key) in rejected {
+		assert_line_verdict(name, value, Some(key));
+	}
+	// 境界ちょうどの値と、空欄で無効にする update.time は受け付ける
+	let accepted = [
+		("time", "\"00:00\""),
+		("time", "\"23:59\""),
+		("time", "\"\""),
+		("volume", "0.0"),
+		("volume", "1.0"),
+		("queue_limit", "1"),
+		("queue_limit", "10000"),
+		("playlist_limit", "1"),
+		("playlist_limit", "5000"),
+		("actor_mailbox", "1"),
+		("unhealthy_checks", "1"),
+		("chunk_size_bytes", "1"),
+		("chunk_fetch_attempts", "1"),
+	];
+	for (name, value) in accepted {
+		assert_line_verdict(name, value, None);
+	}
+}
+
 #[test]
 fn durations_are_bounded() {
 	// 巨大な値は Instant + Duration があふれる前に拒否する
