@@ -213,10 +213,10 @@ def test_abandoned_thread_timeout_keeps_the_shared_deno(monkeypatch):
 
 		# 予備設定のスレッドが 2 秒かかる往復の途中で打ち切られる
 		runner = BoundedRunner("test-fallback")
-		request_budget.begin(0.8)
+		request_budget.begin(1.2)
 		try:
 			with pytest.raises(FallbackTimeoutError):
-				runner.run(lambda state: server.request(SLOW_DENO, env, "script", solve(2.0)), request_budget.remaining())
+				runner.run(lambda state: server.request(SLOW_DENO, env, "script", solve(2.0)), 0.8)
 		finally:
 			request_budget.end()
 

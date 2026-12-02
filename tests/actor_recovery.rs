@@ -306,7 +306,7 @@ async fn paused_resolve_waits_until_retry_at_without_counting() {
 		1,
 		"retry_at の前にやり直さない"
 	);
-	advance_until("1 曲目の再生", || started(&env.audio, &a)).await;
+	advance_until(&env, "1 曲目の再生", || started(&env.audio, &a)).await;
 	env.barrier().await;
 	assert_eq!(env.resolver.resolve_count(&a), retries + 2);
 	assert_eq!(env.count_notice("play.rate_limited"), 1);
@@ -1001,13 +1001,16 @@ async fn manual_rejoin_while_paused_resumes() {
 
 /// 時間を止めた試験で、条件が成り立つまで仮想時間を少しずつ進める。
 /// - やり直しの待ち (倍々で最大 `rate_limit_backoff_max_secs`) をまたぐため、1 秒ずつ進めて毎回譲る
-async fn advance_until(what: &str, mut cond: impl FnMut() -> bool) {
+/// - DB の書き込みは実時間の別スレッドで動くため、進める前に `env.barrier()` でアクターの処理の終わりを待つ
+/// - 呼び方: `advance_until(&env, "説明", || started(&env.audio, &track)).await;`
+async fn advance_until(env: &Env, what: &str, mut cond: impl FnMut() -> bool) {
 	const STEP: Duration = Duration::from_secs(1);
 	const ROUNDS: u32 = 3600;
 	for _ in 0..ROUNDS {
 		if cond() {
 			return;
 		}
+		env.barrier().await;
 		tokio::time::advance(STEP).await;
 		settle().await;
 	}
@@ -1035,7 +1038,7 @@ async fn dead_pool_stops_after_skip_streak_limit() {
 	let retries = env.config.worker.max_retries as usize;
 
 	env.play(PLAYLIST_URL);
-	advance_until("再生の停止の案内", || {
+	advance_until(&env, "再生の停止の案内", || {
 		env.has_notice("error.fetch_stopped")
 	})
 	.await;
@@ -1095,10 +1098,10 @@ async fn skip_streak_resets_when_a_track_ends() {
 	}
 
 	env.play(PLAYLIST_URL);
-	advance_until("間の曲の再生", || started(&env.audio, &playing)).await;
+	advance_until(&env, "間の曲の再生", || started(&env.audio, &playing)).await;
 	env.barrier().await;
 	end_track(&env, &playing).await;
-	advance_until("キューを使い切った退出", || {
+	advance_until(&env, "キューを使い切った退出", || {
 		disconnected(&env.audio)
 	})
 	.await;
@@ -1251,7 +1254,7 @@ async fn track_that_played_long_enough_resets_streak() {
 		}
 
 		env.play(PLAYLIST_URL);
-		advance_until("流す曲の再生", || started(&env.audio, &long)).await;
+		advance_until(&env, "流す曲の再生", || started(&env.audio, &long)).await;
 		env.barrier().await;
 		let before = starts(&env.audio);
 		fail_three_times(&env, &long, Duration::from_secs(played)).await;
@@ -1301,7 +1304,7 @@ async fn user_skip_resets_streak() {
 		}
 
 		env.play(PLAYLIST_URL);
-		advance_until("替える前の曲の再生", || {
+		advance_until(&env, "替える前の曲の再生", || {
 			started(&env.audio, &playing)
 		})
 		.await;
