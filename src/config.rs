@@ -633,7 +633,7 @@ pub struct PlaybackConfig {
 	/// 曲が `skip_streak_reset_secs` 秒流れる、曲が最後まで流れる、利用者が曲を替える (`?skip`・`?pnow`) と数え直す。
 	/// 再生が始まっただけでは数え直さない (取得の不調では始まった直後に失敗するため)
 	pub skip_streak_limit: u32,
-	/// 曲がこの秒数流れたら、`skip_streak_limit` の連続を数え直す。曲の開始 (`TrackStarted`) から数え、一時停止の間も含む。
+	/// 曲がこの秒数流れたら、`skip_streak_limit` の連続を数え直す。曲の開始 (`TrackStarted`) から数え、一時停止の間も含む。見るのは健全性の確認のたびなので、数え直しの粒度は `health.check_interval_secs`。
 	/// 省略時は `DEFAULT_SKIP_STREAK_RESET_SECS` (この項目より前に作った `config.toml` を読めるようにする)
 	#[serde(default = "default_skip_streak_reset")]
 	pub skip_streak_reset_secs: u64,

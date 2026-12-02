@@ -67,7 +67,7 @@ prefetch_tracks = 2
 slow_notice_secs = 20
 position_save_interval_secs = 5
 skip_streak_limit = 3         # 曲に固有でない理由 (取得の不調) の飛ばしがこの回数続いたら、再生を止めてキューを残す
-skip_streak_reset_secs = 30   # 曲がこの秒数流れたら、上の飛ばしの連続を数え直す (曲が最後まで流れたときと、?skip・?pnow でも数え直す)
+skip_streak_reset_secs = 30   # 曲がこの秒数流れたら、上の飛ばしの連続を数え直す (確認は health.check_interval_secs ごと。曲が最後まで流れたときと、?skip・?pnow でも数え直す)
 pipe_format = "bestaudio[acodec=opus]/bestaudio/best"  # PipeInput が yt-dlp の -f に渡す形式
 
 [health]
