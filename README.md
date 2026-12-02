@@ -289,6 +289,26 @@ sc start WataPachiBOT
 
 ---
 
+## 🧪 試験
+Bot 本体の試験は、[cargo-nextest](https://nexte.st/) と `cargo test` のどちらでも走らせられます。nextest は試験ごとに別のプロセスで並べて動かすため、早く終わります。
+
+```powershell
+# nextest の導入 (初回だけ)
+cargo install cargo-nextest --locked
+# Bot 本体 (nextest)
+cargo nextest run
+# Bot 本体 (cargo test)
+cargo test --all-targets
+# doc コメントの中の例 (nextest と --all-targets では走らない)
+cargo test --doc
+# ワーカー
+cd worker; uv run --frozen pytest
+```
+* nextest の設定は `.config/nextest.toml` にあります。15 秒を超えた試験は `SLOW` と表示し、2 分で打ち切ります。
+* CI では `cargo nextest run --profile ci` を使います。失敗した試験を 1 回だけやり直し、結果を `target\nextest\ci\junit.xml` に書き出します。
+
+---
+
 ## 🩺 トラブルシューティング
 | 症状 | 対処 |
 |---|---|
