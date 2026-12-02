@@ -8,8 +8,6 @@
 import functools
 import json
 import os
-import subprocess
-import sys
 import threading
 import types
 from pathlib import Path
@@ -19,7 +17,7 @@ import pytest
 
 import request_budget
 import speedups
-from conftest import FakeDirector, FakeRequest, install_fake_yt_dlp
+from conftest import FakeDirector, FakeRequest, WorkerProcess, install_fake_yt_dlp
 from protocol import (
 	COOKIE_FAILURE_INVALID, COOKIE_FAILURE_JS_CHALLENGE, ERROR_CODES, OPS, UnsupportedUrlError, classify_error,
 	cookie_failure, is_bot_check, is_drm_protected, is_soundcloud_url, mask_soundcloud_text, soundcloud_log_label,
@@ -28,76 +26,7 @@ from protocol import (
 from worker import DEFAULT_PLAYLIST_LIMIT, StderrLogger, first_mix_video_id, mix_playlist_id
 
 ROOT = Path(__file__).resolve().parent.parent
-STUB = Path(__file__).resolve().parent / "stub"
 PROTOCOL_JSON = ROOT.parent / "protocol" / "worker-protocol.json"
-
-
-class WorkerProcess:
-	"""子プロセスとして起動したワーカーへ要求を送る補助"""
-
-	def __init__(self, cachedir: Path, extra_args: list[str] | None = None) -> None:
-		"""Args: cachedir は --cachedir に渡すパス、extra_args は後ろに足す引数"""
-		self.call_log = cachedir / "extract_calls.log"
-		self.params_log = cachedir / "extract_params.log"
-		env = {
-			**os.environ, "PYTHONPATH": str(STUB), "PYTHONUTF8": "1",
-			"STUB_CALL_LOG": str(self.call_log), "STUB_PARAMS_LOG": str(self.params_log),
-		}
-		self.proc = subprocess.Popen(
-			[sys.executable, str(ROOT / "worker.py"), "--cachedir", str(cachedir), *(extra_args or [])],
-			stdin=subprocess.PIPE,
-			stdout=subprocess.PIPE,
-			stderr=subprocess.PIPE,
-			env=env,
-			cwd=ROOT,
-		)
-
-	def send_raw(self, data: bytes) -> dict:
-		"""
-		生のバイト列を 1 行送り、応答を 1 行読む。
-
-		Args:
-			data: 改行を含まない送信内容
-		Returns:
-			応答の辞書
-		Raises:
-			AssertionError: 応答が JSON でない場合
-		"""
-		assert self.proc.stdin is not None and self.proc.stdout is not None
-		self.proc.stdin.write(data + b"\n")
-		self.proc.stdin.flush()
-		line = self.proc.stdout.readline()
-		assert line.endswith(b"\n"), line
-		return json.loads(line.decode("utf-8"))
-
-	def calls(self) -> list[str]:
-		"""Returns: スタブの extract_info が受け取った URL の一覧"""
-		if not self.call_log.exists():
-			return []
-		return self.call_log.read_text(encoding="utf-8").splitlines()
-
-	def params(self) -> list[dict]:
-		"""Returns: スタブの extract_info の呼び出しごとの URL と process"""
-		if not self.params_log.exists():
-			return []
-		return [json.loads(line) for line in self.params_log.read_text(encoding="utf-8").splitlines()]
-
-	def call(self, request: dict) -> dict:
-		"""Args: request は要求の辞書。Returns: 応答の辞書"""
-		return self.send_raw(json.dumps(request, ensure_ascii=False).encode("utf-8"))
-
-
-@pytest.fixture
-def worker(tmp_path):
-	"""ワーカーを起動し、試験後に必ず終了させる"""
-	instance = WorkerProcess(tmp_path)
-	yield instance
-	if instance.proc.poll() is None:
-		instance.proc.kill()
-	instance.proc.wait(timeout=10)
-	for stream in (instance.proc.stdin, instance.proc.stdout, instance.proc.stderr):
-		if stream:
-			stream.close()
 
 
 def test_ping_returns_pid(worker):

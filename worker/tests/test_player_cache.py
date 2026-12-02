@@ -63,9 +63,13 @@ def test_file_vanishing_during_listing_does_not_raise(monkeypatch, tmp_path):
 	install_fake_yt_dlp(monkeypatch)
 	files = make_player_files(tmp_path, 3)
 
+	real_stat = pathlib.Path.stat
+
 	def vanished(self: pathlib.Path, *args: object, **kwargs: object) -> os.stat_result:
-		"""一覧の途中で他のワーカーに消されたものとして、stat を失敗させる"""
-		raise FileNotFoundError(str(self))
+		"""一覧の途中で他のワーカーに消されたものとして、プレイヤーのファイルの stat だけを失敗させる (glob 自体は通す)"""
+		if self.name.startswith("player,"):
+			raise FileNotFoundError(str(self))
+		return real_stat(self, *args, **kwargs)
 
 	monkeypatch.setattr(pathlib.Path, "stat", vanished)
 	assert player_cache.player_cache_files(make_ydl(tmp_path)) == []
