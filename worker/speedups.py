@@ -1,9 +1,10 @@
 """
 yt-dlp の高速化。yt-dlp の内部 API に依存するため、どれが失敗しても標準の動作のまま続ける。
-- apply: プロセス全体の差し替え (プレイヤーキャッシュ、Premium 判定の固定、プレイヤーの URL の記憶、STS の記憶、
+- apply: プロセス全体の差し替え (プレイヤーキャッシュ、Premium 判定の固定、プレイヤーの URL の補い、STS の記憶、
 	常駐 Deno の登録)。YoutubeDL の生成より前に呼ぶ
 - forget_player_url: 覚えたプレイヤーの URL を捨てる (版が原因かもしれない解決の失敗の後に呼ぶ)
 - refresh_player_url: 期限切れのまま使ったプレイヤーの URL を取り直す (応答の後と温めで、専用のスレッドから呼ぶ)
+- current_player_url: 今の解決で使うプレイヤーの URL を返す (起動時の準備で使う)
 - stream_options: 解決用の YoutubeDL に足すオプション (Cookie があるときだけ web_music と player_skip)
 - fallback_options: 解決の失敗後に 1 回だけ使う予備設定 (extractor_args を外し、Chrome の TLS 偽装を付ける)
 - warm_up: 起動時の準備 (Cookie の読み込み、接続の確立、古いプレイヤーキャッシュの掃除、常駐 Deno の準備、STS の準備)
@@ -19,6 +20,7 @@ MIT License, Copyright (c) 2026 NEONS-DESIGN
 	stream = YoutubeDL({**options, **stream_options(config, applied)})
 	applied.update(warm_up(stream, flat, config, applied, searcher))
 """
+import re
 import shutil
 import sys
 import threading
@@ -54,8 +56,16 @@ PLAYER_URL_TTL_SECONDS = 600.0
 # (応答の後の取り直しは要求が来てから行うため、長く使われなかったワーカーでは URL が古いまま残る。
 #  前の版は長く使えるが、古すぎる版で失敗して予備設定に回るのを避ける)
 PLAYER_URL_STALE_LIMIT_SECONDS = 24 * 60 * 60.0
-# プレイヤーの URL の記憶の鍵を作る extractor_args の名前 (URL を組み立てる設定)
-PLAYER_URL_KEY_ARGS = ("player_js_version", "player_js_variant")
+# iframe_api から読んだプレイヤーの URL の記憶の鍵 (版は設定によらないため 1 つだけ覚える)
+IFRAME_PLAYER_KEY = ("iframe_api",)
+# 今のプレイヤーの版を読む URL と、版 (16 進 8 桁) を取り出す正規表現 (yt-dlp が 2026-12 まで使っていたものと同じ)
+IFRAME_API_URL = "https://www.youtube.com/iframe_api"
+IFRAME_PLAYER_ID_PATTERN = re.compile(r"player\\?/([0-9a-fA-F]{8})\\?/")
+# iframe_api の版から作るプレイヤーの URL の道筋 (web の ytcfg の PLAYER_JS_URL と同じ形)。
+# クライアントごとの種類 (tv、tcl など) への置き換えは yt-dlp の _extract_player_url に任せる
+IFRAME_PLAYER_PATH = "player_ias.vflset/en_US/base.js"
+# yt-dlp の ytcfg でプレイヤーの URL を持つ鍵
+YTCFG_PLAYER_URL_KEY = "PLAYER_JS_URL"
 # yt-dlp の YouTube の extractor の名前 (get_info_extractor の鍵)
 YOUTUBE_IE_KEY = "Youtube"
 
@@ -310,12 +320,12 @@ class StsMemory:
 			self._values.clear()
 
 
-# プロセス全体で共有するプレイヤーの URL の記憶 (_memoize_player_url が使う)
+# プロセス全体で共有する、iframe_api から読んだプレイヤーの URL の記憶 (_supply_player_url が使う)
 PLAYER_URLS = PlayerUrlMemory(PLAYER_URL_TTL_SECONDS)
 # プロセス全体で共有する STS の記憶 (_memoize_signature_timestamp が使う)
 STS_VALUES = StsMemory()
-# 差し替える前の yt-dlp の _download_player_url。取り直しで、覚えた URL を通らずに取るために使う
-_original_download_player_url: Callable[..., Any] | None = None
+# 差し替える前の yt-dlp の _extract_player_url。覚えた URL から、クライアントに合うプレイヤーの URL を組み立てるのに使う
+_original_extract_player_url: Callable[..., Any] | None = None
 
 
 def forget_player_url() -> None:
@@ -329,73 +339,142 @@ def forget_player_url() -> None:
 	PLAYER_URLS.clear()
 
 
-def _memoize_player_url() -> bool:
+def _download_iframe_player_url(ie: Any, video_id: Any) -> str | None:
 	"""
-	yt-dlp の iframe_api からのプレイヤーの URL の取得を、PLAYER_URL_TTL_SECONDS 秒だけ覚える。
+	iframe_api から今のプレイヤーの版を読み、web の ytcfg と同じ形のプレイヤーの URL の道筋を返す。通信は 1 回。
+
+	Args:
+		ie: YouTube の extractor (通信に使う)
+		video_id: 動画 ID (yt-dlp の記録の表示に使う)。無ければ None
+	Returns:
+		"/s/player/<版>/player_ias.vflset/en_US/base.js" の形の道筋。取れなければ None
+	Raises:
+		なし (通信の失敗は yt-dlp が警告にし、None を返す)
+	Example:
+		_download_iframe_player_url(ie, "dQw4w9WgXcQ") -> "/s/player/32ecd6ef/player_ias.vflset/en_US/base.js"
+	"""
+	webpage = ie._download_webpage(IFRAME_API_URL, video_id, note="Downloading iframe API JS", fatal=False)
+	if not isinstance(webpage, str):
+		return None
+	match = IFRAME_PLAYER_ID_PATTERN.search(webpage)
+	if match is None:
+		return None
+	return f"/s/player/{match.group(1)}/{IFRAME_PLAYER_PATH}"
+
+
+def _remembered_iframe_player_url(ie: Any, video_id: Any) -> str | None:
+	"""
+	覚えた iframe_api のプレイヤーの URL を返す。無ければ取って覚える。期限切れの URL もそのまま返す (取り直しは応答の後)。
 	- 覚えるのは URL が得られたときだけ。None (取得の失敗) は覚えない
-	- 鍵は URL を組み立てる設定 (player_js_version、player_js_variant)。設定の違うインスタンスで取り違えない
-	- 設定を読めなければ覚えずに元の処理を呼ぶ
+
+	Args:
+		ie: YouTube の extractor
+		video_id: 動画 ID。無ければ None
+	Returns:
+		プレイヤーの URL の道筋。取れなければ None
+	Raises:
+		なし
+	Example:
+		_remembered_iframe_player_url(ie, "dQw4w9WgXcQ") -> "/s/player/32ecd6ef/player_ias.vflset/en_US/base.js"
+	"""
+	remembered, _stale = PLAYER_URLS.get(IFRAME_PLAYER_KEY)
+	if remembered is not None:
+		return remembered
+	url = _download_iframe_player_url(ie, video_id)
+	if url:
+		PLAYER_URLS.put(IFRAME_PLAYER_KEY, url)
+	return url
+
+
+def _supply_player_url() -> bool:
+	"""
+	yt-dlp がクライアントの ytcfg からプレイヤーの URL を得られないとき、iframe_api の版で補う。
+	- 解決用は player_skip で webpage と configs を省くため、ytcfg が空になる。yt-dlp は 2026-12 から
+		iframe_api での補いをやめたため、補わないと署名付きの形式がすべて飛ばされ、予備設定に回っていた
+	- 補うときは、iframe_api の版から web の ytcfg と同じ形の PLAYER_JS_URL を作って元の処理に渡す。
+		クライアントごとの種類の選び方 (tv、tcl など) と raw の扱いは yt-dlp に任せる
+	- iframe_api の版は PLAYER_URL_TTL_SECONDS 秒だけ覚え、解決のたびに取らない
+	- ytcfg に URL があれば (予備設定など) 何もしない
 
 	Returns:
 		差し替えたら True。差し替え先が無ければ False
 	Raises:
 		ImportError: yt-dlp の内部構成が変わった場合 (呼び出し側の _attempt が False にする)
 	Example:
-		_memoize_player_url() -> True
+		_supply_player_url() -> True
 	"""
 	from yt_dlp.extractor.youtube import YoutubeIE
 
-	global _original_download_player_url
-	original = getattr(YoutubeIE, "_download_player_url", None)
+	global _original_extract_player_url
+	original = getattr(YoutubeIE, "_extract_player_url", None)
 	if not callable(original):
 		return False
 
-	def _download_player_url(self: Any, video_id: Any, *args: Any, **kwargs: Any) -> Any:
+	def _extract_player_url(self: Any, *ytcfgs: Any, **kwargs: Any) -> Any:
 		"""
-		覚えた URL を返し、無ければ元の処理で取って覚える。期限切れの URL もそのまま返す (取り直しは応答の後)。
+		ytcfg からプレイヤーの URL を取り、無ければ iframe_api の版で補う。
 
 		Args:
-			video_id: 動画 ID (元の処理へ渡す)
-			args: yt-dlp が渡す位置引数 (fatal など)
-			kwargs: yt-dlp が渡すキーワード引数
+			ytcfgs: yt-dlp が渡す ytcfg
+			kwargs: yt-dlp が渡すキーワード引数 (raw、client、video_id など。そのまま元の処理へ渡す)
 		Returns:
-			プレイヤーの URL。取れなければ None
+			プレイヤーの URL (raw なら道筋)。補えなければ None
 		Example:
-			YoutubeIE._download_player_url(ie, "dQw4w9WgXcQ") -> "https://www.youtube.com/s/player/abc/..."
+			YoutubeIE._extract_player_url(ie, {}, {}, client="web_music", video_id="dQw4w9WgXcQ") -> "https://www.youtube.com/s/player/..."
 		"""
-		key = _player_url_key(self)
-		if key is None:  # 設定を読めない yt-dlp では覚えない (元の動作のまま)
-			return original(self, video_id, *args, **kwargs)
-		remembered, _stale = PLAYER_URLS.get(key)
-		if remembered is not None:
-			return remembered
-		url = original(self, video_id, *args, **kwargs)
-		if isinstance(url, str) and url:
-			PLAYER_URLS.put(key, url)
-		return url
+		url = original(self, *ytcfgs, **kwargs)
+		if url:
+			return url
+		supplied = _remembered_iframe_player_url(self, kwargs.get("video_id"))
+		if not supplied:
+			return url
+		return original(self, {YTCFG_PLAYER_URL_KEY: supplied}, **kwargs)
 
-	YoutubeIE._download_player_url = _download_player_url
-	_original_download_player_url = original
+	YoutubeIE._extract_player_url = _extract_player_url
+	_original_extract_player_url = original
 	return True
 
 
-def _player_url_key(ie: Any) -> tuple[str, ...] | None:
+def _player_url_from(ie: Any, path: str) -> Any:
 	"""
-	プレイヤーの URL の記憶の鍵 (URL を組み立てる設定) を返す。
+	iframe_api の道筋から、yt-dlp が解決で使うプレイヤーの URL を組み立てる。通信しない (種類の強制の設定によっては STS を求める)。
 
 	Args:
 		ie: YouTube の extractor
+		path: _download_iframe_player_url の道筋
 	Returns:
-		PLAYER_URL_KEY_ARGS の値の組。設定を読めなければ None
+		プレイヤーの URL
 	Raises:
-		なし
+		Exception: yt-dlp の内部 API の失敗
 	Example:
-		_player_url_key(ydl.get_info_extractor("Youtube")) -> ("", "")
+		_player_url_from(ie, "/s/player/32ecd6ef/player_ias.vflset/en_US/base.js") -> "https://www.youtube.com/s/player/32ecd6ef/tv-player-ias.vflset/tv-player-ias.js"
 	"""
-	try:
-		return tuple(str(ie._configuration_arg(name, [""])[0]) for name in PLAYER_URL_KEY_ARGS)
-	except Exception:  # 設定を読めない yt-dlp では覚えない
+	if _original_extract_player_url is None:
 		return None
+	return _original_extract_player_url(ie, {YTCFG_PLAYER_URL_KEY: path})
+
+
+def current_player_url(ie: Any) -> str | None:
+	"""
+	今の解決で使うプレイヤーの URL を返す (iframe_api の版。覚えた値があればそれを使う)。
+	- 解決と同じインスタンスの extractor を使うため、種類を選ぶ設定 (player_js_variant など) も解決と同じになる
+
+	Args:
+		ie: 解決用の YoutubeDL の YouTube の extractor (初期化済み)
+	Returns:
+		プレイヤーの URL。差し替えが無い、取れなければ None
+	Raises:
+		Exception: yt-dlp の内部 API の失敗 (呼び出し側で記録する)
+	Example:
+		speedups.current_player_url(ydl.get_info_extractor("Youtube")) -> "https://www.youtube.com/s/player/<版>/..."
+	"""
+	if _original_extract_player_url is None:
+		return None
+	path = _remembered_iframe_player_url(ie, None)
+	if not path:
+		return None
+	url = _player_url_from(ie, path)
+	return url if isinstance(url, str) and url else None
 
 
 def player_url_refresh_due() -> bool:
@@ -412,36 +491,29 @@ def player_url_refresh_due() -> bool:
 	return PLAYER_URLS.refresh_due()
 
 
-def player_url_refresh_needed(ydl: Any, include_missing: bool = False) -> bool:
+def player_url_refresh_needed(include_missing: bool = False) -> bool:
 	"""
-	ydl の設定のプレイヤーの URL を取り直すべきか (期限切れ、または覚えていない) を返す。通信しない。
+	プレイヤーの URL を取り直すべきか (期限切れ、または覚えていない) を返す。通信しない。
 
 	Args:
-		ydl: 解決用の YoutubeDL (YouTube の extractor の設定を読むだけ。作ったスレッドで呼ぶ)
 		include_missing: True なら、覚えていないときも取り直すべきとする (温め)
 	Returns:
-		取り直すべきなら True。差し替えが無い、設定を読めない場合は False
+		取り直すべきなら True。差し替えが無い場合は False
 	Raises:
 		なし
 	Example:
-		speedups.player_url_refresh_needed(worker.stream, include_missing=True) -> False
+		speedups.player_url_refresh_needed(include_missing=True) -> False
 	"""
-	if _original_download_player_url is None:
+	if _original_extract_player_url is None:
 		return False
-	try:
-		key = _player_url_key(ydl.get_info_extractor(YOUTUBE_IE_KEY))
-	except Exception:  # 設定を読めなければ取り直さない (解決の中で yt-dlp が取る)
-		return False
-	if key is None:
-		return False
-	remembered, stale = PLAYER_URLS.get(key)
+	remembered, stale = PLAYER_URLS.get(IFRAME_PLAYER_KEY)
 	return stale or (remembered is None and include_missing)
 
 
 def refresh_player_url(ydl: Any, include_missing: bool = False, with_sts: bool = True) -> str:
 	"""
-	ydl の設定のプレイヤーの URL が期限切れなら iframe_api から取り直して覚える。版が替わっていれば STS も求めておく。
-	- 取り直しは覚えた URL を通らない (差し替える前の yt-dlp の処理を呼ぶ)。通信は iframe_api の 1 回
+	プレイヤーの URL が期限切れなら iframe_api から取り直して覚える。版が替わっていれば STS も求めておく。
+	- 通信は iframe_api の 1 回
 	- 版が替わったときの STS は、ディスクに覚えていなければプレイヤーの JS の取得 (通信 1 回) で求める。
 		with_sts が False なら求めず、次の解決に任せる
 	- 失敗しても覚えた URL はそのまま残す (次の解決はその URL を使い、印も残る)
@@ -455,32 +527,30 @@ def refresh_player_url(ydl: Any, include_missing: bool = False, with_sts: bool =
 	Returns:
 		"fresh" (取り直す必要が無い)、"kept" (取り直したが版は同じ)、"changed" (新しい版、または覚えていなかった)、
 		"failed" (取れなかった)、
-		"unsupported" (差し替えが無い、または設定を読めない)
+		"unsupported" (差し替えが無い)
 	Raises:
 		なし (失敗は標準エラーへ記録する)
 	Example:
 		speedups.refresh_player_url(worker.stream) -> "kept"
 	"""
-	original = _original_download_player_url
-	if original is None:
+	if _original_extract_player_url is None:
 		return "unsupported"
 	try:
-		ie = ydl.get_info_extractor(YOUTUBE_IE_KEY)
-		key = _player_url_key(ie)
-		if key is None:
-			return "unsupported"
-		before, stale = PLAYER_URLS.get(key)
+		before, stale = PLAYER_URLS.get(IFRAME_PLAYER_KEY)
 		if not stale and (before is not None or not include_missing):
 			return "fresh"
-		url = original(ie, None)
-		if not isinstance(url, str) or not url:
+		ie = ydl.get_info_extractor(YOUTUBE_IE_KEY)
+		path = _download_iframe_player_url(ie, None)
+		if not path:
 			log("player_url_refresh: not found")
 			return "failed"
-		PLAYER_URLS.put(key, url)
-		if url == before:
+		PLAYER_URLS.put(IFRAME_PLAYER_KEY, path)
+		if path == before:
 			return "kept"
 		if with_sts:
-			ie._extract_signature_timestamp(None, url, None, fatal=False)
+			player_url = _player_url_from(ie, path)
+			if isinstance(player_url, str) and player_url:
+				ie._extract_signature_timestamp(None, player_url, None, fatal=False)
 		return "changed"
 	except Exception as error:  # 取り直せなくても、覚えた URL で解決を続ける
 		log(f"player_url_refresh: {type(error).__name__}: {error}")
@@ -620,7 +690,7 @@ def apply(config: SpeedupConfig) -> dict[str, bool]:
 	return {
 		"player_cache": _attempt("player_cache", _enable_player_cache),
 		"premium_pin": _attempt("premium_pin", lambda: _pin_premium_status(config.premium)),
-		"player_url_memory": _attempt("player_url_memory", _memoize_player_url),
+		"player_url_memory": _attempt("player_url_memory", _supply_player_url),
 		"sts_memory": _attempt("sts_memory", _memoize_signature_timestamp),
 		"resident_jsc": _attempt("resident_jsc", _register_resident_jsc),
 	}
@@ -791,7 +861,7 @@ def _warm_up_resident_jsc(ydl: Any, applied: dict[str, bool]) -> bool:
 		return False
 	import resident_jsc
 
-	return resident_jsc.warm_up(ydl, RESIDENT_WARMUP_TIMEOUT_SECONDS)
+	return resident_jsc.warm_up(ydl, RESIDENT_WARMUP_TIMEOUT_SECONDS, current_player_url)
 
 
 def _warm_up_signature_timestamp(ydl: Any, applied: dict[str, bool]) -> bool:
@@ -815,8 +885,8 @@ def _warm_up_signature_timestamp(ydl: Any, applied: dict[str, bool]) -> bool:
 		return False
 	ie = ydl.get_info_extractor(YOUTUBE_IE_KEY)
 	ie.initialize()
-	player_url = ie._download_player_url(None)
-	if not isinstance(player_url, str) or not player_url:
+	player_url = current_player_url(ie)
+	if player_url is None:
 		return False
 	return _valid_sts(ie._extract_signature_timestamp(None, player_url, None, fatal=False))
 

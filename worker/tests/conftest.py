@@ -151,10 +151,31 @@ def install_fake_yt_dlp(monkeypatch: pytest.MonkeyPatch, *, internals: bool = Tr
 			"""Returns: extractor_args の代わりに、属性 args の値 (無ければ default)"""
 			return getattr(self, "args", {}).get(key, default)
 
-		def _download_player_url(self, video_id: str, fatal: bool = False) -> str | None:
-			"""Returns: 属性 player_url の値 (既定は固定の URL)。呼ぶたびに downloads を 1 つ増やす"""
+		def _download_webpage(self, url: str, video_id: Any, note: Any = None, fatal: bool = True) -> str | None:
+			"""
+			iframe_api の取得の代用。呼ぶたびに downloads を 1 つ増やし、要求した URL を urls に入れる。
+			Returns: 属性 iframe_api の値 (既定は版 abcd1234 を含む実物と同じ形の JS)。None なら取得の失敗
+			"""
 			self.downloads = getattr(self, "downloads", 0) + 1
-			return getattr(self, "player_url", "https://www.youtube.com/s/player/abcd1234/base.js")
+			self.urls = [*getattr(self, "urls", []), url]
+			return getattr(self, "iframe_api", "var scriptUrl = 'https:\\/\\/www.youtube.com\\/s\\/player\\/abcd1234\\/www-widgetapi.vflset\\/www-widgetapi.js';")
+
+		def _extract_player_url(
+			self, *ytcfgs: Any, raw: bool = False, client: Any = None, video_id: Any = None,
+		) -> str | None:
+			"""
+			ytcfg の PLAYER_JS_URL からプレイヤーの URL を組み立てる代用。実物と同じく、種類を tv に置き換える。
+			呼ぶたびに extracts に (client, video_id) を入れる。
+			Returns: raw なら PLAYER_JS_URL そのもの、それ以外は https://www.youtube.com を付けて種類を置き換えた URL。
+				どの ytcfg にも無ければ None
+			"""
+			self.extracts = [*getattr(self, "extracts", []), (client, video_id)]
+			path = next((ytcfg.get("PLAYER_JS_URL") for ytcfg in ytcfgs if ytcfg.get("PLAYER_JS_URL")), None)
+			if not path:
+				return None
+			if raw:
+				return path
+			return "https://www.youtube.com" + path.replace("player_ias.vflset/en_US/base.js", "tv-player-ias.vflset/tv-player-ias.js")
 
 	class EJSBaseJCP:
 		"""EJSBaseJCP の代用"""

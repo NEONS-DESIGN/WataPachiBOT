@@ -787,7 +787,7 @@ def install_player_refresh(
 		return state
 
 	monkeypatch.setattr(speedups, "refresh_player_url", refresh)
-	monkeypatch.setattr(speedups, "player_url_refresh_needed", lambda ydl, include_missing=False: needed)
+	monkeypatch.setattr(speedups, "player_url_refresh_needed", lambda include_missing=False: needed)
 	return refreshed
 
 

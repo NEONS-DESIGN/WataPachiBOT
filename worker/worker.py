@@ -1614,7 +1614,7 @@ class Worker:
 		if not self._refresh_gate.try_begin():
 			return False
 		# iframe_api とプレイヤーの JS は Cookie によらないため外す (このスレッドで Firefox の Cookie を読み込まない)。
-		# URL の記憶の鍵 (player_js_version、player_js_variant) は解決用と同じになる
+		# プレイヤーの種類を選ぶ設定 (player_js_variant など) は解決用と同じになる
 		base = {key: value for key, value in self._stream_base.items() if key not in COOKIE_OPTION_KEYS}
 
 		def refresh(cache: dict[str | None, Any]) -> None:
@@ -1687,7 +1687,7 @@ class Worker:
 			reset_connections(self._main_instances())
 		player = "fresh"
 		used = 0
-		if speedups.player_url_refresh_needed(self.stream, include_missing=True):
+		if speedups.player_url_refresh_needed(include_missing=True):
 			if self._start_player_refresh(include_missing=True, with_sts=False):
 				player = "refreshing"
 				used = WARM_PLAYER_REFRESH_REQUESTS

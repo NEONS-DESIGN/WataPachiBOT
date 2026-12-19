@@ -22,7 +22,7 @@ MIT License, Copyright (c) 2026 NEONS-DESIGN
 
 呼び出し例:
 	import resident_jsc  # 登録
-	resident_jsc.warm_up(ydl, 10)
+	resident_jsc.warm_up(ydl, 10, speedups.current_player_url)
 	resident_jsc.shutdown()
 """
 import collections
@@ -103,6 +103,24 @@ BROKEN_PLAYER_MEMORY_SIZE = 16
 BROKEN_PLAYER_TTL_SECONDS = 1800.0
 # 標準のプロバイダの _real_bulk_solve を差し替えた印 (同じクラスを二重に包まないため)
 BROKEN_PLAYER_GATE_MARK = "_watapachi_broken_player_gate"
+# 解読スクリプトの lib と core の間に置く JS。yt-dlp の標準のプロバイダ (ejs.py) と同じ形にする
+# - yt-dlp-ejs 0.9.0 から core が require("meriyah") などで lib の中身を読む。Deno には require が無いため、lib から返す
+# - それより前の core は lib の中身をグローバルの名前で参照するため、グローバルにも置く
+SOLVER_LIB_BRIDGE = """
+Object.assign(globalThis, lib?.lib ?? lib);
+function require(name) {
+	const result = (lib?.lib ?? lib)[name];
+	if (!result) {
+		throw new Error(`Missing library: ${name}`);
+	}
+	return result;
+}
+"""
+# core の後に置く JS。jsc をグローバルの関数として置く
+# (0.9.0 から core はモジュールの形で default に関数を持つ。それより前は jsc そのものが関数)
+SOLVER_EXPORT = """
+globalThis.jsc = typeof jsc === "function" ? jsc : jsc?.default;
+"""
 # 解けなかったプレイヤーを覚えたときに標準エラーへ出す記録 (後ろに URL とエラーを付ける)
 BROKEN_PLAYER_LOG = "[resident_jsc] broken player remembered"
 # 覚えたプレイヤーの要求に返すエラーの説明 (後ろに URL を付ける)
@@ -729,7 +747,7 @@ class ResidentDenoJCP(DenoJCP):
 		"""
 		command = [self.runtime_info.path, "run", *DENO_OPTIONS, str(SERVER_SCRIPT)]
 		# core の jsc を明示的にグローバルへ置く (宣言が var でなくなっても init で参照できるように)
-		script = f"{self._lib_script.code}\nObject.assign(globalThis, lib);\n{self._core_script.code}\nglobalThis.jsc = jsc;\n"
+		script = f"{self._lib_script.code}\n{SOLVER_LIB_BRIDGE}\n{self._core_script.code}\n{SOLVER_EXPORT}"
 		# 標準エラーをエラーの説明に添えるため、色付けの制御文字を出させない
 		env = {**self._get_env_options(), "NO_COLOR": "1"}
 		return _server.request(command, env, script, message, new_player=new_player, timeout=timeout)
@@ -873,28 +891,29 @@ def _latest_cached_player_url(ydl: Any) -> str | None:
 	return urllib.parse.unquote(files[0].stem.replace(",", "%"))[len(PLAYER_CACHE_KEY_PREFIX):]
 
 
-def _current_player_url(ie: Any) -> str | None:
+def _current_player_url(ie: Any, find: Callable[[Any], str | None]) -> str | None:
 	"""
-	今の解決で使うプレイヤーの URL を yt-dlp に求める (iframe_api の取得。speedups が覚えた値があればそれを返す)。
-	- 解決と同じインスタンスの extractor を使うため、URL を組み立てる設定 (player_js_variant など) も解決と同じになる
+	今の解決で使うプレイヤーの URL を find に求める。例外は記録して None にする。
+	- 解決と同じインスタンスの extractor を渡すため、種類を選ぶ設定 (player_js_variant など) も解決と同じになる
 	- 取れなければ None (呼び出し側はキャッシュの最新の版を使う)
 
 	Args:
 		ie: 解決用の YoutubeDL の YouTube の extractor (初期化済み)
+		find: extractor からプレイヤーの URL を求める関数 (speedups.current_player_url)
 	Returns:
 		プレイヤーの URL。取れなければ None
 	Example:
-		_current_player_url(ydl.get_info_extractor("Youtube")) -> "https://www.youtube.com/s/player/<版>/..."
+		_current_player_url(ydl.get_info_extractor("Youtube"), speedups.current_player_url) -> "https://www.youtube.com/s/player/<版>/..."
 	"""
 	try:
-		url = ie._download_player_url(None)
+		url = find(ie)
 	except Exception as error:  # 取れなければキャッシュの最新の版で温めるだけ
 		print(f"[resident_jsc] warm_up: player url: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
 		return None
 	return url if isinstance(url, str) and url else None
 
 
-def warm_up(ydl: Any, timeout: float) -> bool:
+def warm_up(ydl: Any, timeout: float, find_player_url: Callable[[Any], str | None]) -> bool:
 	"""
 	常駐 Deno を起動し、今の解決で使うプレイヤーを読み込ませる (最初の解読の待ちを無くす)。
 	- 読み込む版は、yt-dlp が解決で使う版 (_current_player_url) を優先し、取れなければキャッシュの最新の版にする。
@@ -906,12 +925,14 @@ def warm_up(ydl: Any, timeout: float) -> bool:
 	Args:
 		ydl: 解決用の YoutubeDL
 		timeout: 各往復の上限秒数
+		find_player_url: extractor から今のプレイヤーの URL を求める関数 (speedups.current_player_url。
+			speedups から渡し、このモジュールは speedups を読み込まない)
 	Returns:
 		準備できたら True。プロバイダやプレイヤーが無い、失敗した場合は False
 	Raises:
 		なし (失敗は標準エラーへ記録する)
 	Example:
-		warm_up(ydl, 10) -> True
+		warm_up(ydl, 10, speedups.current_player_url) -> True
 	"""
 	try:
 		ie = ydl.get_info_extractor("Youtube")
@@ -920,7 +941,7 @@ def warm_up(ydl: Any, timeout: float) -> bool:
 			(provider for provider in ie._jsc_director.providers.values() if isinstance(provider, ResidentDenoJCP)), None)
 		if provider is None or not provider.is_available():
 			return False
-		player_url = _current_player_url(ie) or _latest_cached_player_url(ydl)
+		player_url = _current_player_url(ie, find_player_url) or _latest_cached_player_url(ydl)
 		if player_url is None:
 			return False
 		provider._solve(player_url, [], timeout=timeout)
