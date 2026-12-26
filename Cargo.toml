@@ -1,6 +1,6 @@
 [package]
 name = "watapachi-bot"
-version = "1.13.2"
+version = "1.13.3"
 edition = "2021"
 rust-version = "1.89"
 publish = false
@@ -101,6 +101,21 @@ codegen-units = 1
 [profile.bench]
 lto = "thin"
 codegen-units = 16
+
+# 手元のビルドと試験のデバッグ情報は、panic の行番号が出る分だけにする
+# - 統合試験は 1 ファイルごとに実行ファイルと pdb を作るため、完全な情報を入れると target が 1 回で数 GB ずつ増える
+# - デバッガで変数を見るときは `cargo build --profile debugging` を使う
+[profile.dev]
+debug = "line-tables-only"
+
+# 依存のデバッグ情報は作らない
+[profile.dev.package."*"]
+debug = false
+
+# 変数まで見えるデバッグ用のビルド (成果物は target/debugging に出る)
+[profile.debugging]
+inherits = "dev"
+debug = true
 
 # tls_codec は debug assertion が有効だと、切り詰められた入力で誤りを返さずに panic する
 # - 壊れた MLS のメッセージが届いたときも、debug ビルドで release と同じく誤りを返させる
