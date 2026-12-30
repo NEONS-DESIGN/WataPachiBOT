@@ -8,9 +8,11 @@ use std::time::Duration;
 
 use super::tasks::TaskKind;
 use super::GuildActor;
-use crate::db::cache;
+use crate::db::queue::{AppendResult, NewQueueItem};
+use crate::db::{cache, DbError};
 use crate::domain::{
-	AttachmentRef, ChannelId, Priority, ResolveError, ResolveErrorCode, ResolvedStream,
+	AttachmentRef, ChannelId, GuildId, Priority, ResolveError, ResolveErrorCode, ResolvedStream,
+	TrackKey, UserId,
 };
 use crate::gateway::attachments::HistoryAccess;
 use crate::guild::message::{CommandContext, GuildMessage, LookupKind, QueryResult};
@@ -21,6 +23,157 @@ use crate::guild::notifier::{Card, Notice, PlaylistCard, TrackCard};
 use crate::guild::query::{self, Query};
 use crate::guild::store::{self, item_from_meta, item_from_stream};
 use crate::ui::embed::track_url;
+
+/// 問い合わせの結果を、キューへ入れる形に直したもの。
+struct Found {
+	/// キューへ入れる曲 (並びの順)
+	items: Vec<NewQueueItem>,
+	/// 先読みの状態へ預ける解決結果 (動画 URL、最初の添付)
+	stash: Option<ResolvedStream>,
+	/// 追加の通知に要る値。曲が 1 つも無ければ None
+	summary: Option<FoundSummary>,
+}
+
+/// 追加の通知に要る、見つかった曲の値。
+struct FoundSummary {
+	/// 最初の曲
+	first: NewQueueItem,
+	/// 1 曲だけのカードの画像。解決で分かった曲 (動画 URL、添付) だけが持つ
+	thumbnail: Option<String>,
+	/// 1 曲だけのカードのリンクに使う曲のページ (SoundCloud の番号の形の曲だけが使う)
+	webpage_url: Option<String>,
+	/// プレイリストとして知らせるなら、その値
+	playlist: Option<FoundPlaylist>,
+}
+
+/// プレイリストのカードに出す値。
+struct FoundPlaylist {
+	url: String,
+	title: Option<String>,
+	/// 途中までになった一覧の読めた曲数
+	partial: Option<u32>,
+}
+
+/// キューへ入れた結果。
+struct Added {
+	result: AppendResult,
+	/// 足した最初の曲をすぐ再生するか (再生の開始を知らせるため、1 曲の追加は知らせない)
+	starts_now: bool,
+}
+
+impl Found {
+	/// 問い合わせの結果を直す。
+	///
+	/// - 添付は 2 つ以上ならプレイリストとして扱う (名前は最初の添付の題名、URL は元のメッセージへのリンク)
+	///
+	/// # 引数
+	/// - `found`: 問い合わせの結果
+	/// - `user`: 依頼者
+	/// - `link`: 曲の識別子からリンク先を作る処理 (添付のメッセージへのリンクに使う)
+	///
+	/// # 戻り値
+	/// キューへ入れる曲と、通知に要る値
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// let found = Found::new(result, user, |key| track_url(ui, guild, key));
+	/// ```
+	fn new(found: QueryResult, user: UserId, link: impl Fn(&TrackKey) -> String) -> Self {
+		let (items, stash, playlist): (Vec<NewQueueItem>, _, _) = match found {
+			QueryResult::Video(stream) => {
+				(vec![item_from_stream(&stream, user)], Some(stream), None)
+			}
+			QueryResult::Search(meta) => (vec![item_from_meta(meta, user)], None, None),
+			QueryResult::Playlist { url, meta: list } => {
+				let read = u32::try_from(list.entries.len()).unwrap_or(u32::MAX);
+				let playlist = FoundPlaylist {
+					url,
+					title: list.title,
+					partial: list.truncated.then_some(read),
+				};
+				let items = list
+					.entries
+					.into_iter()
+					.map(|meta| item_from_meta(meta, user))
+					.collect();
+				(items, None, Some(playlist))
+			}
+			QueryResult::Attachments(streams) => {
+				let items = streams
+					.iter()
+					.map(|stream| item_from_stream(stream, user))
+					.collect();
+				let playlist =
+					streams
+						.first()
+						.filter(|_| streams.len() > 1)
+						.map(|stream| FoundPlaylist {
+							url: link(&stream.key),
+							title: Some(stream.title.clone()),
+							partial: None,
+						});
+				(items, streams.into_iter().next(), playlist)
+			}
+		};
+		let summary = items.first().cloned().map(|first| FoundSummary {
+			first,
+			thumbnail: stash.as_ref().and_then(|stream| stream.thumbnail.clone()),
+			webpage_url: stash.as_ref().and_then(|stream| stream.webpage_url.clone()),
+			playlist,
+		});
+		Self {
+			items,
+			stash,
+			summary,
+		}
+	}
+}
+
+impl FoundSummary {
+	/// 追加の通知を作る。
+	///
+	/// # 引数
+	/// - `guild`: 対象のギルド
+	/// - `added`: キューへ入れた結果 (1 曲以上入れたもの)
+	///
+	/// # 戻り値
+	/// プレイリストなら追加数と断った数、1 曲なら追加の通知。すぐ再生する 1 曲なら None
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// if let Some(notice) = summary.into_notice(guild, &added) { self.notify(channel, notice); }
+	/// ```
+	fn into_notice(self, guild: GuildId, added: &Added) -> Option<Notice> {
+		let first = self.first;
+		if let Some(playlist) = self.playlist {
+			return Some(counted(PlaylistCard {
+				guild,
+				title: playlist.title,
+				url: playlist.url,
+				first_key: Some(first.key),
+				added: added.result.added,
+				rejected: added.result.rejected,
+				partial: playlist.partial,
+				requester: first.requester_id,
+			}));
+		}
+		if added.starts_now {
+			return None;
+		}
+		let mut notice = titled(keys::QUEUED, &first.title);
+		notice.card = Some(Card::Queued(TrackCard {
+			guild,
+			key: first.key,
+			title: first.title,
+			duration_s: first.duration_s,
+			thumbnail: self.thumbnail,
+			webpage_url: self.webpage_url,
+			requester: first.requester_id,
+			waiting: added.result.before + added.result.added,
+		}));
+		Some(notice)
+	}
+}
 
 impl GuildActor {
 	/// `?p` を受ける。
@@ -377,78 +530,77 @@ impl GuildActor {
 				return 0;
 			}
 		}
-		// プレイリストのカードに出す URL と名前
-		let mut playlist: Option<(String, Option<String>)> = None;
-		// 途中までになった一覧の読めた曲数 (カードで知らせる)
-		let mut partial: Option<u32> = None;
-		let (items, stash, is_playlist) = match found {
-			QueryResult::Video(stream) => {
-				(vec![item_from_stream(&stream, user)], Some(stream), false)
-			}
-			QueryResult::Search(meta) => (vec![item_from_meta(meta, user)], None, false),
-			QueryResult::Playlist { url, meta: list } => {
-				playlist = Some((url, list.title.clone()));
-				if list.truncated {
-					partial = Some(u32::try_from(list.entries.len()).unwrap_or(u32::MAX));
-				}
-				let items = list
-					.entries
-					.into_iter()
-					.map(|meta| item_from_meta(meta, user))
-					.collect();
-				(items, None, true)
-			}
-			QueryResult::Attachments(streams) => {
-				let items = streams
-					.iter()
-					.map(|stream| item_from_stream(stream, user))
-					.collect();
-				let is_playlist = streams.len() > 1;
-				if is_playlist {
-					playlist = streams.first().map(|stream| {
-						(
-							track_url(&self.deps.config.ui, self.guild, &stream.key),
-							Some(stream.title.clone()),
-						)
-					});
-				}
-				(items, streams.into_iter().next(), is_playlist)
-			}
-		};
-		let first_item = items.first().cloned();
-		// 1 曲だけのカードの画像。解決で分かった曲 (動画 URL、添付) だけが持つ
-		let thumbnail = stash.as_ref().and_then(|stream| stream.thumbnail.clone());
-		// 1 曲だけのカードのリンクに使う曲のページ (SoundCloud の番号の形の曲だけが使う)
-		let webpage_url = stash.as_ref().and_then(|stream| stream.webpage_url.clone());
-		let Some(title) = items.first().map(|item| item.title.clone()) else {
+		let ui = &self.deps.config.ui;
+		let guild = self.guild;
+		let Found {
+			items,
+			stash,
+			summary,
+		} = Found::new(found, user, |key| track_url(ui, guild, key));
+		let Some(summary) = summary else {
 			self.notify_lookup(context.text_channel, plain(keys::PLAYLIST_EMPTY));
 			return 0;
 		};
 		let limit = self.settings().await.queue_limit;
-		let guild = self.guild;
-		let store::Enqueued {
-			appended,
-			played_row,
-			first,
-		} = match self
-			.write(move |c| store::enqueue(c, guild, &items, limit))
-			.await
-		{
-			Ok(result) => result,
+		let added = match self.store_found(items, stash, limit).await {
+			Ok(added) => added,
 			Err(error) => {
 				tracing::error!(guild = guild.get(), %error, "キューに追加できません");
 				self.notify_lookup(context.text_channel, plain(keys::LOOKUP_FAILED));
 				return 0;
 			}
 		};
-		let before = appended.before;
+		if added.result.added == 0 {
+			let notice = with_args(keys::QUEUE_FULL, [(keys::ARG_LIMIT, limit.to_string())]);
+			self.notify_lookup(context.text_channel, notice);
+			return 0;
+		}
+		if let Some(notice) = summary.into_notice(guild, &added) {
+			self.notify(context.text_channel, notice);
+		}
+		added.result.added
+	}
+
+	/// 見つかった曲をキューへ書き込み、解決結果を預け、接続を待つ間なら最初に再生する曲の解決を始める。
+	///
+	/// # 引数
+	/// - `items`: キューへ入れる曲
+	/// - `stash`: 先読みの状態へ預ける解決結果
+	/// - `limit`: キューの上限
+	///
+	/// # 戻り値
+	/// 追加の結果と、すぐ再生するか
+	///
+	/// # エラー
+	/// 書き込みの失敗 (やり直しても失敗したとき)。何も預けず、解決も始めない
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// let added = self.store_found(items, stash, limit).await?;
+	/// ```
+	async fn store_found(
+		&mut self,
+		items: Vec<NewQueueItem>,
+		stash: Option<ResolvedStream>,
+		limit: u32,
+	) -> Result<Added, DbError> {
+		let guild = self.guild;
+		let store::Enqueued {
+			appended,
+			played_row,
+			first,
+		} = self
+			.write(move |c| store::enqueue(c, guild, &items, limit))
+			.await?;
 		// 今の曲が無いのに playback_state に行があれば、前のセッションで戻せなかった曲。
 		// 次のセッションの最初に先頭へ戻って先に鳴るため、足した曲はすぐには再生しない
 		// (待機数は、その曲が今の曲になった後のキューの曲数のため数えない)
 		let leftover = self.current.is_none() && played_row;
 		// 復元の接続を待つ間は、接続の後に保存されていた曲を先に再生するため、すぐには再生しない
-		let starts_now =
-			self.current.is_none() && before == 0 && !leftover && self.pending_restore.is_none();
+		let starts_now = self.current.is_none()
+			&& appended.before == 0
+			&& !leftover
+			&& self.pending_restore.is_none();
 		if let (Some(stream), true) = (stash, appended.added > 0) {
 			// 接続を待つ間にすぐ再生する曲は、最初のチャンクを先に取り始める
 			if starts_now && self.voice.is_none() {
@@ -463,42 +615,10 @@ impl GuildActor {
 		if let Some(key) = first.filter(|_| resolve_early) {
 			self.spawn_early_resolve(key);
 		}
-		let notice = if appended.added == 0 {
-			let notice = with_args(keys::QUEUE_FULL, [(keys::ARG_LIMIT, limit.to_string())]);
-			self.notify_lookup(context.text_channel, notice);
-			return 0;
-		} else if is_playlist {
-			let (url, name) = playlist.unwrap_or_default();
-			counted(PlaylistCard {
-				guild,
-				title: name,
-				url,
-				first_key: first_item.map(|item| item.key),
-				added: appended.added,
-				rejected: appended.rejected,
-				partial,
-				requester: user,
-			})
-		} else if starts_now {
-			return appended.added;
-		} else {
-			let mut notice = titled(keys::QUEUED, &title);
-			notice.card = first_item.map(|item| {
-				Card::Queued(TrackCard {
-					guild,
-					key: item.key,
-					title: item.title,
-					duration_s: item.duration_s,
-					thumbnail,
-					webpage_url,
-					requester: item.requester_id,
-					waiting: before + appended.added,
-				})
-			});
-			notice
-		};
-		self.notify(context.text_channel, notice);
-		appended.added
+		Ok(Added {
+			result: appended,
+			starts_now,
+		})
 	}
 
 	/// `?p` の問い合わせの失敗 (キューへ入らなかった) を通知する。
@@ -543,5 +663,84 @@ fn lookup_kind(query: &Query) -> LookupKind {
 		| Query::NiconicoUnsupported
 		| Query::SoundCloudShortLink(_)
 		| Query::Empty => LookupKind::Video,
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::domain::{PlaylistMeta, TrackMeta};
+
+	fn user() -> UserId {
+		UserId::new(7)
+	}
+
+	fn meta(name: &str) -> TrackMeta {
+		TrackMeta {
+			key: TrackKey(name.to_owned()),
+			title: format!("title {name}"),
+			duration_s: Some(10),
+			thumbnail: None,
+		}
+	}
+
+	fn playlist(names: &[&str], truncated: bool) -> QueryResult {
+		QueryResult::Playlist {
+			url: "https://example.com/list".to_owned(),
+			meta: PlaylistMeta {
+				title: Some("list".to_owned()),
+				entries: names.iter().map(|name| meta(name)).collect(),
+				truncated,
+			},
+		}
+	}
+
+	fn added(before: u32, count: u32, starts_now: bool) -> Added {
+		Added {
+			result: AppendResult {
+				added: count,
+				rejected: 0,
+				before,
+			},
+			starts_now,
+		}
+	}
+
+	fn found(result: QueryResult) -> Found {
+		Found::new(result, user(), |key| format!("link:{}", key.0))
+	}
+
+	#[test]
+	fn empty_playlist_has_no_summary() {
+		let found = found(playlist(&[], false));
+		assert!(found.items.is_empty());
+		assert!(found.summary.is_none());
+	}
+
+	#[test]
+	fn truncated_playlist_reports_read_count() {
+		let found = found(playlist(&["a", "b"], true));
+		assert_eq!(found.items.len(), 2);
+		assert!(found.stash.is_none());
+		let notice = found
+			.summary
+			.and_then(|summary| summary.into_notice(GuildId::new(1), &added(0, 2, true)))
+			.expect("プレイリストの通知");
+		let Some(Card::Playlist(card)) = notice.card else {
+			panic!("プレイリストのカードが無い");
+		};
+		assert_eq!((card.partial, card.added), (Some(2), 2));
+		assert_eq!(card.first_key, Some(TrackKey("a".to_owned())));
+	}
+
+	#[test]
+	fn single_track_is_announced_only_when_waiting() {
+		let search = || found(QueryResult::Search(meta("a"))).summary.expect("1 曲");
+		let guild = GuildId::new(1);
+		assert!(search().into_notice(guild, &added(0, 1, true)).is_none());
+		let notice = search()
+			.into_notice(guild, &added(2, 1, false))
+			.expect("追加の通知");
+		assert_eq!(notice.card.and_then(|card| card.waiting()), Some(3));
 	}
 }
