@@ -136,3 +136,17 @@ fn drop_closes_event() {
 		}
 	}
 }
+
+/// 命令を待っていない間 (別のきっかけの終了処理の間) に届いた命令を、後から確かめられること。
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_during_other_shutdown_is_seen_later() {
+	let (event, mutex) = names("late");
+	let mut listener = StopListener::create(&event).unwrap();
+	assert!(!listener.was_requested());
+	// ミューテックスが無いため、イベントをシグナルにした直後に戻る
+	request_stop(&event, &mutex, LONG_WAIT).unwrap();
+	assert!(listener.was_requested());
+	// 待って受け取った後も、届いたことは消えない
+	assert_eq!(listener.requested().await, Some(()));
+	assert!(listener.was_requested());
+}

@@ -35,7 +35,7 @@ use windows_sys::Win32::System::Threading::{
 	WaitForSingleObject, EVENT_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE,
 };
 
-use super::to_wide_nul;
+use super::{to_wide_nul, OwnedHandle};
 
 /// 停止の命令のイベント名。製品名の固定値。設定にしない。
 pub const STOP_EVENT_NAME: &str = "Global\\WataPachiBOT-Stop";
@@ -77,29 +77,14 @@ pub enum StopRequestError {
 /// Bot の側の、停止の命令の受け口。破棄すると待ちのスレッドが終わり、イベントを閉じる。
 ///
 /// - 受け口自身もイベントのハンドルを持つ。命令を受けた後 (終了処理の間) もイベントが残り、
-///   もう一度送られた `stop` が「対応していない」と誤らずに、終わりを待てるようにするため
+///   もう一度送られた `stop` が「対応していない」と誤らずに、終わりを待てるようにするため。
+///   終了処理の間に命令が届いたかも、このハンドルで確かめる (`was_requested`)
 #[derive(Debug)]
 pub struct StopListener {
 	/// 待ちのスレッドからの知らせ。結果を受けた後は None
 	receiver: Option<oneshot::Receiver<()>>,
 	/// イベントのハンドル (待ちのスレッドのものとは別)。破棄で閉じる
-	_event: OwnedHandle,
-}
-
-/// 1 度だけ閉じるハンドル。破棄で閉じる。
-#[derive(Debug)]
-struct OwnedHandle(HANDLE);
-
-// イベントのハンドルは待つ・閉じるだけで、どのスレッドから扱っても安全。
-unsafe impl Send for OwnedHandle {}
-unsafe impl Sync for OwnedHandle {}
-
-impl Drop for OwnedHandle {
-	/// ハンドルを閉じる。
-	fn drop(&mut self) {
-		// SAFETY: self.0 は作成か複製で得た有効なハンドルで、ここで 1 度だけ閉じる
-		unsafe { CloseHandle(self.0) };
-	}
+	event: OwnedHandle,
 }
 
 impl StopListener {
@@ -140,7 +125,7 @@ impl StopListener {
 			.spawn(move || wait_for_signal(for_thread, sender))?;
 		Ok(StopListener {
 			receiver: Some(receiver),
-			_event: event,
+			event,
 		})
 	}
 
@@ -162,6 +147,21 @@ impl StopListener {
 			}
 			None => std::future::pending().await,
 		}
+	}
+
+	/// 停止の命令がこれまでに届いたかを、待たずに確かめる。
+	///
+	/// - `requested` で受け取った後も true のまま (イベントは手動リセットのため)
+	/// - 別のきっかけで終了処理を始めた後に届いた命令を拾うために使う
+	///
+	/// # 戻り値
+	/// 届いていれば true。OS の確かめが失敗したときは false
+	///
+	/// # 例
+	/// `if listener.was_requested() { /* 起動し直さずに終わる */ }`
+	pub fn was_requested(&self) -> bool {
+		// SAFETY: self.event.0 は受け口が持つ有効なハンドル。0 ミリ秒のため待たない
+		unsafe { WaitForSingleObject(self.event.0, 0) == WAIT_OBJECT_0 }
 	}
 }
 

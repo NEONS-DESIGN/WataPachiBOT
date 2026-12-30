@@ -59,6 +59,8 @@ const ERROR_LOG_FILE: &str = "service-error.log";
 /// `watapachi-bot stop` の待ちの上限にも使う。再起動の前のスクリプトは、予告の 60 秒のうち 30 秒の時点で
 /// 送るため、上限 20 秒と合わせて 60 秒に収まる値にする
 const STOP_WAIT_MARGIN_SECS: u64 = 5;
+/// 停止を待つ側が使う `shutdown.timeout_secs` の下限と、設定を読めないときの値 (秒)。既定の設定と同じ値。
+pub const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 20;
 /// 回復の設定: 1 回目、2 回目、3 回目以降の再起動までの待ち (秒)。
 const RESTART_DELAYS_SECS: [u64; 3] = [10, 60, 300];
 /// 回復の設定: 失敗の回数を 0 に戻すまでの時間 (秒)。
@@ -118,9 +120,7 @@ impl ServiceError {
 	/// OS のエラーに由来するなら Some
 	fn win32_code(&self) -> Option<u32> {
 		match self {
-			ServiceError::Windows(windows_service::Error::Winapi(error)) => error
-				.raw_os_error()
-				.and_then(|code| u32::try_from(code).ok()),
+			ServiceError::Windows(error) => win32_code(error),
 			_ => None,
 		}
 	}
@@ -232,6 +232,29 @@ pub fn stop_wait_hint(shutdown_timeout_secs: u64) -> Duration {
 	Duration::from_secs(shutdown_timeout_secs.saturating_add(STOP_WAIT_MARGIN_SECS))
 }
 
+/// 停止を待つ側が使う、終了処理の上限 (秒) を設定ファイルから求める。
+///
+/// - 動いている Bot は起動したときの値で終了する。起動の後にファイルの値を小さくされていても先に諦めないよう、
+///   `DEFAULT_SHUTDOWN_TIMEOUT_SECS` より短くしない
+/// - 設定を読めない・値が不正なときも `DEFAULT_SHUTDOWN_TIMEOUT_SECS` (設定が壊れていても止められるようにするため)
+///
+/// # 引数
+/// - `config`: config.toml のパス
+///
+/// # 戻り値
+/// 終了処理の上限 (秒)
+///
+/// # 例
+/// `let wait = stop_wait_hint(shutdown_timeout_secs(Path::new(app::CONFIG_PATH)));`
+pub fn shutdown_timeout_secs(config: &Path) -> u64 {
+	Config::load(config).map_or(DEFAULT_SHUTDOWN_TIMEOUT_SECS, |config| {
+		config
+			.shutdown
+			.timeout_secs
+			.max(DEFAULT_SHUTDOWN_TIMEOUT_SECS)
+	})
+}
+
 /// サービスとして登録する。
 ///
 /// - 先に `config.toml` (`load_install_config` で読み、検証する) と既存の登録を確かめ、権利を付与し、登録する
@@ -258,7 +281,7 @@ pub fn install(options: &InstallOptions) -> Result<(), ServiceError> {
 	)?;
 	match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
 		Ok(_) => return Err(ServiceError::AlreadyInstalled),
-		Err(error) if is_win32(&error, ERROR_SERVICE_DOES_NOT_EXIST) => {}
+		Err(error) if win32_code(&error) == Some(ERROR_SERVICE_DOES_NOT_EXIST) => {}
 		Err(error) => return Err(error.into()),
 	}
 	grant_service_logon_right(&options.account)?;
@@ -325,7 +348,7 @@ pub fn uninstall(wait: Duration) -> Result<(), ServiceError> {
 		ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
 	) {
 		Ok(service) => service,
-		Err(error) if is_win32(&error, ERROR_SERVICE_DOES_NOT_EXIST) => {
+		Err(error) if win32_code(&error) == Some(ERROR_SERVICE_DOES_NOT_EXIST) => {
 			return Err(ServiceError::NotInstalled)
 		}
 		Err(error) => return Err(error.into()),
@@ -335,7 +358,7 @@ pub fn uninstall(wait: Duration) -> Result<(), ServiceError> {
 		match service.stop() {
 			Ok(_) => {}
 			// 確認の後に止まった場合
-			Err(error) if is_win32(&error, ERROR_SERVICE_NOT_ACTIVE) => {}
+			Err(error) if win32_code(&error) == Some(ERROR_SERVICE_NOT_ACTIVE) => {}
 			Err(error) => return Err(error.into()),
 		}
 		let started = Instant::now();
@@ -350,20 +373,22 @@ pub fn uninstall(wait: Duration) -> Result<(), ServiceError> {
 	Ok(())
 }
 
-/// Windows のエラーコードが一致するか。
+/// windows-service のエラーから、元の Win32 のエラーコードを取り出す。
 ///
 /// # 引数
 /// - `error`: windows-service のエラー
-/// - `code`: 比べる Win32 のエラーコード
 ///
 /// # 戻り値
-/// OS のエラーで、コードが一致すれば true
-fn is_win32(error: &windows_service::Error, code: u32) -> bool {
+/// OS のエラーに由来するなら Some
+///
+/// # 例
+/// `if win32_code(&error) == Some(ERROR_SERVICE_NOT_ACTIVE) { /* 既に止まっている */ }`
+fn win32_code(error: &windows_service::Error) -> Option<u32> {
 	match error {
 		windows_service::Error::Winapi(inner) => {
-			inner.raw_os_error().and_then(|raw| u32::try_from(raw).ok()) == Some(code)
+			inner.raw_os_error().and_then(|raw| u32::try_from(raw).ok())
 		}
-		_ => false,
+		_ => None,
 	}
 }
 
@@ -605,10 +630,29 @@ fn prepare_and_run(
 	let dir = dir.ok_or_else(|| format!("起動引数に {DIR_FLAG} がありません"))?;
 	std::env::set_current_dir(dir)
 		.map_err(|error| format!("作業ディレクトリへ移れません ({}): {error}", dir.display()))?;
-	let paths = AppPaths::standard();
-	let config = Config::load(&paths.config)
-		.map_err(|error| format!("設定を読めません ({}): {error}", paths.config.display()))?;
-	let hint = stop_wait_hint(config.shutdown.timeout_secs);
+	run_paths(AppPaths::standard(), stop, report)
+}
+
+/// ランタイムを作り、`paths` の設定で `app::run_with` を最後まで動かす。
+///
+/// - 設定の誤りはここで確かめない。`app::run_with` が前の設定へ戻すか、エラーにする
+///
+/// # 引数
+/// - `paths`: 設定などの場所
+/// - `stop`: 停止の合図の受け口
+/// - `report`: 状態の報告 (`prepare_and_run` と同じ)
+///
+/// # エラー
+/// ランタイムを作れない、`app::run_with` の失敗。説明文で返す
+///
+/// # 例
+/// `run_paths(AppPaths::standard(), stop_rx, &report)?;`
+fn run_paths(
+	paths: AppPaths,
+	stop: watch::Receiver<bool>,
+	report: &dyn Fn(ServiceState, ServiceControlAccept, ServiceExitCode, Duration),
+) -> Result<(), String> {
+	let hint = stop_wait_hint(shutdown_timeout_secs(&paths.config));
 
 	let runtime =
 		app::build_runtime().map_err(|error| format!("非同期ランタイムを作れません: {error}"))?;
@@ -688,4 +732,35 @@ fn local_timestamp() -> String {
 		"{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
 		time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond
 	)
+}
+
+#[cfg(test)]
+mod tests {
+	use std::cell::RefCell;
+
+	use super::*;
+
+	/// 設定が壊れていても、前の設定へ戻す処理のある `app::run_with` まで進むこと。
+	///
+	/// - `.env` を置かないため、`app::run_with` は設定を読む前に戻る
+	#[test]
+	fn broken_config_reaches_the_app() {
+		let dir = tempfile::tempdir().unwrap();
+		let paths = AppPaths {
+			config: dir.path().join("config.toml"),
+			messages: dir.path().join("messages"),
+			env: dir.path().join(".env"),
+			state: dir.path().join("data"),
+		};
+		std::fs::write(&paths.config, "[shutdown\n").unwrap();
+		let states = RefCell::new(Vec::new());
+		let report =
+			|state: ServiceState, _: ServiceControlAccept, _: ServiceExitCode, _: Duration| {
+				states.borrow_mut().push(state);
+			};
+		let (_stop, receiver) = watch::channel(false);
+		let error = run_paths(paths, receiver, &report).unwrap_err();
+		assert!(error.contains(".env"), "{error}");
+		assert_eq!(*states.borrow(), [ServiceState::Running]);
+	}
 }

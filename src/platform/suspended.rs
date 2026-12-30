@@ -13,11 +13,13 @@
 
 use std::io;
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 	CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
 use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+use super::OwnedHandle;
 
 /// 子プロセスを止めた状態で起動するフラグ (Win32 の `CREATE_SUSPENDED`)。
 ///
@@ -26,19 +28,6 @@ pub const CREATE_SUSPENDED: u32 = 0x0000_0004;
 
 /// `ResumeThread` が失敗を表す戻り値。
 const RESUME_FAILED: u32 = u32::MAX;
-
-/// 閉じるハンドル。破棄で `CloseHandle` する。
-struct OwnedHandle(HANDLE);
-
-impl Drop for OwnedHandle {
-	/// ハンドルを閉じる。失敗は無視する (閉じられないハンドルにできることは無い)。
-	fn drop(&mut self) {
-		// SAFETY: self.0 はこの型が持つ、開いた有効なハンドル
-		unsafe {
-			CloseHandle(self.0);
-		}
-	}
-}
 
 /// 止めた状態で起動したプロセスのスレッドを、すべて再開する。
 ///

@@ -9,7 +9,8 @@ use tempfile::TempDir;
 use watapachi_bot::app;
 use watapachi_bot::config::ConfigError;
 use watapachi_bot::platform::service::{
-	failure_actions, launch_arguments, load_install_config, parse_dir, stop_wait_hint, ServiceError,
+	failure_actions, launch_arguments, load_install_config, parse_dir, shutdown_timeout_secs,
+	stop_wait_hint, ServiceError, DEFAULT_SHUTDOWN_TIMEOUT_SECS,
 };
 use windows_service::service::ServiceFailureResetPeriod;
 
@@ -95,6 +96,29 @@ fn install_config_uses_loaded_shutdown_timeout() {
 		stop_wait_hint(config.shutdown.timeout_secs),
 		Duration::from_secs(42)
 	);
+}
+
+/// 停止を待つ側の上限が、ファイルの値を小さくされても、壊されても、既定より短くならないこと。
+#[test]
+fn stop_wait_is_never_shorter_than_default() {
+	let dir = TempDir::new().unwrap();
+	let config = dir.path().join(app::CONFIG_PATH);
+	assert_eq!(
+		shutdown_timeout_secs(&config),
+		DEFAULT_SHUTDOWN_TIMEOUT_SECS
+	);
+	std::fs::write(&config, "[shutdown\n").unwrap();
+	assert_eq!(
+		shutdown_timeout_secs(&config),
+		DEFAULT_SHUTDOWN_TIMEOUT_SECS
+	);
+	write_config(dir.path(), "timeout_secs = 5");
+	assert_eq!(
+		shutdown_timeout_secs(&config),
+		DEFAULT_SHUTDOWN_TIMEOUT_SECS
+	);
+	write_config(dir.path(), "timeout_secs = 37");
+	assert_eq!(shutdown_timeout_secs(&config), 37);
 }
 
 #[test]

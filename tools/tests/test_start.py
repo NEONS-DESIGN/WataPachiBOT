@@ -88,3 +88,39 @@ def test_exit_code_decides_restart(fake_bot: Path, tmp_path: Path, codes: list[i
 		timeout=RUN_LIMIT_SECONDS,
 	)
 	assert (tmp_path / "runs.txt").read_text(encoding="utf-8").splitlines() == ["1"] * runs
+
+
+def test_supervised_mark_does_not_stay_in_the_session(fake_bot: Path, tmp_path: Path) -> None:
+	"""
+	開いたままの PowerShell から直に実行しても、終わった後に環境変数が残らないこと。
+
+	残ると、その窓で直に起動した Bot が、起動し直す者が居ないのに画面からの再起動を受け付ける。
+
+	Args:
+		fake_bot: 偽の exe。
+		tmp_path: 一時ディレクトリ。
+	"""
+	(tmp_path / "tools").mkdir()
+	(tmp_path / "bin").mkdir()
+	shutil.copy(START_SCRIPT, tmp_path / "tools" / "start.ps1")
+	shutil.copy(fake_bot, tmp_path / "bin" / "watapachi-bot.exe")
+	(tmp_path / "codes.txt").write_text("0", encoding="utf-8")
+	shell = shutil.which("pwsh") or "powershell"
+	script = tmp_path / "tools" / "start.ps1"
+	result = subprocess.run(
+		[
+			shell,
+			"-NoProfile",
+			"-ExecutionPolicy",
+			"Bypass",
+			"-Command",
+			f"& '{script}'; \"mark=[$env:WATAPACHI_SUPERVISED]\"",
+		],
+		check=True,
+		capture_output=True,
+		text=True,
+		errors="replace",
+		timeout=RUN_LIMIT_SECONDS,
+	)
+	assert (tmp_path / "runs.txt").read_text(encoding="utf-8").splitlines() == ["1"]
+	assert "mark=[]" in result.stdout

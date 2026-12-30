@@ -25,7 +25,7 @@ completed = { title = "✅ 全てのトラックの再生が終了しました�
 
 [error]
 not_in_voice = { title = "⚠️ ボイスチャンネルに接続してから実行してください。", color = "red" }
-unsupported_url = { title = "⚠️ 読み込みエラー", text = "対応していないサイト、または動画・曲のページではない URL です。YouTube の動画や曲のページの URL を指定してください。", color = "yellow" }
+unsupported_url = { title = "⚠️ 読み込みエラー", text = "対応していないサイト、または動画・曲のページではない URL です。YouTube・SoundCloud・ニコニコ動画・Bandcamp の動画や曲の URL か、音声ファイルの URL を指定してください。", color = "yellow" }
 soundcloud_unsupported_url = { title = "⚠️ 読み込みエラー", text = "この SoundCloud の URL には対応していません。曲かプレイリストの URL を指定してください。", color = "yellow" }
 niconico_unsupported_url = { title = "⚠️ 読み込みエラー", text = "このニコニコ動画の URL には対応していません。動画かマイリストの URL を指定してください。", color = "yellow" }
 # ?p の失敗。利用者側の原因は黄、Bot 側の原因は赤で添え書きを付ける
@@ -163,7 +163,7 @@ title_1 = "📖 コマンドヘルプ #1 (再生・基本操作)"
 title_2 = "📖 コマンドヘルプ #2 (キュー・音量・履歴)"
 title_3 = "📖 コマンドヘルプ #3 (BOT管理・設定)"
 mention = { text = "助けが必要ですか？\n必要な場合は、`{prefix}help` コマンドを実行してください。", color = "green" }
-usage_p = "使い方: `{prefix}p <URL・曲名>`\n例: `{prefix}p https://www.youtube.com/watch?v=dQw4w9WgXcQ`、`{prefix}p 曲名`\nBandcamp の曲・アルバムの URL や音声ファイルの URL も指定できます。音声ファイルを添付して `{prefix}p` だけを送ると、添付の曲を再生します。"
+usage_p = "使い方: `{prefix}p <URL・曲名>`\n例: `{prefix}p https://www.youtube.com/watch?v=dQw4w9WgXcQ`、`{prefix}p 曲名`\nSoundCloud・ニコニコ動画・Bandcamp の URL や音声ファイルの URL も指定できます。音声ファイルを添付して `{prefix}p` だけを送ると、添付の曲を再生します。"
 usage_pnow = "使い方: `{prefix}pnow <番号>`\n例: `{prefix}pnow 3` (キューの 3 番目の曲を今すぐ再生します)"
 usage_clear = "使い方: `{prefix}clear [開始] [終了]`\n例: `{prefix}clear` (全件)、`{prefix}clear 5` (先頭の 5 件)、`{prefix}clear 3 8` (3 番目から 8 番目)"
 usage_vol = "使い方: `{prefix}vol <{vol_min}-{vol_max}>`\n例: `{prefix}vol 50`"
@@ -175,7 +175,7 @@ value = "このヘルプ画面を表示します。"
 
 [[help.page_1]]
 name = "{prefix}p / {prefix}play [URL・タイトル]"
-value = "音楽を再生します（YouTube の動画・プレイリストの URL と、曲名の検索、Bandcamp の曲・アルバムの URL、音声ファイルの URL に対応）。音声ファイルを添付して引数なしで実行すると、添付の曲を再生します。"
+value = "音楽を再生します（曲名の検索と、YouTube・SoundCloud・ニコニコ動画・Bandcamp・音声ファイルの URL に対応）。音声ファイルを添付して引数なしで実行すると、添付の曲を再生します。"
 
 [[help.page_1]]
 name = "{prefix}pause / {prefix}ps"

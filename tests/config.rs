@@ -19,6 +19,7 @@ use watapachi_bot::config::{
 };
 use watapachi_bot::lang::Lang;
 use watapachi_bot::messages::{Messages, NoticeColor, FIELD_KEYS, NOTICE_KEYS, TEXT_KEYS};
+use watapachi_bot::ui::embed::FIELD_VALUE_LIMIT;
 
 /// リポジトリ直下のパスを返す。
 fn root(rel: &str) -> PathBuf {
@@ -976,6 +977,21 @@ fn lang_accepts_en_and_rejects_unknown() {
 	));
 }
 
+/// Discord は本文の先頭の空白を落とすため、空白で始まる接頭辞ではコマンドが 1 つも届かない。
+#[test]
+fn prefix_must_not_start_with_whitespace() {
+	for bad in ["\"\"", "\" \"", "\" !\"", "\"\\t!\"", "\"\u{3000}!\""] {
+		assert_eq!(
+			invalid_key(&replace_line("prefix", bad)).as_deref(),
+			Some("bot.prefix"),
+			"{bad}"
+		);
+	}
+	for good in ["\"!\"", "\"d?\"", "\"bot \""] {
+		assert_eq!(invalid_key(&replace_line("prefix", good)), None, "{good}");
+	}
+}
+
 #[test]
 fn empty_activity_name_is_rejected() {
 	match load_text(&replace_line("activity_name", "\"\"")) {
@@ -1351,6 +1367,34 @@ fn messages_have_same_keys_in_both_languages() {
 	);
 }
 
+/// `?p` の説明と断りの文面が、再生できる音源をすべて挙げていて、Embed の項目に収まること。
+#[test]
+fn messages_name_every_playable_source() {
+	for (lang, niconico, audio_file) in [
+		("ja", "ニコニコ動画", "音声ファイル"),
+		("en", "Niconico", "audio file"),
+	] {
+		let texts = flat_messages(lang);
+		for key in [
+			"help.page_1[1].value",
+			"help.usage_p",
+			"error.unsupported_url.text",
+		] {
+			let text = &texts[key];
+			for source in ["YouTube", "SoundCloud", niconico, "Bandcamp", audio_file] {
+				// 使い方は、例の URL で YouTube を示している
+				let shown = text.contains(source)
+					|| (source == "YouTube" && text.contains("https://www.youtube.com/"));
+				assert!(shown, "{lang} の {key} に {source} が無い");
+			}
+			assert!(
+				text.chars().count() <= FIELD_VALUE_LIMIT,
+				"{lang} の {key} が長い"
+			);
+		}
+	}
+}
+
 #[test]
 fn messages_have_same_placeholders_per_key() {
 	let ja = flat_messages("ja");
@@ -1601,4 +1645,109 @@ fn enabled_web_accepts_only_local_addresses() {
 	}
 	let key = check("192.168.0.10:8443", lan, "Bot PC");
 	assert_eq!(key.as_deref(), Some("web.hostname"));
+}
+
+/// 検査の順に並べた、節・項目・範囲の外の値。
+const INVALID_IN_ORDER: &[(&str, &str, &str)] = &[
+	("bot", "prefix", "\"\""),
+	("bot", "activity_name", "\" \""),
+	("bot", "log_level", "\"x\""),
+	("defaults", "volume", "2.0"),
+	("defaults", "queue_limit", "0"),
+	("defaults", "playlist_limit", "0"),
+	("defaults", "alone_timeout_secs", "601"),
+	("limits", "actor_mailbox", "0"),
+	("worker", "worker_count", "0"),
+	("worker", "prefetch_reserved_workers", "9"),
+	("worker", "resolve_timeout_secs", "0"),
+	("worker", "startup_timeout_secs", "0"),
+	("worker", "ping_interval_secs", "0"),
+	("worker", "ping_timeout_secs", "0"),
+	("worker", "interactive_queue_limit", "0"),
+	("worker", "queue_wait_timeout_secs", "0"),
+	("worker", "rate_limit_backoff_secs", "0"),
+	("worker", "rate_limit_backoff_max_secs", "0"),
+	("worker", "youtube_premium", "\"x\""),
+	("update", "time", "\"x\""),
+	("paths", "uv", "\"\""),
+	("paths", "worker_envs", "\".\""),
+	("update", "packages", "\"\""),
+	("update", "python", "\"\""),
+	("update", "check_video", "\"\""),
+	("update", "install_timeout_secs", "0"),
+	("update", "check_timeout_secs", "0"),
+	("playback", "chunk_size_bytes", "0"),
+	("playback", "initial_chunk_size_bytes", "0"),
+	("playback", "chunk_fetch_timeout_secs", "0"),
+	("playback", "chunk_fetch_attempts", "0"),
+	("playback", "url_refresh_margin_secs", "604801"),
+	("playback", "available_wait_max_secs", "604801"),
+	("playback", "slow_notice_secs", "604801"),
+	("playback", "position_save_interval_secs", "0"),
+	("playback", "pipe_format", "\"\""),
+	("playback", "skip_streak_limit", "0"),
+	("playback", "skip_streak_reset_secs", "0"),
+	("playback", "linger_secs", "604801"),
+	("health", "check_interval_secs", "0"),
+	("health", "dave_grace_secs", "604801"),
+	("health", "unhealthy_checks", "0"),
+	("health", "auto_rejoin_window_secs", "0"),
+	("voice", "call_timeout_secs", "0"),
+	("voice", "join_timeout_secs", "0"),
+	("voice", "access_check_timeout_secs", "0"),
+	("voice", "leave_confirm_timeout_ms", "10001"),
+	("limits", "actor_idle_timeout_secs", "1"),
+	("cache", "track_days", "0"),
+	("db", "batch_size", "0"),
+	("db", "read_connections", "0"),
+	("db", "writer_queue", "0"),
+	("shutdown", "timeout_secs", "0"),
+	("restore", "stagger_ms", "5001"),
+	("ui", "thumbnail_url", "\"\""),
+	("ui", "watch_url", "\"\""),
+	("ui", "pagination_timeout_secs", "0"),
+	("ui", "message_url", "\"\""),
+	("ui", "image_recheck_secs", "61"),
+	("direct", "probe_timeout_secs", "0"),
+	("direct", "discord_fetch_timeout_secs", "0"),
+	("direct", "max_redirects", "21"),
+	("soundcloud", "index_timeout_secs", "0"),
+	("soundcloud", "short_link_timeout_secs", "0"),
+	("soundcloud", "header_bytes", "0"),
+	("soundcloud", "index_concurrency", "0"),
+	("soundcloud", "max_segments", "0"),
+	("soundcloud", "segment_hosts", "[]"),
+	("niconico", "index_timeout_secs", "0"),
+	("niconico", "header_bytes", "0"),
+	("niconico", "index_concurrency", "0"),
+	("niconico", "max_segments", "0"),
+	("niconico", "segment_hosts", "[]"),
+	("gateway", "ready_wait_secs", "0"),
+	("gateway", "mention_reply_interval_secs", "604801"),
+	("gateway", "event_send_timeout_secs", "0"),
+];
+
+/// すべての項目が誤っているとき、決まった順で最初の誤りを返すこと (先頭から 1 つずつ直して確かめる)。
+#[test]
+fn first_invalid_key_follows_a_fixed_order() {
+	let mut root: toml::Table = toml::from_str(&example_text()).unwrap();
+	let valid = root.clone();
+	let bad = |value: &str| {
+		let parsed: toml::Table = toml::from_str(&format!("v = {value}")).unwrap();
+		parsed["v"].clone()
+	};
+	for (section, key, value) in INVALID_IN_ORDER {
+		root[*section][*key] = bad(value);
+	}
+	// 管理画面は、有効なのに待ち受けのアドレスが無い形にする
+	root["web"]["enabled"] = toml::Value::Boolean(true);
+	for (section, key, _) in INVALID_IN_ORDER {
+		let text = toml::to_string(&root).unwrap();
+		assert_eq!(invalid_key(&text), Some(format!("{section}.{key}")));
+		root[*section][*key] = valid[*section][*key].clone();
+	}
+	let text = toml::to_string(&root).unwrap();
+	assert_eq!(invalid_key(&text).as_deref(), Some("web.listen"));
+	root["web"] = valid["web"].clone();
+	assert_eq!(invalid_key(&toml::to_string(&root).unwrap()), None);
 }

@@ -4,8 +4,8 @@
 //!   Scheduler
 //! - 復元は Dispatcher が `Ready` の後に行う。ここでは呼ばない
 //! - 管理画面 (`[web]`) は Discord への接続の後に始め、終了では最初に止める
-//! - 終了: 受付の停止と Scheduler への停止の合図 → アクター → DB → ワーカー → Scheduler の終わりを待つ →
-//!   Shard。全体で `shutdown.timeout_secs` を上限とし、各段は残りの時間で打ち切って次の段へ進む。
+//! - 終了: 受付の停止 → 管理画面 → Scheduler への停止の合図 → アクター → DB → ワーカー →
+//!   Scheduler の終わりを待つ → Shard。全体で `shutdown.timeout_secs` を上限とし、各段は残りの時間で打ち切って次の段へ進む。
 //!   アクターの段は `DB_STAGE_RESERVE` を残して打ち切る
 //!   (終了時の位置の保存は DbWriter に積むだけのため、DB の段で書き出せないと失われる)
 //! - Scheduler は入れ替えの途中なら、ワーカーの段 (プールの終了) で入れ替えが `Stopped` で終わるまで戻らない。
@@ -13,6 +13,7 @@
 //! - Ctrl+C、コンソールの窓を閉じる操作 (`CTRL_CLOSE_EVENT`)、サービスの停止 (`RunMode::Service`)、
 //!   外からの停止の命令 (`watapachi-bot stop`)、Shard の再接続しない終わり (`ShardExit::Fatal`) で終了する。
 //!   最後のものはエラーとして返す
+//! - 管理画面からの再起動の途中に停止の命令が届いたら、起動し直さずに終わる
 //! - サービスでは Ctrl+C と窓を閉じる操作を待たず、停止の合図と停止の命令だけを待つ
 //! - 停止の命令の受け口を作れなくても起動は続ける (命令が使えないだけ)
 //! - 窓を閉じたときは Windows が約 5 秒で強制終了するため、全体の期限を `CONSOLE_CLOSE_BUDGET` に縮める
@@ -73,7 +74,7 @@ use crate::guild::registry::{ActorDeps, GuildRegistry};
 use crate::lang::GuildLangs;
 use crate::logging::{self, LogGuard};
 use crate::messages::MessageCatalog;
-use crate::net::guard::{guarded_client, AddressFilter};
+use crate::net::guard::{guarded_client, AddressFilter, GuardedClient};
 use crate::platform::job::Job;
 use crate::platform::priority;
 use crate::platform::single_instance::{SingleInstance, SingleInstanceError, MUTEX_NAME};
@@ -123,6 +124,9 @@ const MEDIA_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// - 既定の 16 では全サーバーの通話が 1 本に載り、1 サーバーの停滞が他のサーバーの音と操作まで止める
 /// - 1 にしてサーバーごとにスレッドを分ける。同時再生は数件なので、スレッドが増える負担は小さい
 const MIXERS_PER_THREAD: std::num::NonZeroUsize = std::num::NonZeroUsize::MIN;
+
+/// 前の設定へ戻した日時をログに出すときの書式。
+const ROLLBACK_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 
 /// 終了の段の名前 (ログ用)。
 const STAGE_WEB: &str = "管理画面の終了";
@@ -316,7 +320,12 @@ async fn start_and_run(
 	apply_priorities(&config);
 
 	if let Some(rollback) = guard.rollback() {
-		tracing::warn!(reason = %rollback.reason, "画面から保存した設定を、前の設定へ戻しています");
+		// 利用者が画面で知らせを閉じるまで起動のたびに出るため、いつ戻したかを添える
+		tracing::warn!(
+			rolled_back_at = %rolled_back_at(rollback.at, jiff::tz::TimeZone::system()),
+			reason = %rollback.reason,
+			"画面から保存した設定を、前の設定へ戻しています"
+		);
 	}
 	let result = run_logged(
 		token,
@@ -365,6 +374,28 @@ fn restore_config_if_needed(guard: &ConfigGuard) {
 		Ok(Some(rollback)) => eprintln!("設定を前の内容へ戻しました: {}", rollback.reason),
 		Err(error) => eprintln!("設定の保存の記録を扱えません (このまま起動します): {error}"),
 	}
+}
+
+/// 前の設定へ戻した日時を、ログに出す文字列にする。
+///
+/// # 引数
+/// - `unix_secs`: 戻した UNIX 秒
+/// - `zone`: 表示に使う時間帯
+///
+/// # 戻り値
+/// `YYYY-MM-DD HH:MM:SS`。範囲の外の値なら UNIX 秒のまま
+///
+/// # 例
+/// `let at = rolled_back_at(rollback.at, jiff::tz::TimeZone::system());`
+fn rolled_back_at(unix_secs: i64, zone: jiff::tz::TimeZone) -> String {
+	jiff::Timestamp::from_second(unix_secs).map_or_else(
+		|_| unix_secs.to_string(),
+		|at| {
+			jiff::ZonedDateTime::new(at, zone)
+				.strftime(ROLLBACK_TIME_FORMAT)
+				.to_string()
+		},
+	)
 }
 
 /// ログの初期化の後の起動と、終了までの待ち。
@@ -457,8 +488,7 @@ async fn run_logged(
 	// 送り手は管理画面が使う。画面が無くても受け手を終わらせないよう、最後まで持つ
 	let (restart, mut restart_receiver) = watch::channel(false);
 	let web = config.web.enabled.then(|| {
-		let (stop, stop_receiver) = watch::channel(false);
-		let parts = WebParts {
+		start_web(WebParts {
 			config: Arc::clone(&config),
 			guard,
 			state,
@@ -473,8 +503,7 @@ async fn run_logged(
 				envs: EnvStore::new(&config.paths.worker_envs),
 			}),
 			restart: is_supervised().then(|| restart.clone()),
-		};
-		(stop, web::spawn(parts, stop_receiver))
+		})
 	});
 	match mode {
 		RunMode::Console => tracing::info!("起動しました。Ctrl+C で終了します"),
@@ -511,11 +540,39 @@ async fn run_logged(
 	};
 	shutdown(running, deadline).await;
 
+	let stop_requested = stop_request
+		.as_ref()
+		.is_some_and(StopListener::was_requested);
+	run_end(reason, stop_requested)
+}
+
+/// 終了のきっかけから、実行の結果を決める。
+///
+/// - 再起動の終了処理の間に停止の命令が届いていたら、起動し直さずに終わる
+///   (命令を送った側は、Bot が止まったままになるものとして次へ進むため)
+///
+/// # 引数
+/// - `reason`: 終了のきっかけ
+/// - `stop_requested`: 停止の命令が届いているか
+///
+/// # 戻り値
+/// 止めるように頼まれて終えたら `RunEnd::Stopped`、起動し直すなら `RunEnd::Restart`
+///
+/// # エラー
+/// Shard の受信ループが先に終わったとき
+///
+/// # 例
+/// `run_end(StopReason::Restart, false)?;`
+fn run_end(reason: StopReason, stop_requested: bool) -> anyhow::Result<RunEnd> {
 	match reason {
 		StopReason::Signal
 		| StopReason::ConsoleClosed
 		| StopReason::ServiceStop
 		| StopReason::Requested => Ok(RunEnd::Stopped),
+		StopReason::Restart if stop_requested => {
+			tracing::info!("再起動の途中に停止の命令を受けたため、起動し直さずに終わります");
+			Ok(RunEnd::Stopped)
+		}
 		StopReason::Restart => Ok(RunEnd::Restart),
 		StopReason::ShardEnded(Ok(ShardExit::Fatal { close_code })) => {
 			tracing::error!(?close_code, "Gateway の接続が再接続しない形で終わりました");
@@ -530,6 +587,21 @@ async fn run_logged(
 			Err(anyhow!(error).context("Gateway の受信のタスクが異常終了しました"))
 		}
 	}
+}
+
+/// 管理画面を始める。
+///
+/// # 引数
+/// - `parts`: 画面が使う Bot の部品
+///
+/// # 戻り値
+/// 停止の合図の送り手と、画面のタスク (`RunningParts::web` に入れる)
+///
+/// # 例
+/// `let web = config.web.enabled.then(|| start_web(parts));`
+fn start_web(parts: WebParts) -> (watch::Sender<bool>, JoinHandle<()>) {
+	let (stop, stop_receiver) = watch::channel(false);
+	(stop, web::spawn(parts, stop_receiver))
 }
 
 /// Discord への接続の後に動いている部品。
@@ -586,37 +658,7 @@ async fn connect(
 	tracing::info!(guilds = lang_entries.len(), "言語の設定を読みました");
 	let langs = Arc::new(GuildLangs::new(config.defaults.lang, lang_entries));
 
-	// チャンクの取得と全長の取得で 1 つを共有し、googlevideo への TLS 接続を使い回す。
-	// 上限は要求ごとに付ける。Client::new は TLS の初期化の失敗で panic するため builder で作る
-	let media_http = reqwest::Client::builder()
-		.connect_timeout(MEDIA_CONNECT_TIMEOUT)
-		.build()
-		.context("動画の取得に使う HTTP クライアントを作れません")?;
-	let length = HttpStreamLength::new(
-		media_http.clone(),
-		Duration::from_secs(config.playback.chunk_fetch_timeout_secs),
-	);
-	// SoundCloud とニコニコ動画の一覧・鍵・断片と、SoundCloud の短縮リンクの取得に使う。
-	// 転送はたどらない (許可の外のホストへ要求を送らないため)。上限は要求ごとに付ける
-	let hls_http = reqwest::Client::builder()
-		.redirect(reqwest::redirect::Policy::none())
-		.connect_timeout(MEDIA_CONNECT_TIMEOUT)
-		.build()
-		.context("SoundCloud とニコニコ動画の取得に使う HTTP クライアントを作れません")?;
-	let cached = Arc::new(CachedResolver::new(
-		Arc::clone(pool) as Arc<dyn WorkerClient>,
-		database.handles.clone(),
-		Arc::new(length),
-		config.cache.clone(),
-		config.playback.clone(),
-		catalog
-			.get(config.defaults.lang)
-			.render(LOADING_TITLE_KEY, &[]),
-	));
-	// 添付と直リンクの確かめと取得で 1 つを共有する。断る範囲は本番のフィルタに固定する (設定で外せない)
-	let guarded = guarded_client(AddressFilter::production(), config.direct.max_redirects)
-		.context("音声ファイルの取得に使う HTTP クライアントを作れません")?;
-
+	let clients = build_media_clients(config)?;
 	let http = Arc::new(Client::new(token.to_owned()));
 	let current_user = async {
 		let response = http
@@ -655,49 +697,9 @@ async fn connect(
 		Duration::from_secs(config.direct.discord_fetch_timeout_secs),
 	));
 	let attachments: Arc<dyn AttachmentSource> = attachments;
-	let direct = Arc::new(DirectResolver::new(
-		guarded.clone(),
-		config.direct.clone(),
-		config.playback.clone(),
-		database.handles.clone(),
-		Arc::clone(&attachments),
-	));
-	let soundcloud = Arc::new(SoundCloudResolver::new(
-		Arc::clone(&cached),
-		hls_http.clone(),
-		config.soundcloud.clone(),
-	));
-	let niconico = Arc::new(NiconicoResolver::new(
-		Arc::clone(&cached),
-		hls_http.clone(),
-		config.niconico.clone(),
-	));
-	let resolver = Arc::new(RoutingResolver::new(cached, direct, soundcloud, niconico));
-
-	// SoundCloud とニコニコ動画の断片の取得も、目録を作るときと同じ転送をたどらない Client で行う。
-	// 一覧の取り直しの上限は、チャンクの 1 回の取得の上限と同じ (どちらも配信元への 1 回の HTTP の要求のため)
-	let inputs = Arc::new(InputFactory {
-		client: media_http,
-		guarded_client: guarded,
-		hls_client: hls_http,
-		refresher: Arc::clone(&resolver) as Arc<dyn UrlRefresher>,
-		chunk: ChunkConfig::from_config(config),
-		hls_soundcloud: HlsRefreshConfig::soundcloud_from_config(config),
-		hls_niconico: HlsRefreshConfig::niconico_from_config(config),
-		pipe: Arc::clone(pipe),
-		job: Arc::clone(job),
-		watch_url: config.ui.watch_url.clone(),
-	});
+	let resolver = build_resolver(config, catalog, database, pool, &clients, &attachments);
 	let leaves = Arc::new(LeaveWatch::new(bot_id));
-	let audio = Arc::new(
-		SongbirdBackend::new(
-			Arc::clone(&songbird),
-			inputs,
-			config.voice.clone(),
-			Duration::from_secs(config.gateway.event_send_timeout_secs),
-		)
-		.with_leave_watch(Arc::clone(&leaves)),
-	);
+	let audio = build_audio(config, &songbird, &leaves, clients, &resolver, pipe, job);
 	let notifier = Arc::new(DiscordNotifier::new(
 		Arc::clone(&http),
 		Arc::clone(&cache),
@@ -754,6 +756,157 @@ async fn connect(
 		shard_stop,
 		shard_task,
 	})
+}
+
+/// 音源の取得に使う HTTP クライアント。解決と再生の入力で同じものを使い、接続を使い回す。
+struct MediaClients {
+	/// チャンクの取得と全長の取得
+	media: reqwest::Client,
+	/// SoundCloud とニコニコ動画の一覧・鍵・断片。転送をたどらない
+	hls: reqwest::Client,
+	/// 添付と直リンク。LAN などのアドレスを断る
+	guarded: GuardedClient,
+}
+
+/// 音源の取得に使う HTTP クライアントを作る。
+///
+/// # 引数
+/// - `config`: 設定
+///
+/// # エラー
+/// クライアントを作れない (TLS の初期化の失敗など)
+///
+/// # 例
+/// `let clients = build_media_clients(&config)?;`
+fn build_media_clients(config: &Config) -> anyhow::Result<MediaClients> {
+	// チャンクの取得と全長の取得で 1 つを共有し、googlevideo への TLS 接続を使い回す。
+	// 上限は要求ごとに付ける。Client::new は TLS の初期化の失敗で panic するため builder で作る
+	let media = reqwest::Client::builder()
+		.connect_timeout(MEDIA_CONNECT_TIMEOUT)
+		.build()
+		.context("動画の取得に使う HTTP クライアントを作れません")?;
+	// SoundCloud とニコニコ動画の一覧・鍵・断片と、SoundCloud の短縮リンクの取得に使う。
+	// 転送はたどらない (許可の外のホストへ要求を送らないため)。上限は要求ごとに付ける
+	let hls = reqwest::Client::builder()
+		.redirect(reqwest::redirect::Policy::none())
+		.connect_timeout(MEDIA_CONNECT_TIMEOUT)
+		.build()
+		.context("SoundCloud とニコニコ動画の取得に使う HTTP クライアントを作れません")?;
+	// 添付と直リンクの確かめと取得で 1 つを共有する。断る範囲は本番のフィルタに固定する (設定で外せない)
+	let guarded = guarded_client(AddressFilter::production(), config.direct.max_redirects)
+		.context("音声ファイルの取得に使う HTTP クライアントを作れません")?;
+	Ok(MediaClients {
+		media,
+		hls,
+		guarded,
+	})
+}
+
+/// 音源の種類で振り分ける解決役を作る。
+///
+/// # 引数
+/// - `config`: 設定
+/// - `catalog`: 言語ごとのメッセージ表 (題名が分かるまでの仮の題名に使う)
+/// - `database`: 開いた DB
+/// - `pool`: ワーカーのプール
+/// - `clients`: 音源の取得に使う HTTP クライアント
+/// - `attachments`: 添付のメッセージの取り直し役
+///
+/// # 戻り値
+/// 解決役
+///
+/// # 例
+/// `let resolver = build_resolver(config, catalog, database, pool, &clients, &attachments);`
+fn build_resolver(
+	config: &Config,
+	catalog: &MessageCatalog,
+	database: &Database,
+	pool: &Arc<WorkerPool>,
+	clients: &MediaClients,
+	attachments: &Arc<dyn AttachmentSource>,
+) -> Arc<RoutingResolver> {
+	let length = HttpStreamLength::new(
+		clients.media.clone(),
+		Duration::from_secs(config.playback.chunk_fetch_timeout_secs),
+	);
+	let cached = Arc::new(CachedResolver::new(
+		Arc::clone(pool) as Arc<dyn WorkerClient>,
+		database.handles.clone(),
+		Arc::new(length),
+		config.cache.clone(),
+		config.playback.clone(),
+		catalog
+			.get(config.defaults.lang)
+			.render(LOADING_TITLE_KEY, &[]),
+	));
+	let direct = Arc::new(DirectResolver::new(
+		clients.guarded.clone(),
+		config.direct.clone(),
+		config.playback.clone(),
+		database.handles.clone(),
+		Arc::clone(attachments),
+	));
+	let soundcloud = Arc::new(SoundCloudResolver::new(
+		Arc::clone(&cached),
+		clients.hls.clone(),
+		config.soundcloud.clone(),
+	));
+	let niconico = Arc::new(NiconicoResolver::new(
+		Arc::clone(&cached),
+		clients.hls.clone(),
+		config.niconico.clone(),
+	));
+	Arc::new(RoutingResolver::new(cached, direct, soundcloud, niconico))
+}
+
+/// 音声のバックエンドを作る。
+///
+/// # 引数
+/// - `config`: 設定
+/// - `songbird`: 声の接続の管理
+/// - `leaves`: 退出の知らせの見張り (Shard の受信ループと共有する)
+/// - `clients`: 音源の取得に使う HTTP クライアント
+/// - `resolver`: 期限の切れた URL を取り直す解決役
+/// - `pipe`: PipeInput の起動方法 (更新で入れ替わる)
+/// - `job`: PipeInput の子を入れる Job
+///
+/// # 戻り値
+/// 音声のバックエンド
+///
+/// # 例
+/// `let audio = build_audio(config, &songbird, &leaves, clients, &resolver, pipe, job);`
+fn build_audio(
+	config: &Config,
+	songbird: &Arc<Songbird>,
+	leaves: &Arc<LeaveWatch>,
+	clients: MediaClients,
+	resolver: &Arc<RoutingResolver>,
+	pipe: &Arc<ArcSwap<PipeSpec>>,
+	job: &Arc<Job>,
+) -> Arc<SongbirdBackend> {
+	// SoundCloud とニコニコ動画の断片の取得も、目録を作るときと同じ転送をたどらない Client で行う。
+	// 一覧の取り直しの上限は、チャンクの 1 回の取得の上限と同じ (どちらも配信元への 1 回の HTTP の要求のため)
+	let inputs = Arc::new(InputFactory {
+		client: clients.media,
+		guarded_client: clients.guarded,
+		hls_client: clients.hls,
+		refresher: Arc::clone(resolver) as Arc<dyn UrlRefresher>,
+		chunk: ChunkConfig::from_config(config),
+		hls_soundcloud: HlsRefreshConfig::soundcloud_from_config(config),
+		hls_niconico: HlsRefreshConfig::niconico_from_config(config),
+		pipe: Arc::clone(pipe),
+		job: Arc::clone(job),
+		watch_url: config.ui.watch_url.clone(),
+	});
+	Arc::new(
+		SongbirdBackend::new(
+			Arc::clone(songbird),
+			inputs,
+			config.voice.clone(),
+			Duration::from_secs(config.gateway.event_send_timeout_secs),
+		)
+		.with_leave_watch(Arc::clone(leaves)),
+	)
 }
 
 /// Songbird の設定を作る。ミキサーのスケジューラを `MIXERS_PER_THREAD` 件ごとのスレッドにする。
@@ -1028,8 +1181,8 @@ fn watch_console_end<S: ConsoleEndSignal>(
 
 /// 終了の各段を、全体で `shutdown.timeout_secs` の期限の中で順に行う。
 ///
-/// - 順序: 受付の停止と Scheduler への停止の合図 → 全アクターの `Shutdown` → DB を空にして閉じる →
-///   ワーカーの終了 → Scheduler の終わりを待つ → Shard を閉じる (合図を送り、受信ループの終わりを待つ)
+/// - 順序: 受付の停止 → 管理画面の終了 (使っていれば。残りの接続は短い時間で切る) → Scheduler への停止の合図 →
+///   全アクターの `Shutdown` → DB を空にして閉じる → ワーカーの終了 → Scheduler の終わりを待つ → Shard を閉じる (合図を送り、受信ループの終わりを待つ)
 /// - アクターの段は `actors_deadline` の期限で打ち切り、DB の段に `DB_STAGE_RESERVE` を残す
 /// - 各段は `deadline` までの残りの時間で打ち切り、超えたら警告して次の段へ進む。
 ///   期限を過ぎた後の段も、合図を送るなどの即時の処理は行う
@@ -1294,4 +1447,50 @@ fn ensure_parent_dir(path: &Path) -> anyhow::Result<()> {
 		}
 	}
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// 再起動の途中に停止の命令が届いたら、起動し直さずに終わること。
+	#[test]
+	fn stop_request_wins_over_restart() {
+		assert_eq!(
+			run_end(StopReason::Restart, false).unwrap(),
+			RunEnd::Restart
+		);
+		assert_eq!(run_end(StopReason::Restart, true).unwrap(), RunEnd::Stopped);
+	}
+
+	/// 前の設定へ戻した日時を、指定の時間帯で出すこと。範囲の外でも落ちないこと。
+	#[test]
+	fn rollback_time_is_readable() {
+		let japan = || jiff::tz::TimeZone::fixed(jiff::tz::offset(9));
+		assert_eq!(
+			rolled_back_at(1_798_642_800, japan()),
+			"2026-12-31 00:00:00"
+		);
+		assert_eq!(rolled_back_at(i64::MAX, japan()), i64::MAX.to_string());
+	}
+
+	/// ほかのきっかけの終わり方は、停止の命令の有無で変わらないこと。
+	#[test]
+	fn other_reasons_ignore_stop_request() {
+		for stop_requested in [false, true] {
+			for reason in [
+				StopReason::Signal,
+				StopReason::ConsoleClosed,
+				StopReason::ServiceStop,
+				StopReason::Requested,
+			] {
+				assert_eq!(run_end(reason, stop_requested).unwrap(), RunEnd::Stopped);
+			}
+			let fatal = StopReason::ShardEnded(Ok(ShardExit::Fatal {
+				close_code: Some(4014),
+			}));
+			let error = run_end(fatal, stop_requested).unwrap_err();
+			assert!(error.to_string().contains("4014"), "{error}");
+		}
+	}
 }
