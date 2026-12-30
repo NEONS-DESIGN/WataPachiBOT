@@ -22,6 +22,7 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
@@ -33,6 +34,8 @@ const ALLOWED_SCHEMES: &[&str] = &["http", "https"];
 
 /// 名前の解決に渡すポート。reqwest が URL のポート (無ければスキームの既定) に置き換える。
 const RESOLVE_PORT: u16 = 0;
+/// 接続 (TCP と TLS) の確立の上限。つながらない相手で、要求ごとの上限を 1 回の試行で使い切らないようにする。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 断る IPv4 の範囲 (先頭のアドレスと接頭辞の長さ)。
 ///
@@ -555,7 +558,7 @@ impl GuardedClient {
 ///
 /// - 名前の解決で断るアドレスを捨て、転送の行き先ごとに `check_url` を当てる
 /// - 環境変数やシステムの代理を使わない
-/// - タイムアウトは付けない。呼び出し側が要求ごとに付ける
+/// - 接続の確立だけに上限 (`CONNECT_TIMEOUT`) を付ける。要求の全体の上限は呼び出し側が要求ごとに付ける
 /// - rustls の暗号プロバイダを入れた後に呼ぶ (入れる前に呼ぶと reqwest が panic する)
 ///
 /// # 引数
@@ -582,6 +585,7 @@ pub fn guarded_client(
 		})
 		.redirect(redirect_policy(filter.clone(), max_redirects))
 		.no_proxy()
+		.connect_timeout(CONNECT_TIMEOUT)
 		.build()
 		.map_err(|error| GuardError::Build(error.to_string()))?;
 	Ok(GuardedClient { inner, filter })

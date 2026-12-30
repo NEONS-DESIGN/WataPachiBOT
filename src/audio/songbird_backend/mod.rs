@@ -43,17 +43,13 @@
 //! session.disconnect().await?;
 //! ```
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use reqwest::Url;
 use songbird::events::{CoreEvent, Event, EventContext, EventData, EventHandler, TrackEvent};
-use songbird::input::Input;
 use songbird::tracks::{ControlError, PlayMode, Track, TrackHandle, TrackState};
 use songbird::{Call, Songbird};
 use tokio::sync::{mpsc, Mutex, OwnedMutexGuard};
@@ -63,27 +59,26 @@ use crate::audio::backend::{
 	AudioBackend, AudioError, AudioEvent, DisconnectKind, PlayRequest, TrackId, VoiceHealth,
 	VoiceSession,
 };
-use crate::audio::chunked::{ChunkCancel, ChunkConfig, ChunkFailure, ChunkedRequest, UrlRefresher};
-use crate::audio::first_chunk::{FirstChunk, FirstChunks};
-use crate::audio::hls::{HlsIndex, HlsRefreshConfig, HlsRequest};
+use crate::audio::first_chunk::FirstChunks;
 use crate::audio::limits::VoiceLimits;
-use crate::audio::pipe::{PipeCancel, PipeInput, PipeSpec};
 use crate::audio::watch::ReadActivity;
 use crate::config::VoiceConfig;
-use crate::db::now_secs;
-use crate::domain::{ChannelId, GuildId, ResolvedStream, TrackKey, TrackKind};
+use crate::domain::{ChannelId, GuildId, ResolvedStream};
 use crate::guild::message::GuildMessage;
-use crate::net::guard::GuardedClient;
-use crate::platform::job::Job;
 
 mod events;
 mod gate;
+mod inputs;
 mod leave;
+mod owners;
 mod port;
 
 pub use port::{CallPort, SongbirdPort};
 
+pub use inputs::{BuiltInput, InputCancel, InputFactory};
 pub use leave::{LeaveWait, LeaveWatch};
+pub use owners::CallOwners;
+use owners::NO_OWNER;
 
 pub use events::{
 	disconnect_is_left, disconnect_kind, ended_event, is_left_channel, moved_channel, must_deliver,
@@ -91,8 +86,6 @@ pub use events::{
 };
 pub use gate::{effective_position, track_start_ready, TrackGate};
 
-/// `watch_url` の中で動画 ID に置き換える部分。
-const VIDEO_ID_PLACEHOLDER: &str = "{id}";
 /// `TrackId` の払い出しの最初の値。
 const FIRST_TRACK_ID: u64 = 1;
 /// Songbird が失敗の中身を伝えなかったときの `TrackFailed` の文言。
@@ -100,344 +93,6 @@ const UNKNOWN_PLAY_ERROR: &str = "曲の再生でエラーが起きました";
 /// 位置の問い合わせで、入力の 1 回の読み取りがこれより長く続いていたら、取得の待ちで止まっているとみなす。
 /// 通常の読み取りはバッファから写すだけで一瞬で終わる。設定項目に無いため固定値にする。
 const INPUT_STALL_GRACE: Duration = Duration::from_millis(500);
-/// 添付と直リンクの曲に PipeInput を求められたときの `AudioError::Failed` の文言。
-const MSG_NO_PIPE_FOR_DIRECT: &str = "添付と音声ファイルの URL は PipeInput で再生しません";
-/// 添付と直リンクの曲の URL が URL として読めないときの文言。
-const MSG_INVALID_STREAM_URL: &str = "音声ファイルの URL を読めません";
-/// 添付と直リンクの曲の URL が守りの確認を通らないときの文言 (URL は入れない)。
-const MSG_BLOCKED_STREAM_URL: &str = "音声ファイルの URL へは接続しません";
-
-/// 入力の取得の取り消しの口。
-#[derive(Clone)]
-pub enum InputCancel {
-	/// `ChunkedRequest` の取得の取り消し
-	Chunk(ChunkCancel),
-	/// PipeInput の子のプロセスツリーの終了
-	Pipe(PipeCancel),
-}
-
-impl InputCancel {
-	/// 取得を取り消す。2 回目以降は何もしない。
-	///
-	/// # 呼び出し例
-	/// `built.cancel.cancel();`
-	pub fn cancel(&self) {
-		match self {
-			Self::Chunk(cancel) => cancel.cancel(),
-			Self::Pipe(cancel) => cancel.cancel(),
-		}
-	}
-
-	/// 取り消したか。
-	///
-	/// # 呼び出し例
-	/// `assert!(built.cancel.is_cancelled());`
-	pub fn is_cancelled(&self) -> bool {
-		match self {
-			Self::Chunk(cancel) => cancel.is_cancelled(),
-			Self::Pipe(cancel) => cancel.is_cancelled(),
-		}
-	}
-}
-
-/// `InputFactory::build` が作った入力と、その付属物。
-pub struct BuiltInput {
-	/// Songbird の入力
-	pub input: Input,
-	/// 入力の失敗の記録。曲の終わりに見て `TrackEnded` か `TrackFailed` かを決める
-	pub failure: ChunkFailure,
-	/// 取得の取り消しの口
-	pub cancel: InputCancel,
-	/// ミキサーの読み取りの見張り
-	pub activity: ReadActivity,
-}
-
-/// 再生の入力を作る。`SongbirdBackend` が全セッションで共有する。
-///
-/// 呼び出し方:
-/// ```ignore
-/// let built = inputs.build(&request)?;
-/// ```
-pub struct InputFactory {
-	/// YouTube と Bandcamp の取得に使う Client
-	pub client: reqwest::Client,
-	/// 添付と直リンクの取得に使う、LAN などのアドレスを断る Client
-	pub guarded_client: GuardedClient,
-	/// SoundCloud とニコニコ動画の一覧・鍵・断片の取得に使う、転送をたどらない Client
-	pub hls_client: reqwest::Client,
-	pub refresher: Arc<dyn UrlRefresher>,
-	pub chunk: ChunkConfig,
-	/// SoundCloud の一覧の取り直しの設定 (`[soundcloud]` の許可のホストと断片の数の上限、上限時間。暗号化は断る)
-	pub hls_soundcloud: HlsRefreshConfig,
-	/// ニコニコ動画の一覧の取り直しの設定 (`[niconico]` の許可のホストと断片の数の上限、上限時間。AES-128 を受け付ける)
-	pub hls_niconico: HlsRefreshConfig,
-	/// PipeInput の起動方法。更新で環境が替わると入れ替わるため、`build` のたびに読む
-	pub pipe: Arc<ArcSwap<PipeSpec>>,
-	pub job: Arc<Job>,
-	/// PipeInput に渡す URL の雛形 (ui.watch_url)。`{id}` を動画 ID に置き換える
-	pub watch_url: String,
-}
-
-impl InputFactory {
-	/// 要求から Songbird の入力を作る。
-	///
-	/// - `use_pipe` なら `PipeInput` を起動する。起動の方法と URL は `pipe_target` で決める。
-	///   子の起動を伴う同期の処理のため、非同期の文脈からは `spawn_blocking` の中で呼ぶ
-	/// - 解決結果が断片の目録 (`hls`) を持てば、`HlsRequest` を転送をたどらない Client (`hls_client`) で作る。
-	///   取り直しの設定は曲の種類で選ぶ (ニコニコ動画は `hls_niconico`、それ以外は `hls_soundcloud`)。
-	///   音声の層からは `ChunkedRequest` と同じに見える (取り消しは `InputCancel::Chunk`)
-	/// - そうでなければ `request.stream` から `ChunkedRequest` を作る。通信は最初の読み取りまで行わない
-	/// - 添付と直リンクの曲は PipeInput にしない。`ChunkedRequest` は、URL を `GuardedClient::check` で
-	///   確かめてから守りの Client で作る (IP の直書きの LAN のアドレスは名前の解決を通らないため)
-	///
-	/// # 引数
-	/// - `request`: 再生の要求
-	///
-	/// # 戻り値
-	/// 入力、失敗の記録 (曲の終わりに見る)、取り消しの口、読み取りの見張り
-	///
-	/// # エラー
-	/// `AudioError::Failed`: `use_pipe` でなく `stream` が無い、`PipeInput` の起動に失敗した、
-	/// 添付と直リンクの曲に `use_pipe` を求められた、その URL が読めないか確認を通らない。
-	/// 確認を通らないときは要求を送らない
-	///
-	/// # 例
-	/// `let built = inputs.build(&request)?;`
-	pub fn build(&self, request: &PlayRequest) -> Result<BuiltInput, AudioError> {
-		self.build_warmed(request, None)
-	}
-
-	/// 要求から Songbird の入力を作る。接続の待ちの間に取り始めた最初のチャンクがあれば使う。
-	///
-	/// - 入力の作り方は `build` と同じ
-	/// - `first_chunks` が与えられ、YouTube などの `ChunkedRequest` で流す曲 (添付と直リンク・断片の目録・PipeInput を除く) なら、
-	///   曲と URL に合う預けを取り出して入力に渡す (`ChunkedRequest::with_first_chunk`)。
-	///   入力の最初の取得は、範囲が合えば要求の代わりにその結果を使う
-	///
-	/// # 引数
-	/// - `request`: 再生の要求
-	/// - `first_chunks`: 最初のチャンクの預かり。None なら使わない
-	///
-	/// # 戻り値
-	/// 入力、失敗の記録、取り消しの口、読み取りの見張り
-	///
-	/// # エラー
-	/// `build` と同じ
-	///
-	/// # 例
-	/// `let built = inputs.build_warmed(&request, Some(&first_chunks))?;`
-	pub fn build_warmed(
-		&self,
-		request: &PlayRequest,
-		first_chunks: Option<&FirstChunks>,
-	) -> Result<BuiltInput, AudioError> {
-		let guarded = request.key.kind().is_user_file();
-		if request.use_pipe {
-			if guarded {
-				return Err(AudioError::Failed(MSG_NO_PIPE_FOR_DIRECT.to_owned()));
-			}
-			let (spec, url) = self.pipe_target(&request.key);
-			let pipe = PipeInput::spawn(&spec, &url, &self.job)?;
-			let failure = pipe.failure();
-			let cancel = InputCancel::Pipe(pipe.cancel_handle());
-			let activity = pipe.read_activity();
-			return Ok(BuiltInput {
-				input: pipe.into_input(),
-				failure,
-				cancel,
-				activity,
-			});
-		}
-		let Some(stream) = request.stream.clone() else {
-			return Err(AudioError::Failed(format!(
-				"解決結果が無いため再生できません: {}",
-				request.key.log_label()
-			)));
-		};
-		// 添付と直リンクの曲は目録を持たない (SoundCloud とニコニコ動画の解決だけが作る)。持っていても守りの道を通す
-		if let (false, Some(index)) = (guarded, stream.hls.clone()) {
-			let hls = self.hls_config_for(request.key.kind()).clone();
-			return Ok(self.build_hls(stream, index, hls));
-		}
-		let (client, first) = if guarded {
-			(self.checked_client(&stream.url)?, None)
-		} else {
-			let first = first_chunks.and_then(|chunks| chunks.take(&stream.key, &stream.url));
-			(self.client.clone(), first)
-		};
-		let chunked = ChunkedRequest::new(
-			client,
-			stream,
-			Arc::clone(&self.refresher),
-			self.chunk.clone(),
-		)
-		.with_first_chunk(first);
-		let failure = chunked.failure();
-		let cancel = InputCancel::Chunk(chunked.cancel_handle());
-		let activity = chunked.read_activity();
-		Ok(BuiltInput {
-			input: Input::from(chunked),
-			failure,
-			cancel,
-			activity,
-		})
-	}
-
-	/// PipeInput の起動の方法と、yt-dlp に渡す URL を決める。
-	///
-	/// - URL は、YouTube は `watch_url` の `{id}` を動画 ID にしたもの、それ以外 (SoundCloud・Bandcamp・
-	///   ニコニコ動画) は識別子の URL そのもの (SoundCloud はページの形も番号の形も yt-dlp が扱う)
-	/// - SoundCloud の曲は Cookie の指定 (`PipeSpec::cookie_args`) を外す (ブラウザのログインの Cookie を使わない)。
-	///   YouTube・Bandcamp・ニコニコ動画は設定のまま付ける
-	/// - 起動の方法は更新で入れ替わるため、呼ぶたびに今のものを読む
-	///
-	/// # 引数
-	/// - `key`: 曲の識別子 (添付と直リンクは PipeInput にしないため、呼び出し側で除く)
-	///
-	/// # 戻り値
-	/// 起動の方法と URL
-	///
-	/// # 例
-	/// ```ignore
-	/// let (spec, url) = inputs.pipe_target(&request.key);
-	/// let pipe = PipeInput::spawn(&spec, &url, &job)?;
-	/// ```
-	pub fn pipe_target(&self, key: &TrackKey) -> (PipeSpec, String) {
-		let kind = key.kind();
-		let url = match kind {
-			TrackKind::YouTube => self.watch_url.replace(VIDEO_ID_PLACEHOLDER, &key.0),
-			_ => key.0.clone(),
-		};
-		let spec = self.pipe.load();
-		let spec = if kind == TrackKind::SoundCloud {
-			spec.without_cookies()
-		} else {
-			PipeSpec::clone(&spec)
-		};
-		(spec, url)
-	}
-
-	/// 曲の種類に合う一覧の取り直しの設定を返す。
-	///
-	/// - ニコニコ動画は `hls_niconico`、それ以外 (目録を作るのは SoundCloud だけ) は `hls_soundcloud`
-	///
-	/// # 引数
-	/// - `kind`: 曲の種類
-	///
-	/// # 戻り値
-	/// 取り直しの設定
-	///
-	/// # 例
-	/// `let hls = self.hls_config_for(request.key.kind()).clone();`
-	fn hls_config_for(&self, kind: TrackKind) -> &HlsRefreshConfig {
-		match kind {
-			TrackKind::Niconico => &self.hls_niconico,
-			_ => &self.hls_soundcloud,
-		}
-	}
-
-	/// YouTube の解決結果の最初のチャンク (`[0, 読み手が待つ取得の大きさ)`) を取り始め、`first_chunks` に預ける。待たずに返る。
-	///
-	/// - 接続の完了を待つ間に最初の取得 (TLS の接続の確立を含む) を済ませ、接続の後の最初の音を早めるためのもの
-	/// - `ChunkedRequest` と同じ Client (`client`) と設定 (`chunk`) で取る。取得の確かめも入力の要求と同じ
-	///   (`FirstChunk::spawn`)。再生の入力は `build_warmed` で預けを受け取る
-	/// - 対象は YouTube の、`ChunkedRequest` で流す曲だけ (断片の目録・ライブ配信・https 以外は除く)。
-	///   `available_at` がまだ先の URL は 403 を返すため取らない
-	/// - 使われなかった預けは `first_chunks` の期限で捨てられ、取得も止まる
-	/// - 同じ曲と URL の預けがあれば取り直さない (温めが重なっても、取り始めた取得を捨てないため)
-	/// - tokio のランタイムの中で呼ぶ
-	///
-	/// # 引数
-	/// - `stream`: すぐ再生する曲の解決結果
-	/// - `first_chunks`: 預け先 (音声のバックエンドが 1 つ持つ)
-	///
-	/// # 例
-	/// `inputs.warm_up(&stream, &first_chunks);`
-	pub fn warm_up(&self, stream: &ResolvedStream, first_chunks: &Arc<FirstChunks>) {
-		let chunked =
-			stream.key.kind() == TrackKind::YouTube && !stream.uses_pipe() && stream.hls.is_none();
-		let available = stream
-			.available_at
-			.is_none_or(|available_at| available_at <= now_secs());
-		if !chunked || !available || first_chunks.contains(&stream.key, &stream.url) {
-			return;
-		}
-		if let Some(chunk) = FirstChunk::spawn(&self.client, stream, &self.chunk) {
-			first_chunks.store(stream.key.clone(), stream.url.clone(), chunk);
-		}
-	}
-
-	/// 断片の目録から `HlsRequest` の入力を作る。通信は最初の中身の読み取りまで行わない。
-	///
-	/// - 取得は転送をたどらない `hls_client` で行う (許可の外のホストへ要求を送らないため)
-	/// - 取り直しは `refresher` と、曲の種類で選んだ設定 (`hls`) で行う
-	///
-	/// # 引数
-	/// - `stream`: 解決結果 (取り直しに識別子と形式を使う)
-	/// - `index`: 解決結果の断片の目録
-	/// - `hls`: 曲の種類に合う一覧の取り直しの設定 (`hls_config_for`)
-	///
-	/// # 戻り値
-	/// 入力、失敗の記録、取り消しの口 (`InputCancel::Chunk`)、読み取りの見張り
-	///
-	/// # 例
-	/// `return Ok(self.build_hls(stream, index, hls));`
-	fn build_hls(
-		&self,
-		stream: ResolvedStream,
-		index: Arc<HlsIndex>,
-		hls: HlsRefreshConfig,
-	) -> BuiltInput {
-		let hls = HlsRequest::new(
-			self.hls_client.clone(),
-			stream,
-			index,
-			Arc::clone(&self.refresher),
-			self.chunk.clone(),
-			hls,
-		);
-		let failure = hls.failure();
-		let cancel = InputCancel::Chunk(hls.cancel_handle());
-		let activity = hls.read_activity();
-		BuiltInput {
-			input: Input::from(hls),
-			failure,
-			cancel,
-			activity,
-		}
-	}
-
-	/// 添付と直リンクの URL を確かめ、取得に使う守りの Client を返す。
-	///
-	/// - 断ったときはホストと確かめの誤り (断ったアドレスを含む) だけを WARN に出す。
-	///   URL の全体は署名を含みうるため、ログにもエラーの文言にも出さない
-	///
-	/// # 引数
-	/// - `url`: 解決結果の URL
-	///
-	/// # 戻り値
-	/// 確かめを通った URL の取得に使う Client
-	///
-	/// # エラー
-	/// `AudioError::Failed`: URL が読めない、または `GuardedClient::check` を通らない
-	///
-	/// # 例
-	/// `let client = self.checked_client(&stream.url)?;`
-	fn checked_client(&self, url: &str) -> Result<reqwest::Client, AudioError> {
-		let parsed =
-			Url::parse(url).map_err(|_| AudioError::Failed(MSG_INVALID_STREAM_URL.to_owned()))?;
-		if let Err(error) = self.guarded_client.check(&parsed) {
-			tracing::warn!(
-				host = parsed.host_str().unwrap_or(""),
-				%error,
-				"音声ファイルの URL を確かめた結果、取得を断りました"
-			);
-			return Err(AudioError::Failed(MSG_BLOCKED_STREAM_URL.to_owned()));
-		}
-		Ok(self.guarded_client.prechecked_client())
-	}
-}
-
 /// 曲のイベントのうち、ハンドラが扱うもの。
 #[derive(Debug, Clone, Copy)]
 enum TrackHook {
@@ -1375,91 +1030,8 @@ impl Drop for SongbirdSession {
 	}
 }
 
-/// 持ち主がいないことを表すセッションの通し番号。
-const NO_OWNER: u64 = 0;
 /// 参加の間に同じサーバーの新しい接続が始まり、この接続を諦めたときのエラーの文言。
 const SUPERSEDED_CONNECT: &str = "新しい接続が始まったため、この接続を諦めました";
-
-/// サーバーごとの Call の持ち主 (セッションの通し番号) の記録。
-///
-/// - Songbird の Call はサーバーに 1 つで、同じサーバーのセッションはそれを共有する。
-///   古いセッションの `disconnect` が新しいセッションの Call を止めたり消したりしないよう、
-///   最後に接続を始めたセッションだけを持ち主とする
-/// - サーバーごとに非同期のロックを持つ。持ち主の確認と Call の後始末をまとめて行うため
-///
-/// 呼び出し方:
-/// ```ignore
-/// let owners = CallOwners::default();
-/// let serial = owners.claim(guild).await;
-/// assert!(owners.is_owner(guild, serial).await);
-/// ```
-#[derive(Default)]
-pub struct CallOwners {
-	last_serial: AtomicU64,
-	guilds: std::sync::Mutex<HashMap<GuildId, Arc<Mutex<u64>>>>,
-}
-
-impl CallOwners {
-	/// サーバーの持ち主の欄を返す。無ければ作る。
-	fn entry(&self, guild: GuildId) -> Arc<Mutex<u64>> {
-		let mut guilds = self
-			.guilds
-			.lock()
-			.unwrap_or_else(std::sync::PoisonError::into_inner);
-		Arc::clone(
-			guilds
-				.entry(guild)
-				.or_insert_with(|| Arc::new(Mutex::new(NO_OWNER))),
-		)
-	}
-
-	/// サーバーの持ち主の欄をロックする。後始末の間、新しい持ち主を待たせる。
-	///
-	/// # 例
-	/// `let mut guard = owners.lock(guild).await; if *guard == serial { ... }`
-	async fn lock(&self, guild: GuildId) -> OwnedMutexGuard<u64> {
-		self.entry(guild).lock_owned().await
-	}
-
-	/// 新しい通し番号を払い出し、サーバーの持ち主にする。接続を始めるときに呼ぶ。
-	///
-	/// - 前の持ち主の後始末 (`disconnect` の `remove`) が進行中なら、その終わりを待つ
-	///
-	/// # 戻り値
-	/// このセッションの通し番号 (0 にはならない)
-	///
-	/// # 例
-	/// `let serial = owners.claim(guild).await;`
-	pub async fn claim(&self, guild: GuildId) -> u64 {
-		let serial = self.last_serial.fetch_add(1, Ordering::SeqCst) + 1;
-		*self.lock(guild).await = serial;
-		serial
-	}
-
-	/// `serial` が今のサーバーの持ち主か。
-	///
-	/// # 例
-	/// `if owners.is_owner(guild, serial).await { ... }`
-	pub async fn is_owner(&self, guild: GuildId, serial: u64) -> bool {
-		*self.lock(guild).await == serial
-	}
-
-	/// `serial` が持ち主なら手放す。持ち主でなければ何もしない。
-	///
-	/// # 戻り値
-	/// 手放したら true
-	///
-	/// # 例
-	/// `owners.release(guild, serial).await;`
-	pub async fn release(&self, guild: GuildId, serial: u64) -> bool {
-		let mut guard = self.lock(guild).await;
-		let owned = *guard == serial;
-		if owned {
-			*guard = NO_OWNER;
-		}
-		owned
-	}
-}
 
 /// Songbird による `AudioBackend`。
 ///
