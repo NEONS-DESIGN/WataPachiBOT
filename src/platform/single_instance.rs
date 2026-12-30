@@ -26,6 +26,10 @@ pub const MUTEX_NAME: &str = "Global\\WataPachiBOT";
 /// - 0 (正常)、1 (失敗)、2 (使い方の誤り) と重ねない
 pub const EXIT_CODE_ALREADY_RUNNING: u8 = 3;
 
+/// 再起動を頼まれて終えたときの、実行ファイルの終了コード。
+/// - 起動スクリプト (tools/start.ps1 の `$ExitCodeRestart`) はこの値で、待たずに起動し直す。値を変えるときは両方を変える
+pub const EXIT_CODE_RESTART: u8 = 4;
+
 /// エラーの連なり (`context` で包んだ元を含む) に、二重起動 (`AlreadyRunning`) があるか。
 ///
 /// - 包む側が `anyhow!("...")` で文字列にしていると型が失われ、見つけられない。

@@ -19,6 +19,7 @@
 //! - 相対パスはカレントディレクトリ基準 (実行ファイルの場所ではない)
 //! - ログの guard は実行の結果と一緒に返し、ランタイムを閉じた後に破棄する (`shutdown_runtime`)
 //! - 二重起動を防ぐミューテックスも一緒に返し、ログの guard の後に手放す
+//! - 設定を読む前に、画面から保存した設定で起動できなかったときの巻き戻し (`config_guard`) を行う
 //! - 子のモジュール: `.env` の読み取り (`env_file`)、ワーカーの起動指定と切り替え (`worker_launch`)、
 //!   `update-worker` と更新役 (`update_cli`)、ランタイムの作成と片付け (`runtime`)
 //!
@@ -29,6 +30,7 @@
 //! app::shutdown_runtime(runtime, finished)?;
 //! ```
 
+pub mod config_guard;
 mod env_file;
 mod runtime;
 mod update_cli;
@@ -87,6 +89,7 @@ pub use runtime::{build_runtime, shutdown_runtime, Finished};
 pub use update_cli::{describe_outcome, update_worker, UPDATE_WORKER_BOT_RUNNING};
 pub use worker_launch::{worker_spec, LiveSwitch};
 
+use config_guard::{check_config, ConfigGuard};
 use update_cli::build_updater;
 use worker_launch::{check_worker_files, choose_python};
 
@@ -129,6 +132,22 @@ pub const MESSAGES_DIR: &str = "messages";
 /// トークンを置く `.env` の場所 (作業ディレクトリ基準)。
 pub const ENV_PATH: &str = ".env";
 
+/// 設定の履歴など、Bot が書く記録を置くディレクトリ (作業ディレクトリ基準)。
+pub const STATE_DIR: &str = "data";
+/// 終了コードを見て起動し直す起動スクリプトの下で動いていることを示す環境変数。値は `SUPERVISED_VALUE`。
+pub const SUPERVISED_ENV: &str = "WATAPACHI_SUPERVISED";
+/// `SUPERVISED_ENV` の値。
+pub const SUPERVISED_VALUE: &str = "1";
+
+/// 正常に終わったときの、終わり方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunEnd {
+	/// 止めるように頼まれて終わった
+	Stopped,
+	/// 起動し直すように頼まれて終わった (`EXIT_CODE_RESTART` で終える)
+	Restart,
+}
+
 /// 起動に使うファイルの場所。相対パスはカレントディレクトリ基準。
 #[derive(Debug, Clone)]
 pub struct AppPaths {
@@ -138,6 +157,8 @@ pub struct AppPaths {
 	pub messages: PathBuf,
 	/// `.env` (`DISCORD_TOKEN`)
 	pub env: PathBuf,
+	/// 設定の履歴などの記録の置き場
+	pub state: PathBuf,
 }
 
 impl AppPaths {
@@ -153,6 +174,7 @@ impl AppPaths {
 			config: PathBuf::from(CONFIG_PATH),
 			messages: PathBuf::from(MESSAGES_DIR),
 			env: PathBuf::from(ENV_PATH),
+			state: PathBuf::from(STATE_DIR),
 		}
 	}
 }
@@ -195,6 +217,8 @@ enum StopReason {
 	ServiceStop,
 	/// 外からの停止の命令 (`watapachi-bot stop`) を受けた
 	Requested,
+	/// 管理画面から再起動を頼まれた
+	Restart,
 	/// Shard の受信ループが先に終わった
 	ShardEnded(Result<ShardExit, tokio::task::JoinError>),
 }
@@ -212,7 +236,7 @@ enum StopReason {
 ///
 /// # 例
 /// `let finished = runtime.block_on(app::run(AppPaths::standard()));`
-pub async fn run(paths: AppPaths) -> Finished<()> {
+pub async fn run(paths: AppPaths) -> Finished<RunEnd> {
 	run_with(paths, RunMode::Console).await
 }
 
@@ -227,7 +251,7 @@ pub async fn run(paths: AppPaths) -> Finished<()> {
 /// - `mode`: コンソールかサービスか。終了の合図の待ち方が変わる
 ///
 /// # 戻り値
-/// 実行の結果とログの guard。Ctrl+C かサービスの停止で終えたら結果は `Ok(())`
+/// 実行の結果とログの guard。止めるように頼まれて終えたら `RunEnd::Stopped`、再起動なら `RunEnd::Restart`
 ///
 /// # エラー
 /// (`Finished::result` の Err)
@@ -239,7 +263,7 @@ pub async fn run(paths: AppPaths) -> Finished<()> {
 /// ```ignore
 /// let finished = runtime.block_on(app::run_with(AppPaths::standard(), RunMode::Console));
 /// ```
-pub async fn run_with(paths: AppPaths, mode: RunMode) -> Finished<()> {
+pub async fn run_with(paths: AppPaths, mode: RunMode) -> Finished<RunEnd> {
 	let mut log_guard = None;
 	let mut instance = None;
 	let result = start_and_run(paths, mode, &mut log_guard, &mut instance).await;
@@ -268,9 +292,11 @@ async fn start_and_run(
 	mode: RunMode,
 	log_guard: &mut Option<LogGuard>,
 	instance: &mut Option<SingleInstance>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<RunEnd> {
 	install_crypto_provider();
 
+	let guard = ConfigGuard::new(&paths.config, &paths.state);
+	restore_config_if_needed(&guard);
 	let token = read_token(&paths.env)?;
 	let config = load_config(&paths.config)?;
 	let catalog = MessageCatalog::load(&paths.messages)
@@ -280,12 +306,47 @@ async fn start_and_run(
 	tracing::info!(version = env!("CARGO_PKG_VERSION"), "起動します");
 	apply_priorities(&config);
 
-	let result = run_logged(token, Arc::new(config), Arc::new(catalog), mode, instance).await;
+	if let Some(rollback) = guard.rollback() {
+		tracing::warn!(reason = %rollback.reason, "画面から保存した設定を、前の設定へ戻しています");
+	}
+	let result = run_logged(
+		token,
+		Arc::new(config),
+		Arc::new(catalog),
+		mode,
+		instance,
+		guard,
+	)
+	.await;
 	match &result {
-		Ok(()) => tracing::info!("終了しました"),
+		Ok(end) => tracing::info!(?end, "終了しました"),
 		Err(error) => tracing::error!("異常終了します: {error:#}"),
 	}
 	result
+}
+
+/// 画面から保存した設定の記録があれば、起動の回数を数え、要るなら前の設定へ戻す。
+///
+/// - 別の Bot が動いているときは何もしない (動いている Bot の設定を戻さないため)
+/// - 失敗しても起動は続ける。ログの初期化の前のため、結果は標準エラーへ書く
+///
+/// # 引数
+/// - `guard`: 設定の保存の記録
+///
+/// # 例
+/// `restore_config_if_needed(&guard);`
+fn restore_config_if_needed(guard: &ConfigGuard) {
+	if !guard.has_pending() {
+		return;
+	}
+	let Ok(_instance) = SingleInstance::acquire(MUTEX_NAME) else {
+		return;
+	};
+	match guard.before_load(check_config) {
+		Ok(None) => {}
+		Ok(Some(rollback)) => eprintln!("設定を前の内容へ戻しました: {}", rollback.reason),
+		Err(error) => eprintln!("設定の保存の記録を扱えません (このまま起動します): {error}"),
+	}
 }
 
 /// ログの初期化の後の起動と、終了までの待ち。
@@ -296,6 +357,7 @@ async fn start_and_run(
 /// - `catalog`: 言語ごとのメッセージ表
 /// - `mode`: 終了の合図の待ち方
 /// - `instance`: 取ったミューテックスを置く場所。呼び出し側がランタイムとログの片付けの後まで持つ
+/// - `guard`: 設定の保存の記録。起動の準備が終わったら確認済みにする
 ///
 /// # エラー
 /// `run_with` の「ログの初期化の後」のエラー
@@ -308,7 +370,8 @@ async fn run_logged(
 	catalog: Arc<MessageCatalog>,
 	mut mode: RunMode,
 	instance: &mut Option<SingleInstance>,
-) -> anyhow::Result<()> {
+	guard: ConfigGuard,
+) -> anyhow::Result<RunEnd> {
 	// 型のまま渡す。main が二重起動を見分けて専用の終了コードを返すため
 	*instance = Some(acquire_instance(|| {
 		anyhow::Error::new(SingleInstanceError::AlreadyRunning)
@@ -362,16 +425,31 @@ async fn run_logged(
 	} = parts;
 	let (scheduler_stop, scheduler_task) =
 		start_scheduler(&config, &job, &database, &pool, &pipe, &python);
+	let confirm = Arc::clone(&dispatcher);
+	tokio::spawn(async move {
+		confirm.wait_accepting().await;
+		guard.confirm_started();
+	});
+	// 送り手は管理画面が使う。画面が無くても受け手を終わらせないよう、最後まで持つ
+	let (restart, mut restart_receiver) = watch::channel(false);
 	match mode {
 		RunMode::Console => tracing::info!("起動しました。Ctrl+C で終了します"),
 		RunMode::Service { .. } => tracing::info!("起動しました。サービスの停止で終了します"),
 	}
 
-	let reason = wait_for_stop(&mut mode, &mut stop_request, &mut shard_task).await;
-	let (shard_task, budget) = match reason {
-		StopReason::Signal | StopReason::ServiceStop | StopReason::Requested => {
-			(Some(shard_task), deadline_after)
+	let reason = tokio::select! {
+		reason = wait_for_stop(&mut mode, &mut stop_request, &mut shard_task) => reason,
+		Ok(_) = restart_receiver.wait_for(|requested| *requested) => {
+			tracing::info!("管理画面から再起動を頼まれました");
+			StopReason::Restart
 		}
+	};
+	drop(restart);
+	let (shard_task, budget) = match reason {
+		StopReason::Signal
+		| StopReason::ServiceStop
+		| StopReason::Requested
+		| StopReason::Restart => (Some(shard_task), deadline_after),
 		StopReason::ConsoleClosed => (Some(shard_task), deadline_after.min(CONSOLE_CLOSE_BUDGET)),
 		StopReason::ShardEnded(_) => (None, deadline_after),
 	};
@@ -392,7 +470,8 @@ async fn run_logged(
 		StopReason::Signal
 		| StopReason::ConsoleClosed
 		| StopReason::ServiceStop
-		| StopReason::Requested => Ok(()),
+		| StopReason::Requested => Ok(RunEnd::Stopped),
+		StopReason::Restart => Ok(RunEnd::Restart),
 		StopReason::ShardEnded(Ok(ShardExit::Fatal { close_code })) => {
 			tracing::error!(?close_code, "Gateway の接続が再接続しない形で終わりました");
 			Err(anyhow!(

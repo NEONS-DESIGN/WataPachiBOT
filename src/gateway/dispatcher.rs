@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use tokio::sync::watch;
 use twilight_cache_inmemory::DefaultInMemoryCache;
 use twilight_gateway::Event;
 use twilight_http::Client;
@@ -113,6 +114,10 @@ pub struct Dispatcher {
 	bot_id: UserId,
 	/// 起動の準備 (復元) が済み、コマンドを受け付けているか
 	accepting: AtomicBool,
+	/// コマンドの受付を始めたことの知らせ (`wait_accepting`)
+	opened: watch::Sender<bool>,
+	/// Gateway につながっているか (画面に出す)
+	connected: AtomicBool,
 	/// 終了の処理に入ったか。以後はメッセージとボタンに応答しない
 	stopped: AtomicBool,
 	ready: Mutex<ReadyGate>,
@@ -156,6 +161,8 @@ impl Dispatcher {
 			page_timers: Arc::new(PageTimers::new()),
 			bot_id: parts.bot_id,
 			accepting: AtomicBool::new(false),
+			opened: watch::Sender::new(false),
+			connected: AtomicBool::new(false),
 			stopped: AtomicBool::new(false),
 			ready: Mutex::new(ReadyGate::new(wait)),
 			mention_replies: Mutex::new(Cooldown::new(mention_interval)),
@@ -179,6 +186,11 @@ impl Dispatcher {
 	/// dispatcher.dispatch(event);
 	/// ```
 	pub fn dispatch(self: &Arc<Self>, event: Event) {
+		match &event {
+			Event::Ready(_) | Event::Resumed => self.connected.store(true, Ordering::Relaxed),
+			Event::GatewayClose(_) => self.connected.store(false, Ordering::Relaxed),
+			_ => {}
+		}
 		match event {
 			Event::Ready(ready) => {
 				let guilds: Vec<GuildId> = ready.guilds.iter().map(|guild| guild.id).collect();
@@ -228,6 +240,37 @@ impl Dispatcher {
 	pub fn stop_accepting(&self) {
 		self.stopped.store(true, Ordering::SeqCst);
 		self.accepting.store(false, Ordering::SeqCst);
+	}
+
+	/// コマンドの受付が始まるまで待つ。始まっていれば直ちに戻る。
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// dispatcher.wait_accepting().await;
+	/// ```
+	pub async fn wait_accepting(&self) {
+		// 送り手は自分が持つため、待つ間に閉じることは無い
+		let _ = self.opened.subscribe().wait_for(|opened| *opened).await;
+	}
+
+	/// コマンドを受け付けているか。
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// if !dispatcher.is_accepting() { /* 起動の準備中 */ }
+	/// ```
+	pub fn is_accepting(&self) -> bool {
+		self.accepting.load(Ordering::SeqCst)
+	}
+
+	/// Gateway につながっているか。
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// let online = dispatcher.is_connected();
+	/// ```
+	pub fn is_connected(&self) -> bool {
+		self.connected.load(Ordering::Relaxed)
 	}
 
 	/// 起動の準備の門のロック。毒されていても中身を使う (状態は単純な集合と時刻のため)。
@@ -300,6 +343,7 @@ impl Dispatcher {
 			self.accepting.store(false, Ordering::SeqCst);
 			return;
 		}
+		self.opened.send_replace(true);
 		tracing::info!("コマンドの受付を始めます");
 	}
 

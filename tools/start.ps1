@@ -3,6 +3,7 @@
 # - Bot が 0 以外の終了コードで終わったら (異常終了、起動時の通信の失敗など)、待ってから起動し直す
 # - exe を起動できなかったとき (例外) も、異常終了と同じく待ってから起動し直す
 # - 終了コード 0 (Ctrl+C などの通常の終了) では起動し直さずに終わる
+# - 終了コードが「再起動」(管理画面からの再起動) なら、待たずに起動し直す
 # - 終了コードが「既に起動している」(別の場所の exe やサービスが動いている) なら、起動し直さずに終わる
 # - 同じ exe が既に動いていれば何もせずに終わる (タスクの二重の実行に備える)
 # - 外部コマンドの成否は終了コードで判定する。標準エラーへの出力では止めない
@@ -19,6 +20,10 @@ $PSNativeCommandUseErrorActionPreference = $false
 $ExeRelativePath = 'bin\watapachi-bot.exe'
 # Bot が「既に起動している」で終えたときの終了コード (src/platform/single_instance.rs の EXIT_CODE_ALREADY_RUNNING と同じ値)
 $ExitCodeAlreadyRunning = 3
+# Bot が再起動を頼まれて終えたときの終了コード (src/platform/single_instance.rs の EXIT_CODE_RESTART と同じ値)
+$ExitCodeRestart = 4
+# 終了コードを見て起動し直すスクリプトの下で動いていることを Bot に伝える環境変数 (src/app.rs の SUPERVISED_ENV と同じ名前)
+$SupervisedEnv = 'WATAPACHI_SUPERVISED'
 # exe を起動できなかった (例外) ときに、終了コードの代わりに表示する値
 $LaunchFailedCode = -1
 # 異常終了の後、起動し直すまでの待ち時間 (秒)。続けて失敗するたびに次の値へ進み、最後の値で止まる
@@ -61,6 +66,7 @@ try {
 		Write-Host "WataPachiBOT は既に起動しています。" -ForegroundColor Yellow
 		exit 0
 	}
+	Set-Item -LiteralPath "Env:$SupervisedEnv" -Value '1'
 	$failures = 0
 	while ($true) {
 		$startedAt = Get-Date
@@ -74,6 +80,11 @@ try {
 		}
 		if ($code -eq 0) {
 			break
+		}
+		if ($code -eq $ExitCodeRestart) {
+			Write-Host "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') 再起動を頼まれたため、Bot を起動し直します。"
+			$failures = 0
+			continue
 		}
 		if ($code -eq $ExitCodeAlreadyRunning) {
 			Write-Host "別の WataPachiBOT が既に起動しているため、起動し直しません。" -ForegroundColor Yellow

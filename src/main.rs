@@ -13,12 +13,12 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use watapachi_bot::app::{self, AppPaths, Finished};
+use watapachi_bot::app::{self, AppPaths, Finished, RunEnd};
 use watapachi_bot::config::Config;
 use watapachi_bot::platform::priority;
 use watapachi_bot::platform::service::{self, InstallOptions};
 use watapachi_bot::platform::single_instance::{
-	is_already_running, EXIT_CODE_ALREADY_RUNNING, MUTEX_NAME,
+	is_already_running, EXIT_CODE_ALREADY_RUNNING, EXIT_CODE_RESTART, MUTEX_NAME,
 };
 use watapachi_bot::platform::stop_request::{request_stop, StopOutcome, STOP_EVENT_NAME};
 use watapachi_bot::update::procedure::UpdateOutcome;
@@ -133,7 +133,8 @@ fn raise_priority() {
 /// - 失敗は標準エラーへ書く (ログの初期化の前の失敗もあるため)
 ///
 /// # 戻り値
-/// 成功なら 0、既に起動していたなら `EXIT_CODE_ALREADY_RUNNING`、それ以外の失敗なら 1
+/// 成功なら 0、再起動を頼まれて終えたなら `EXIT_CODE_RESTART`、既に起動していたなら `EXIT_CODE_ALREADY_RUNNING`、
+/// それ以外の失敗なら 1
 ///
 /// # 例
 /// `let code = run();`
@@ -142,7 +143,8 @@ fn run() -> ExitCode {
 		return ExitCode::FAILURE;
 	};
 	match result {
-		Ok(()) => ExitCode::SUCCESS,
+		Ok(RunEnd::Stopped) => ExitCode::SUCCESS,
+		Ok(RunEnd::Restart) => ExitCode::from(EXIT_CODE_RESTART),
 		Err(error) => {
 			eprintln!("エラー: {error:#}");
 			// 起動スクリプトが起動し直しをやめられるよう、二重起動だけは別の終了コードにする

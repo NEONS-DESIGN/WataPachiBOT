@@ -641,7 +641,9 @@ fn prepare_and_run(
 		}
 	});
 	// ランタイムを閉じてからログの guard を破棄する
-	app::shutdown_runtime(runtime, finished).map_err(|error| format!("{error:#}"))
+	app::shutdown_runtime(runtime, finished)
+		.map(drop)
+		.map_err(|error| format!("{error:#}"))
 }
 
 /// `<dir>/service-error.log` に日時付きで 1 行追記する。dir が無ければ実行ファイルのディレクトリ。
