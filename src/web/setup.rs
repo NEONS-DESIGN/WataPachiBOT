@@ -115,16 +115,12 @@ pub fn run(
 /// - `dir`: 対象のディレクトリ
 ///
 /// # エラー
-/// 利用者の名前を得られない、icacls が失敗した
+/// 利用者の SID を得られない、icacls が失敗した
 ///
 /// # 例
 /// `protect_dir(Path::new("data/web"))?;`
 pub fn protect_dir(dir: &Path) -> anyhow::Result<()> {
-	let user = std::env::var("USERNAME").context("利用者の名前を得られません")?;
-	let account = match std::env::var("USERDOMAIN") {
-		Ok(domain) => format!("{domain}\\{user}"),
-		Err(_) => user,
-	};
+	let account = format!("*{}", own_sid()?);
 	let mut command = Command::new("icacls");
 	command.arg(dir).arg("/inheritance:r").arg("/grant:r");
 	for who in [account.as_str()].into_iter().chain(TRUSTED_SIDS) {
@@ -138,6 +134,30 @@ pub fn protect_dir(dir: &Path) -> anyhow::Result<()> {
 		);
 	}
 	Ok(())
+}
+
+/// 実行した利用者の SID を返す。
+///
+/// - 環境変数の `USERDOMAIN` は、SSH のセッションでは実際のアカウントのドメインと違うことがあるため使わない
+///
+/// # エラー
+/// whoami を実行できない、出力に SID が無い
+///
+/// # 例
+/// `let account = format!("*{}", own_sid()?);`
+fn own_sid() -> anyhow::Result<String> {
+	let output = Command::new("whoami")
+		.args(["/user", "/fo", "csv", "/nh"])
+		.output()
+		.context("whoami を実行できません")?;
+	// 名前は環境の文字コードで出るため、ASCII だけの SID の部分を見る
+	let text = String::from_utf8_lossy(&output.stdout);
+	text.split('"')
+		.find(|part| {
+			part.starts_with("S-1-") && part[2..].bytes().all(|b| b.is_ascii_digit() || b == b'-')
+		})
+		.map(str::to_owned)
+		.context("利用者の SID を得られません")
 }
 
 #[cfg(test)]
