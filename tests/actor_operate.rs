@@ -19,7 +19,9 @@ use watapachi_bot::audio::access::{AccessVerdict, Denial};
 use watapachi_bot::audio::backend::AudioError;
 use watapachi_bot::db::queue::{self, NewQueueItem};
 use watapachi_bot::domain::{ChannelId, TrackKey, UserId};
-use watapachi_bot::guild::message::{GuildMessage, GuildSnapshot, OpOutcome, OpResult, Operation};
+use watapachi_bot::guild::message::{
+	GuildMessage, GuildSnapshot, OpOutcome, OpResult, Operation, RestoreRequest,
+};
 use watapachi_bot::guild::state::PlayerState;
 
 /// 別のボイスチャンネル。
@@ -354,4 +356,33 @@ async fn operations_are_blocked_while_recovering() {
 	env.audio.release_connect();
 	env.barrier().await;
 	assert_eq!(env.queue_ids(), vec![a]);
+}
+
+/// 起動時の復元で、接続の途中に「キューを残して退出」しても、復元する曲を失わないこと。
+#[tokio::test]
+async fn leaving_during_restore_keeps_the_saved_track() {
+	let env = Env::new();
+	let (a, b) = (vid('a'), vid('b'));
+	start(&env, &[&a, &b]).await;
+	env.shutdown_all().await;
+	let env = env.reopen().await;
+	let saved = env.playback().remove(0);
+	assert_eq!(saved.item.key, a);
+	env.audio.hold_connect();
+	env.handle()
+		.try_send(GuildMessage::Restore(RestoreRequest {
+			state: saved,
+			listeners: 1,
+		}))
+		.unwrap();
+	wait_snapshot(&env, "復元の接続", |shot| {
+		shot.state == PlayerState::Connecting
+	})
+	.await;
+	let left = operate(&env, Operation::Leave { keep_queue: true }).await;
+	assert_eq!(left.outcome, OpOutcome::Done);
+	env.audio.release_connect();
+	env.barrier().await;
+	assert_eq!(env.queue_ids(), vec![a, b]);
+	assert!(env.playback().is_empty());
 }

@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use argon2::password_hash::phc::PasswordHash;
@@ -157,7 +157,7 @@ impl State {
 pub struct Authenticator {
 	hash: String,
 	/// 照合を同時に 1 件に絞る
-	verifying: Semaphore,
+	verifying: Arc<Semaphore>,
 	state: Mutex<State>,
 }
 
@@ -178,7 +178,7 @@ impl Authenticator {
 		}
 		Ok(Self {
 			hash,
-			verifying: Semaphore::new(1),
+			verifying: Arc::new(Semaphore::new(1)),
 			state: Mutex::new(State::default()),
 		})
 	}
@@ -186,6 +186,14 @@ impl Authenticator {
 	/// 状態のロック。汚染されていても中身は使い続ける。
 	fn lock(&self) -> MutexGuard<'_, State> {
 		self.state.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
+	/// 締め出しの最中か。
+	///
+	/// # 例
+	/// `if auth.is_locked(peer) { /* 締め出したことを記録する */ }`
+	pub fn is_locked(&self, peer: Ipv4Addr) -> bool {
+		self.check_lock(peer).is_err()
 	}
 
 	/// 締め出しの最中なら、その残りの時間を返す。
@@ -215,18 +223,21 @@ impl Authenticator {
 	/// `let login = auth.login(peer, password).await?;`
 	pub async fn login(&self, peer: Ipv4Addr, password: String) -> Result<Login, LoginError> {
 		self.check_lock(peer)?;
-		let _turn = self
-			.verifying
-			.acquire()
+		let turn = Arc::clone(&self.verifying)
+			.acquire_owned()
 			.await
 			.map_err(|_| LoginError::Unavailable)?;
 		// 順番を待つ間に、同じアドレスの別の失敗で締め出されていれば照合しない
 		self.check_lock(peer)?;
 		let hash = self.hash.clone();
 		let matched = password.len() <= MAX_PASSWORD_BYTES
-			&& tokio::task::spawn_blocking(move || verify(&password, &hash))
-				.await
-				.map_err(|_| LoginError::Unavailable)?;
+			&& tokio::task::spawn_blocking(move || {
+				// 待つ側が居なくなっても、照合が終わるまで次の照合を始めさせない
+				let _turn = turn;
+				verify(&password, &hash)
+			})
+			.await
+			.map_err(|_| LoginError::Unavailable)?;
 		let now = Instant::now();
 		let mut state = self.lock();
 		if !matched {

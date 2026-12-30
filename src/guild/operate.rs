@@ -126,7 +126,6 @@ impl GuildActor {
 	pub(super) fn accept(&mut self, reply: &mut Reply) {
 		if let Reply::Web { slot, .. } = reply {
 			if let Some(slot) = slot.take() {
-				self.last_result = None;
 				let _ = slot.send(OpResult {
 					outcome: OpOutcome::Accepted,
 					notice: plain(web_keys::ACCEPTED),
@@ -171,6 +170,8 @@ impl GuildActor {
 		slot: oneshot::Sender<OpResult>,
 	) {
 		tracing::info!(guild = self.guild.get(), ?operation, "管理画面からの操作");
+		// 前の操作の結果を、新しい操作の後まで画面に残さない
+		self.last_result = None;
 		let mut reply = Reply::Web {
 			slot: Some(slot),
 			channel: self.channels.map(|channels| channels.text),

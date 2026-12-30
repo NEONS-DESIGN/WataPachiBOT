@@ -25,6 +25,7 @@ pub mod probe;
 pub mod schema;
 pub mod setup;
 pub mod snapshots;
+pub mod tail;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

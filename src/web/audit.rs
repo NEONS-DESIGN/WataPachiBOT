@@ -1,5 +1,5 @@
 //! 管理画面の操作の記録。
-//! - `<logs>/web-audit.YYYY-MM-DD.log` に、1 行 1 件の JSON で追記する。残す日数はログと同じ
+//! - `<logs>/web-audit.YYYY-MM-DD.log` に、1 行 1 件の JSON で追記する。残す日数はログと同じで、`MIN_RETENTION_DAYS` を下回らない
 //! - 書けなくても操作は止めず、ログに警告を残す
 //!
 //! 呼び出し方:
@@ -17,12 +17,15 @@ use std::sync::{Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 use time::macros::format_description;
 
+use super::tail::tail;
 use crate::logging::local_daily::{local_now, LocalDailyFile};
 
 /// ファイル名の前置き。
 const PREFIX: &str = "web-audit";
 /// ファイル名の拡張子。
 const SUFFIX: &str = "log";
+/// 残す日数の下限。ログの保持日数は画面から変えられるため、それで操作の記録まで消せないようにする
+const MIN_RETENTION_DAYS: u32 = 30;
 
 /// 記録の 1 件。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,7 +54,7 @@ impl Audit {
 	///
 	/// # 引数
 	/// - `dir`: ログのディレクトリ
-	/// - `retention_days`: 残す日数。0 なら消さない
+	/// - `retention_days`: ログを残す日数。0 なら消さない
 	///
 	/// # エラー
 	/// ディレクトリかファイルを作れない
@@ -60,7 +63,7 @@ impl Audit {
 	/// `let audit = Audit::open(&config.paths.logs, config.bot.log_retention_days)?;`
 	pub fn open(dir: &Path, retention_days: u32) -> io::Result<Self> {
 		fs::create_dir_all(dir)?;
-		let keep = (retention_days > 0).then_some(retention_days as usize);
+		let keep = (retention_days > 0).then(|| retention_days.max(MIN_RETENTION_DAYS) as usize);
 		Ok(Self {
 			dir: dir.to_path_buf(),
 			file: Mutex::new(LocalDailyFile::new(dir, PREFIX, SUFFIX, keep)?),
@@ -125,14 +128,16 @@ impl Audit {
 		names.sort_unstable_by(|a, b| b.cmp(a));
 		let mut found = Vec::new();
 		for name in names {
-			let Ok(text) = fs::read_to_string(self.dir.join(name)) else {
+			let Ok(lines) = tail(&self.dir.join(name), limit) else {
 				continue;
 			};
+			let left = limit - found.len();
 			found.extend(
-				text.lines()
+				lines
+					.iter()
 					.rev()
 					.filter_map(|line| serde_json::from_str(line).ok())
-					.take(limit - found.len()),
+					.take(left),
 			);
 			if found.len() >= limit {
 				break;
@@ -145,6 +150,18 @@ impl Audit {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn short_log_retention_does_not_erase_records() {
+		let dir = tempfile::tempdir().unwrap();
+		for day in 1..=40 {
+			let date = time::Date::from_ordinal_date(2026, day).unwrap();
+			fs::write(dir.path().join(format!("{PREFIX}.{date}.{SUFFIX}")), "").unwrap();
+		}
+		let _audit = Audit::open(dir.path(), 1).unwrap();
+		let left = fs::read_dir(dir.path()).unwrap().count();
+		assert_eq!(left, MIN_RETENTION_DAYS as usize);
+	}
 
 	#[test]
 	fn records_are_read_back_newest_first() {

@@ -143,7 +143,7 @@ pub fn issue(
 	let mut ca = CertificateParams::default();
 	ca.not_before = not_before;
 	ca.not_after = not_after;
-	ca.distinguished_name = common_name(&format!("{CA_NAME} ({ip})"));
+	ca.distinguished_name = named(DnType::CommonName, &format!("{CA_NAME} ({ip})"));
 	ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
 	ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
 	ca.name_constraints = Some(NameConstraints {
@@ -161,7 +161,8 @@ pub fn issue(
 	let mut server = CertificateParams::new(names)?;
 	server.not_before = not_before;
 	server.not_after = not_after;
-	server.distinguished_name = common_name(CA_NAME);
+	// Windows の検証は CN もホスト名とみなして名前の制約と照らすため、表示の名前は CN に入れない
+	server.distinguished_name = named(DnType::OrganizationName, CA_NAME);
 	server.is_ca = IsCa::ExplicitNoCa;
 	server.key_usages = vec![KeyUsagePurpose::DigitalSignature];
 	server.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
@@ -182,10 +183,10 @@ pub fn issue(
 	})
 }
 
-/// 名前だけの識別名を作る。
-fn common_name(name: &str) -> DistinguishedName {
+/// 1 つの項目だけの識別名を作る。
+fn named(kind: DnType, name: &str) -> DistinguishedName {
 	let mut found = DistinguishedName::new();
-	found.push(DnType::CommonName, name);
+	found.push(kind, name);
 	found
 }
 
@@ -306,6 +307,24 @@ mod tests {
 		let ca = CertificateDer::from_pem_slice(issued.ca_pem.as_bytes()).unwrap();
 		let public = rcgen::PublicKeyData::der_bytes(&key).to_vec();
 		assert!(!ca.windows(public.len()).any(|window| window == public));
+	}
+
+	#[test]
+	fn server_certificate_has_no_common_name() {
+		let issued = issue(
+			"192.168.0.10".parse().unwrap(),
+			None,
+			OffsetDateTime::now_utc(),
+		)
+		.unwrap();
+		let server = CertificateDer::from_pem_slice(issued.cert_pem.as_bytes()).unwrap();
+		// CN の識別子は、発行者 (認証局) の名前の 1 つだけ
+		let common_name = [0x06, 0x03, 0x55, 0x04, 0x03];
+		let count = server
+			.windows(common_name.len())
+			.filter(|window| *window == common_name)
+			.count();
+		assert_eq!(count, 1);
 	}
 
 	#[test]

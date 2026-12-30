@@ -284,43 +284,65 @@ impl ConfigGuard {
 		};
 		// 設定は戻せたため、ここからの失敗で起動を止めない
 		let _ = write_json(&self.state.join(ROLLBACK_FILE), &rollback);
-		self.confirm_started();
+		let _ = fs::remove_file(self.pending_path());
 		Ok(rollback)
 	}
 
 	/// 新しい内容を保存する。それまでの内容を履歴に写し、起動の確認を待つ記録を書いてから置き換える。
 	///
 	/// - 前の保存がまだ起動で確かめられていなければ、戻す先は変えない (最後に起動できた設定のままにする)
+	/// - 起動の後に手で書き換えられていたら、起動したときの内容も写し、そちらを戻す先にする
 	///
 	/// # 引数
 	/// - `current`: それまでの内容
 	/// - `next`: 新しい内容 (検査は済ませておく)
+	/// - `started`: 今の Bot が起動したときの内容。分からなければ None
 	///
 	/// # エラー
 	/// 写し、記録、置き換えのどれかの失敗。置き換えの前の失敗では設定は変わらない
 	///
 	/// # 例
-	/// `guard.save(&before, &after)?;`
-	pub fn save(&self, current: &str, next: &str) -> io::Result<()> {
-		let backup = self.history().store(current, false)?;
-		if !self.has_pending() {
-			write_json(
-				&self.pending_path(),
-				&Pending {
-					backup,
-					attempts: 0,
-				},
-			)?;
-		}
+	/// `guard.save(&before, &after, Some(&started))?;`
+	pub fn save(&self, current: &str, next: &str, started: Option<&str>) -> io::Result<()> {
+		let history = self.history();
+		let pending = read_json::<Pending>(&self.pending_path()).ok().flatten();
+		let backup = match (pending, started.filter(|started| *started != current)) {
+			(Some(pending), _) => {
+				history.store(current, false)?;
+				pending.backup
+			}
+			(None, Some(started)) => {
+				let backup = history.store(started, false)?;
+				history.store(current, false)?;
+				backup
+			}
+			(None, None) => history.store(current, false)?,
+		};
+		// 回数を 0 に戻す。今の起動の確認 (`confirm_started`) で、まだ試していない内容の記録を消さないため
+		write_json(
+			&self.pending_path(),
+			&Pending {
+				backup,
+				attempts: 0,
+			},
+		)?;
 		replace_file(&self.config, next.as_bytes())
 	}
 
 	/// 起動の準備が終わったことを記録する (起動の確認を待つ記録を消す)。
 	///
+	/// - この起動の後に保存された内容の記録は残す (次の起動で確かめるため)
+	///
 	/// # 例
 	/// `guard.confirm_started();`
 	pub fn confirm_started(&self) {
-		let _ = fs::remove_file(self.pending_path());
+		let tried = read_json::<Pending>(&self.pending_path())
+			.ok()
+			.flatten()
+			.is_none_or(|pending| pending.attempts > 0);
+		if tried {
+			let _ = fs::remove_file(self.pending_path());
+		}
 	}
 
 	/// 前の設定へ戻した記録。無い、または読めなければ None。
@@ -494,7 +516,7 @@ mod tests {
 	#[test]
 	fn broken_config_is_rolled_back_at_once() {
 		let (_dir, guard) = setup("one");
-		guard.save("one", "bad").unwrap();
+		guard.save("one", "bad", None).unwrap();
 		let rollback = guard.before_load(check).unwrap().expect("戻す");
 		assert_eq!(rollback.reason, "だめな設定");
 		assert_eq!(text(&guard), "one");
@@ -508,7 +530,7 @@ mod tests {
 	#[test]
 	fn third_unfinished_start_rolls_back() {
 		let (_dir, guard) = setup("one");
-		guard.save("one", "two").unwrap();
+		guard.save("one", "two", None).unwrap();
 		assert_eq!(guard.before_load(check).unwrap(), None);
 		assert_eq!(guard.before_load(check).unwrap(), None);
 		assert_eq!(text(&guard), "two");
@@ -519,16 +541,46 @@ mod tests {
 	#[test]
 	fn second_save_keeps_the_last_started_backup() {
 		let (_dir, guard) = setup("one");
-		guard.save("one", "two").unwrap();
-		guard.save("two", "bad").unwrap();
+		guard.save("one", "two", None).unwrap();
+		guard.save("two", "bad", None).unwrap();
 		assert!(guard.before_load(check).unwrap().is_some());
 		assert_eq!(text(&guard), "one");
 	}
 
 	#[test]
+	fn save_during_startup_is_not_confirmed_by_it() {
+		let (_dir, guard) = setup("one");
+		guard.save("one", "two", None).unwrap();
+		guard.before_load(check).unwrap();
+		// 起動の準備が終わる前に、画面から別の内容を保存した
+		guard.save("two", "bad", None).unwrap();
+		guard.confirm_started();
+		assert!(guard.before_load(check).unwrap().is_some());
+		assert_eq!(text(&guard), "one");
+	}
+
+	#[test]
+	fn hand_edited_config_is_not_the_rollback_target() {
+		let (_dir, guard) = setup("bad by hand");
+		guard
+			.save("bad by hand", "bad too", Some("started"))
+			.unwrap();
+		assert!(guard.before_load(check).unwrap().is_some());
+		assert_eq!(text(&guard), "started");
+		// 手で書いた内容も履歴から取り戻せる
+		let history = guard.history();
+		let texts: Vec<String> = history
+			.list()
+			.iter()
+			.map(|item| history.read(&item.name).unwrap())
+			.collect();
+		assert_eq!(texts, ["bad too", "bad by hand", "started"]);
+	}
+
+	#[test]
 	fn confirm_started_clears_the_record() {
 		let (_dir, guard) = setup("one");
-		guard.save("one", "two").unwrap();
+		guard.save("one", "two", None).unwrap();
 		guard.before_load(check).unwrap();
 		guard.confirm_started();
 		for _ in 0..5 {
@@ -541,7 +593,9 @@ mod tests {
 	fn history_keeps_thirty_and_the_backup() {
 		let (_dir, guard) = setup("0");
 		for n in 0..40 {
-			guard.save(&n.to_string(), &(n + 1).to_string()).unwrap();
+			guard
+				.save(&n.to_string(), &(n + 1).to_string(), None)
+				.unwrap();
 		}
 		// 新しい 30 個と、戻す先として指されている最初の写し
 		let items = guard.history().list();

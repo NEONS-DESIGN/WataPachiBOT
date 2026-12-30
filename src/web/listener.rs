@@ -1,6 +1,8 @@
 //! 管理画面の待ち受け。
 //! - 接続元を TLS の前に確かめ、許す範囲の外なら何も返さずに切る
 //! - 同時の接続の数、TLS の開始、ヘッダーの受信、1 つの要求の処理に上限を置く
+//! - 要求の処理は、相手が切っても最後まで行う (ログインの失敗の数と操作の記録を、切ることで逃れさせないため)。
+//!   その間も接続の数に数える
 //! - 停止の合図を受けたら新しい接続を受けず、残りは `DRAIN_LIMIT` で切る
 //!
 //! 呼び出し方:
@@ -23,7 +25,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::ServerConfig;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt as _;
@@ -97,10 +99,14 @@ pub async fn serve(
 		let acceptor = acceptor.clone();
 		let router = router.clone();
 		let stop = stop.clone();
-		connections.spawn(async move {
-			let _slot = slot;
-			serve_connection(stream, peer, acceptor, router, stop).await;
-		});
+		connections.spawn(serve_connection(
+			stream,
+			peer,
+			acceptor,
+			router,
+			stop,
+			Arc::new(slot),
+		));
 	}
 	drop(listener);
 	let drained = tokio::time::timeout(DRAIN_LIMIT, async {
@@ -125,20 +131,34 @@ async fn serve_connection(
 	acceptor: TlsAcceptor,
 	router: Router,
 	mut stop: watch::Receiver<bool>,
+	slot: Arc<OwnedSemaphorePermit>,
 ) {
 	let _ = stream.set_nodelay(true);
-	let Ok(Ok(stream)) = tokio::time::timeout(TLS_LIMIT, acceptor.accept(stream)).await else {
+	let accepted = tokio::select! {
+		accepted = tokio::time::timeout(TLS_LIMIT, acceptor.accept(stream)) => accepted,
+		() = stopped(&mut stop) => return,
+	};
+	let Ok(Ok(stream)) = accepted else {
 		tracing::debug!(%peer, "管理画面の TLS を始められません");
 		return;
 	};
 	let service = service_fn(move |mut request: Request<Incoming>| {
 		request.extensions_mut().insert(Peer(peer));
 		let answered = router.clone().oneshot(request.map(Body::new));
+		let slot = Arc::clone(&slot);
 		async move {
-			Ok::<_, Infallible>(match tokio::time::timeout(REQUEST_LIMIT, answered).await {
-				Ok(Ok(response)) => response,
-				Ok(Err(never)) => match never {},
-				Err(_) => timed_out(),
+			let task = tokio::spawn(async move {
+				let _slot = slot;
+				answered.await
+			});
+			Ok::<_, Infallible>(match tokio::time::timeout(REQUEST_LIMIT, task).await {
+				Ok(Ok(Ok(response))) => response,
+				Ok(Ok(Err(never))) => match never {},
+				Ok(Err(error)) => {
+					tracing::error!(%error, "管理画面の要求の処理が異常終了しました");
+					empty(StatusCode::INTERNAL_SERVER_ERROR)
+				}
+				Err(_) => empty(StatusCode::GATEWAY_TIMEOUT),
 			})
 		}
 	});
@@ -159,9 +179,9 @@ async fn serve_connection(
 	}
 }
 
-/// 要求の処理が上限を過ぎたときの返事。
-fn timed_out() -> Response<Body> {
+/// 中身の無い返事。
+fn empty(status: StatusCode) -> Response<Body> {
 	let mut response = Response::new(Body::empty());
-	*response.status_mut() = StatusCode::GATEWAY_TIMEOUT;
+	*response.status_mut() = status;
 	response
 }

@@ -183,7 +183,7 @@ async fn login(
 ) -> Result<Response, ApiError> {
 	match state.auth.login(peer, body.password).await {
 		Ok(login) => {
-			state.audit.record(peer, "login", "", true, "");
+			state.audit.record(peer, "ログイン", "", true, "");
 			let cookie = format!(
 				"{COOKIE_NAME}={}; Path=/; Max-Age={COOKIE_SECS}; Secure; HttpOnly; SameSite=Strict",
 				login.token
@@ -195,9 +195,14 @@ async fn login(
 				.into_response())
 		}
 		Err(error) => {
-			state
-				.audit
-				.record(peer, "login", "", false, &error.to_string());
+			// 締め出しの間の拒否は記録しない (連打で記録のファイルを太らせないため)
+			if !matches!(error, LoginError::Locked { .. }) {
+				let mut detail = error.to_string();
+				if state.auth.is_locked(peer) {
+					detail.push_str("。失敗が続いたため、しばらく締め出します");
+				}
+				state.audit.record(peer, "ログイン", "", false, &detail);
+			}
 			let status = match error {
 				LoginError::WrongPassword => StatusCode::UNAUTHORIZED,
 				LoginError::Locked { .. } => StatusCode::TOO_MANY_REQUESTS,
@@ -234,7 +239,7 @@ async fn logout(
 	if let Some(token) = session_token(&headers) {
 		state.auth.logout(token);
 	}
-	state.audit.record(peer, "logout", "", true, "");
+	state.audit.record(peer, "ログアウト", "", true, "");
 	let cookie = format!("{COOKIE_NAME}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict");
 	([(header::SET_COOKIE, cookie)], Json(json!({}))).into_response()
 }

@@ -74,7 +74,7 @@ pub(super) async fn restart(
 			"起動スクリプト (tools/start.ps1) から起動していないため、画面からは再起動できません",
 		));
 	};
-	state.audit.record(peer, "restart", "", true, "");
+	state.audit.record(peer, "再起動", "", true, "");
 	restart.send_replace(true);
 	Ok(StatusCode::ACCEPTED)
 }

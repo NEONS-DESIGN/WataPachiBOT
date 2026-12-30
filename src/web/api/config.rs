@@ -167,7 +167,7 @@ pub(super) async fn save(
 	Body(body): Body<ChangeBody>,
 ) -> ApiResult {
 	let result = with_editor(&state, move |editor| editor.save(&body.hash, &body.changes)).await;
-	saved(&state, peer, "config_save", "", result)
+	saved(&state, peer, "設定の保存", "", result)
 }
 
 /// 履歴の一覧を新しい順に返す。
@@ -193,7 +193,7 @@ pub(super) async fn restore(
 ) -> ApiResult {
 	let name = body.name.clone();
 	let result = with_editor(&state, move |editor| editor.restore(&body.hash, &body.name)).await;
-	saved(&state, peer, "config_restore", &name, result)
+	saved(&state, peer, "設定の復元", &name, result)
 }
 
 /// 前の設定へ戻した知らせを閉じる。

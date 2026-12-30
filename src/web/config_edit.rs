@@ -156,8 +156,8 @@ impl Source {
 pub struct ConfigEditor {
 	guard: ConfigGuard,
 	defaults: DocumentMut,
-	/// 起動したときの内容のハッシュ。今と違えば、再起動で反映される変更がある
-	started_hash: Option<String>,
+	/// 起動したときの内容。今と違えば、再起動で反映される変更がある
+	started: Option<String>,
 	/// 保存を 1 つずつ行う (2 つの画面からの保存が、互いの確認の後に重ならないように)
 	saving: Mutex<()>,
 }
@@ -171,14 +171,12 @@ impl ConfigEditor {
 	/// # 例
 	/// `let editor = ConfigEditor::new(guard);`
 	pub fn new(guard: ConfigGuard) -> Self {
-		let started_hash = fs::read_to_string(guard.config_path())
-			.ok()
-			.map(|text| hash(&text));
+		let started = fs::read_to_string(guard.config_path()).ok();
 		Self {
 			guard,
 			// 見本は試験で読めることを確かめている。万一読めなければ既定値なしで出す
 			defaults: EXAMPLE.replace("\r\n", "\n").parse().unwrap_or_default(),
-			started_hash,
+			started,
 			saving: Mutex::new(()),
 		}
 	}
@@ -198,10 +196,8 @@ impl ConfigEditor {
 	/// # 例
 	/// `if editor.has_unapplied() { /* 再起動を促す */ }`
 	pub fn has_unapplied(&self) -> bool {
-		let now = fs::read_to_string(self.guard.config_path())
-			.ok()
-			.map(|text| hash(&text));
-		now.is_some() && now != self.started_hash
+		let now = fs::read_to_string(self.guard.config_path()).ok();
+		now.is_some() && now != self.started
 	}
 
 	/// すべての項目の今の値を返す。
@@ -314,7 +310,8 @@ impl ConfigEditor {
 	/// 書き換えた内容を保存する。
 	fn write(&self, next: &Source, applied: Vec<Change>) -> Result<Vec<Change>, EditError> {
 		if !applied.is_empty() {
-			self.guard.save(&next.raw, &next.render())?;
+			self.guard
+				.save(&next.raw, &next.render(), self.started.as_deref())?;
 			self.guard.dismiss_rollback();
 		}
 		Ok(applied)

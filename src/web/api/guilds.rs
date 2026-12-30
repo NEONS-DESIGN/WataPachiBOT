@@ -429,6 +429,20 @@ pub(super) enum SettingBody {
 	AdminRemove(UserId),
 }
 
+impl SettingBody {
+	/// 操作の記録に残す内容。
+	fn label(&self) -> String {
+		match self {
+			Self::QueueLimit(value) => format!("キューの最大曲数: {value}"),
+			Self::PlaylistLimit(value) => format!("プレイリストから追加する曲数: {value}"),
+			Self::AloneTimeoutSecs(value) => format!("自動退出までの秒数: {value}"),
+			Self::Lang(value) => format!("表示言語: {value}"),
+			Self::AdminAdd(user) => format!("Bot 管理者に追加: {user}"),
+			Self::AdminRemove(user) => format!("Bot 管理者から外す: {user}"),
+		}
+	}
+}
+
 /// 範囲の外なら断る。
 fn in_range(value: u32, min: u32, max: u32) -> Result<u32, ApiError> {
 	if (min..=max).contains(&value) {
@@ -481,10 +495,10 @@ pub(super) async fn change_setting(
 	.map_err(|error| ApiError::internal(&error, "設定を保存できません"))?;
 	state.audit.record(
 		peer,
-		"guild_setting",
+		"サーバーの設定の変更",
 		&guild.to_string(),
 		applied.is_ok(),
-		&format!("{body:?}"),
+		&body.label(),
 	);
 	applied.map_err(|error| ApiError::internal(&error, "設定を保存できません"))?;
 	Ok(Json(json!({ "message": "保存しました" })))
@@ -509,6 +523,26 @@ pub(super) enum OperateBody {
 }
 
 impl OperateBody {
+	/// 操作の記録に残す名前。
+	fn label(&self) -> String {
+		let label = match self {
+			Self::Pause => "一時停止",
+			Self::Resume => "再開",
+			Self::Skip => "スキップ",
+			Self::Volume { percent } => return format!("音量 {percent}%"),
+			Self::Loop => "ループの切り替え",
+			Self::Shuffle => "シャッフル",
+			Self::Clear => "キューをすべて削除",
+			Self::Remove { .. } => "キューの曲を削除",
+			Self::Rejoin => "再参加",
+			Self::Move { .. } => "移動",
+			Self::Leave { keep_queue: true } => "退出 (キューを残す)",
+			Self::Leave { keep_queue: false } => "退出 (キューも消す)",
+			Self::Join { .. } => "参加",
+		};
+		label.to_owned()
+	}
+
 	/// 行き先を確かめ、アクターへの操作にする。
 	async fn into_operation(self, state: &WebState, guild: GuildId) -> Result<Operation, ApiError> {
 		Ok(match self {
@@ -589,7 +623,7 @@ pub(super) async fn operate(
 			"起動の準備中です。少し待ってから操作してください",
 		));
 	}
-	let action = format!("{body:?}");
+	let action = body.label();
 	let result = send_operation(&state, guild, body).await;
 	let (ok, detail) = match &result {
 		Ok((outcome, message)) => (*outcome != OpOutcome::Rejected, message.clone()),

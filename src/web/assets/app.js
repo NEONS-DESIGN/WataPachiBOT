@@ -6,6 +6,7 @@ const SLOW_POLL_MS = 10000; // ほかの画面を開いているときの間隔
 const LOG_POLL_MS = 5000; // ログの自動の更新の間隔
 const TOAST_MS = 5000; // 知らせを出しておく時間
 const RESTART_CHECK_MS = 1500; // 再起動の後に、戻ったか確かめる間隔
+const RESTART_LIMIT_MS = 120000; // 再起動の後に、戻るのを待つ上限
 const LATE_RESULT_SECS = 60; // 受け付けた操作の結果を出しておく時間
 
 const STATES = {
@@ -282,7 +283,14 @@ async function restartNow() {
 	clearTimeout(state.timer);
 	renderBanners();
 	// 前の Bot が答えている間は待つ。ログインの印が無くなったら、新しい Bot に替わっている
+	const limit = Date.now() + RESTART_LIMIT_MS;
 	for (;;) {
+		if (Date.now() > limit) {
+			$("banners").replaceChildren(el("div", { class: "banner bad" },
+				el("span", {}, "再起動の後、画面に戻れません。Bot を動かしている PC の窓と logs のログを確かめてください"),
+				el("button", { type: "button", onclick: () => location.reload() }, "もう一度つなぐ")));
+			return;
+		}
 		await new Promise((done) => setTimeout(done, RESTART_CHECK_MS));
 		try {
 			const response = await fetch("/api/session", { credentials: "same-origin" });
@@ -447,7 +455,10 @@ function guildCard(id) {
 		if (op === "join") {
 			text = el("select", { required: true }, channels.text.map((channel) => el("option", { value: channel.id }, `${channel.voice ? "通話のチャット: " : "# "}${channel.name}`)));
 			const last = localStorage.getItem(remembered);
-			text.value = channels.text.some((channel) => channel.id === last) ? last : voice.value;
+			const known = channels.text.some((channel) => channel.id === last);
+			text.value = known ? last : voice.value;
+			// 前に選んだ通知先が無ければ、選んだ通話のチャットに合わせる
+			if (!known) voice.addEventListener("change", () => { text.value = voice.value; });
 			body.push(el("label", {}, "曲の通知を送るチャンネル", text));
 		}
 		if (!canBeAlone) body.push(el("p", { class: "muted" }, "誰も居ない通話は選べません。(自動退出でキューが消えるため)"));
@@ -485,7 +496,7 @@ function guildCard(id) {
 		const busy = guild.state === "busy";
 		pause.hidden = guild.state !== "playing";
 		resume.hidden = guild.state !== "paused";
-		skip.hidden = !guild.track;
+		skip.hidden = !guild.track || guild.state === "recovering";
 		join.hidden = !idle || !guild.queue;
 		rejoin.hidden = move.hidden = !["playing", "paused", "preparing"].includes(guild.state);
 		leave.hidden = idle || busy;

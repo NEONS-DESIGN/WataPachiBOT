@@ -392,6 +392,44 @@ async fn login_needs_the_password_and_own_origin() {
 	assert!(locked.headers().contains_key("retry-after"));
 }
 
+/// 返事を待たずに切っても、失敗が数えられて締め出されること。締め出しの間の連打は記録に残さないこと。
+#[tokio::test]
+async fn disconnecting_early_does_not_escape_the_lockout() {
+	let site = Site::open().await;
+	let user = site.login().await;
+	let send = |password: &'static str| {
+		site.client
+			.post(format!("{}/api/login", site.base))
+			.header("origin", &site.base)
+			.json(&json!({ "password": password }))
+	};
+	for _ in 0..8 {
+		// 照合 (Argon2) が終わる前に切る
+		let cut = tokio::time::timeout(Duration::from_millis(25), send("wrong").send()).await;
+		drop(cut);
+	}
+	let mut status = StatusCode::OK;
+	for _ in 0..200 {
+		status = send(PASSWORD).send().await.unwrap().status();
+		if status == StatusCode::TOO_MANY_REQUESTS {
+			break;
+		}
+		assert_eq!(status, StatusCode::OK);
+		// 正しいパスワードで数え直しになるため、切る要求を送り直す
+		for _ in 0..6 {
+			let _ = tokio::time::timeout(Duration::from_millis(25), send("wrong").send()).await;
+		}
+		tokio::time::sleep(Duration::from_millis(500)).await;
+	}
+	assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+	let count = |body: &Value| body["entries"].as_array().unwrap().len();
+	let before = count(&site.ok(&user, "/api/audit", None).await);
+	for _ in 0..20 {
+		send("wrong").send().await.unwrap();
+	}
+	assert_eq!(count(&site.ok(&user, "/api/audit", None).await), before);
+}
+
 #[tokio::test]
 async fn outside_peer_gets_zero_bytes() {
 	// 本機の中からの接続を、範囲の外として扱わせる
@@ -542,8 +580,8 @@ async fn joining_plays_the_queue_and_empty_channels_are_refused() {
 		.iter()
 		.filter_map(|entry| entry["action"].as_str())
 		.collect();
-	assert!(actions[0].contains("Pause"));
-	assert!(actions.contains(&"login"));
+	assert_eq!(actions[0], "一時停止");
+	assert!(actions.contains(&"ログイン"));
 }
 
 #[tokio::test]

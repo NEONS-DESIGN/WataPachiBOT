@@ -1,8 +1,8 @@
 //! ログと操作の記録の閲覧。
 //! - 受け取るのは日付だけで、ファイルの名前はここで組み立てる (ほかのファイルを読ませないため)
 
-use std::fs::{self, File};
-use std::io::{self, Read as _, Seek as _, SeekFrom};
+use std::fs;
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -16,12 +16,11 @@ use time::Date;
 
 use super::{ApiError, ApiResult};
 use crate::logging::{FILE_PREFIX, FILE_SUFFIX};
+use crate::web::tail::tail;
 use crate::web::WebState;
 
 /// 一度に返す行の数の上限。
 const MAX_LINES: usize = 1000;
-/// 末尾から読む大きさの上限 (バイト)。
-const TAIL_BYTES: u64 = 2 * 1024 * 1024;
 /// 一度に返す操作の記録の数。
 const AUDIT_LIMIT: usize = 200;
 
@@ -93,22 +92,6 @@ pub(super) async fn lines(
 	}
 }
 
-/// ファイルの末尾から `limit` 行までを、古い順に返す。
-fn tail(path: &Path, limit: usize) -> io::Result<Vec<String>> {
-	let mut file = File::open(path)?;
-	let size = file.metadata()?.len();
-	let start = size.saturating_sub(TAIL_BYTES);
-	file.seek(SeekFrom::Start(start))?;
-	let mut bytes = Vec::new();
-	// 読む間に書き足されても、上限より多くは読まない
-	file.take(TAIL_BYTES).read_to_end(&mut bytes)?;
-	let text = String::from_utf8_lossy(&bytes);
-	// 途中から読んだときの最初の行は欠けているため捨てる
-	let mut lines: Vec<&str> = text.lines().skip(usize::from(start > 0)).collect();
-	let from = lines.len().saturating_sub(limit);
-	Ok(lines.drain(from..).map(str::to_owned).collect())
-}
-
 /// 操作の記録を新しい順に返す。
 pub(super) async fn audit(State(state): State<Arc<WebState>>) -> ApiResult {
 	let entries = tokio::task::spawn_blocking(move || state.audit.recent(AUDIT_LIMIT))
@@ -133,16 +116,5 @@ mod tests {
 		] {
 			assert!(!is_date(text), "{text}");
 		}
-	}
-
-	#[test]
-	fn tail_returns_the_last_lines() {
-		let dir = tempfile::tempdir().unwrap();
-		let path = dir.path().join("a.log");
-		fs::write(&path, "1\n2\n3\n4\n").unwrap();
-		assert_eq!(tail(&path, 2).unwrap(), ["3", "4"]);
-		let long = format!("{}\nlast\n", "x".repeat(TAIL_BYTES as usize));
-		fs::write(&path, long).unwrap();
-		assert_eq!(tail(&path, 10).unwrap(), ["last"]);
 	}
 }

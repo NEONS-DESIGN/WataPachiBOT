@@ -468,7 +468,8 @@ pub(super) fn requeue_saved(c: &Connection, expected: &PlaybackState) -> Result<
 /// # 引数
 /// - `c`: 書き込み接続
 /// - `guild`: 対象のギルド
-/// - `item`: 今の曲。None なら `playback_state` を消すだけ
+/// - `item`: 今の曲。None なら、残っている `playback_state` の曲を戻す
+///   (復元の接続の途中や、前のセッションで戻せなかったときは、曲が行にだけ残っている)
 ///
 /// # 戻り値
 /// なし
@@ -485,9 +486,10 @@ pub(super) fn requeue_current(
 	guild: GuildId,
 	item: Option<&NewQueueItem>,
 ) -> Result<(), DbError> {
-	if let Some(item) = item {
-		queue::push_front(c, guild, item)?;
-	}
+	let Some(item) = item else {
+		return requeue_leftover(c, guild).map(drop);
+	};
+	queue::push_front(c, guild, item)?;
 	playback::delete(c, guild)
 }
 
