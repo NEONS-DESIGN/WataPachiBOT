@@ -2,6 +2,7 @@
 //! - 動いているアクターだけに問い合わせ、`READ_LIMIT` で打ち切る
 //! - 返事の無いアクターには、前の問い合わせの返事が来るまで次を送らない
 //!   (音声の操作で止まっているアクターのメールボックスを、画面の更新で埋めないため)
+//! - 前の読み取りの後に届いた返事は、その時点の古い状態のため使わず、問い合わせ直す
 //!
 //! 呼び出し方:
 //! ```ignore
@@ -12,6 +13,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use futures::future::join_all;
+use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{oneshot, Mutex};
 use tokio::time::Instant;
 
@@ -61,6 +63,7 @@ impl Snapshots {
 		let asked = guilds.iter().map(|&guild| {
 			let receiver = waiting
 				.remove(&guild)
+				.and_then(still_waiting)
 				.map_or_else(|| ask(registry, guild), Ok);
 			async move {
 				let mut receiver = match receiver {
@@ -86,6 +89,13 @@ impl Snapshots {
 		}
 		found
 	}
+}
+
+/// 返事をまだ待っている問い合わせだけを返す。返事が届いていたもの、アクターが終わったものは捨てる。
+fn still_waiting(
+	mut receiver: oneshot::Receiver<GuildSnapshot>,
+) -> Option<oneshot::Receiver<GuildSnapshot>> {
+	matches!(receiver.try_recv(), Err(TryRecvError::Empty)).then_some(receiver)
 }
 
 /// 動いているアクターへ問い合わせを送る。

@@ -9,7 +9,7 @@ use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{ApiError, ApiResult, Body};
+use super::{blocking, ApiError, ApiResult, Body};
 use crate::web::config_edit::{Change, Changes, ConfigEditor, EditError};
 use crate::web::listener::Peer;
 use crate::web::schema::{Kind, ITEMS, SECTIONS};
@@ -56,9 +56,8 @@ async fn with_editor<T: Send + 'static>(
 	work: impl FnOnce(&ConfigEditor) -> Result<T, EditError> + Send + 'static,
 ) -> Result<T, ApiError> {
 	let state = Arc::clone(state);
-	tokio::task::spawn_blocking(move || work(&state.editor))
-		.await
-		.map_err(|error| ApiError::internal(&error, "設定を扱えません"))?
+	blocking("設定を扱えません", move || work(&state.editor))
+		.await?
 		.map_err(ApiError::from)
 }
 
@@ -137,7 +136,7 @@ fn describe_changes(changes: &[Change]) -> String {
 }
 
 /// 保存の結果を記録して返す。
-fn saved(
+async fn saved(
 	state: &WebState,
 	peer: Peer,
 	action: &str,
@@ -148,13 +147,15 @@ fn saved(
 		Ok(changes) => {
 			state
 				.audit
-				.record(peer.0, action, target, true, &describe_changes(&changes));
+				.record(peer.0, action, target, true, &describe_changes(&changes))
+				.await;
 			Ok(Json(json!({ "changes": changes })))
 		}
 		Err(error) => {
 			state
 				.audit
-				.record(peer.0, action, target, false, &error.message);
+				.record(peer.0, action, target, false, &error.message)
+				.await;
 			Err(error)
 		}
 	}
@@ -167,7 +168,7 @@ pub(super) async fn save(
 	Body(body): Body<ChangeBody>,
 ) -> ApiResult {
 	let result = with_editor(&state, move |editor| editor.save(&body.hash, &body.changes)).await;
-	saved(&state, peer, "設定の保存", "", result)
+	saved(&state, peer, "設定の保存", "", result).await
 }
 
 /// 履歴の一覧を新しい順に返す。
@@ -193,7 +194,7 @@ pub(super) async fn restore(
 ) -> ApiResult {
 	let name = body.name.clone();
 	let result = with_editor(&state, move |editor| editor.restore(&body.hash, &body.name)).await;
-	saved(&state, peer, "設定の復元", &name, result)
+	saved(&state, peer, "設定の復元", &name, result).await
 }
 
 /// 前の設定へ戻した知らせを閉じる。

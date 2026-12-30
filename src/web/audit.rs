@@ -1,18 +1,19 @@
 //! 管理画面の操作の記録。
 //! - `<logs>/web-audit.YYYY-MM-DD.log` に、1 行 1 件の JSON で追記する。残す日数はログと同じで、`MIN_RETENTION_DAYS` を下回らない
+//! - 書き込みは専用のスレッドで行い、終わるまで待つ (tokio のタスクを止めず、順序と終了の前の書き出しを保つため)
 //! - 書けなくても操作は止めず、ログに警告を残す
 //!
 //! 呼び出し方:
 //! ```ignore
 //! let audit = Audit::open(Path::new("logs"), 30)?;
-//! audit.record(peer, "restart", "", true, "");
+//! audit.record(peer, "restart", "", true, "").await;
 //! ```
 
 use std::fs;
 use std::io::{self, Write as _};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use time::macros::format_description;
@@ -46,7 +47,7 @@ pub struct AuditEntry {
 /// 操作の記録の書き手。
 pub struct Audit {
 	dir: PathBuf,
-	file: Mutex<LocalDailyFile>,
+	file: Arc<Mutex<LocalDailyFile>>,
 }
 
 impl Audit {
@@ -66,11 +67,11 @@ impl Audit {
 		let keep = (retention_days > 0).then(|| retention_days.max(MIN_RETENTION_DAYS) as usize);
 		Ok(Self {
 			dir: dir.to_path_buf(),
-			file: Mutex::new(LocalDailyFile::new(dir, PREFIX, SUFFIX, keep)?),
+			file: Arc::new(Mutex::new(LocalDailyFile::new(dir, PREFIX, SUFFIX, keep)?)),
 		})
 	}
 
-	/// 1 件を書く。
+	/// 1 件を書き、書き終えるまで待つ。
 	///
 	/// # 引数
 	/// - `ip`: 接続元
@@ -80,8 +81,8 @@ impl Audit {
 	/// - `detail`: 結果や変更の内容。パスワードなどの秘密を入れないこと
 	///
 	/// # 例
-	/// `audit.record(peer, "login", "", false, "パスワードが違います");`
-	pub fn record(&self, ip: Ipv4Addr, action: &str, target: &str, ok: bool, detail: &str) {
+	/// `audit.record(peer, "login", "", false, "パスワードが違います").await;`
+	pub async fn record(&self, ip: Ipv4Addr, action: &str, target: &str, ok: bool, detail: &str) {
 		let at = local_now()
 			.format(format_description!(
 				"[year]-[month]-[day] [hour]:[minute]:[second]"
@@ -95,13 +96,16 @@ impl Audit {
 			ok,
 			detail: detail.to_owned(),
 		};
-		let written = serde_json::to_string(&entry)
-			.map_err(io::Error::other)
-			.and_then(|line| {
-				let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-				file.write_all(format!("{line}\n").as_bytes())?;
-				file.flush()
-			});
+		let file = Arc::clone(&self.file);
+		let written = tokio::task::spawn_blocking(move || {
+			let line = serde_json::to_string(&entry).map_err(io::Error::other)?;
+			let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
+			file.write_all(format!("{line}\n").as_bytes())?;
+			file.flush()
+		})
+		.await
+		.map_err(io::Error::other)
+		.flatten();
 		if let Err(error) = written {
 			tracing::warn!(%error, action, "管理画面の操作を記録できません");
 		}
@@ -162,6 +166,8 @@ impl Audit {
 
 #[cfg(test)]
 mod tests {
+	use std::time::Duration;
+
 	use super::*;
 
 	#[test]
@@ -176,13 +182,15 @@ mod tests {
 		assert_eq!(left, MIN_RETENTION_DAYS as usize);
 	}
 
-	#[test]
-	fn records_are_read_back_newest_first() {
+	#[tokio::test]
+	async fn records_are_read_back_newest_first() {
 		let dir = tempfile::tempdir().unwrap();
 		let audit = Audit::open(dir.path(), 30).unwrap();
 		let ip = Ipv4Addr::new(192, 168, 0, 2);
 		for n in 0..5 {
-			audit.record(ip, "skip", &n.to_string(), n % 2 == 0, "改行\nを含む");
+			audit
+				.record(ip, "skip", &n.to_string(), n % 2 == 0, "改行\nを含む")
+				.await;
 		}
 		let (total, found) = audit.search(0, 3, |_| true);
 		assert_eq!(total, 5);
@@ -191,6 +199,38 @@ mod tests {
 		assert_eq!((found[0].ok, found[1].ok), (true, false));
 		assert_eq!(found[0].detail, "改行\nを含む");
 	}
+
+	/// 書き込みが待たされても、同じスレッドのほかのタスクが進むこと。順序は呼んだ順のままであること。
+	#[tokio::test]
+	async fn waiting_to_write_does_not_stop_other_tasks() {
+		let dir = tempfile::tempdir().unwrap();
+		let audit = Audit::open(dir.path(), 30).unwrap();
+		let ip = Ipv4Addr::new(192, 168, 0, 2);
+		let file = Arc::clone(&audit.file);
+		let (held, ready) = std::sync::mpsc::channel();
+		let holder = std::thread::spawn(move || {
+			let _file = file.lock().unwrap();
+			held.send(()).unwrap();
+			std::thread::sleep(Duration::from_millis(500));
+		});
+		ready.recv().unwrap();
+		let began = std::time::Instant::now();
+		let write = async {
+			for n in 0..3 {
+				audit.record(ip, "skip", &n.to_string(), true, "").await;
+			}
+		};
+		let ((), other) = tokio::join!(write, async {
+			tokio::task::yield_now().await;
+			began.elapsed()
+		});
+		assert!(other < Duration::from_millis(250), "{other:?}");
+		holder.join().unwrap();
+		let (_, found) = audit.search(0, 3, |_| true);
+		let targets: Vec<&str> = found.iter().map(|entry| entry.target.as_str()).collect();
+		assert_eq!(targets, ["2", "1", "0"]);
+	}
+
 	#[test]
 	fn search_counts_matches_across_days_and_pages_through_them() {
 		let dir = tempfile::tempdir().unwrap();

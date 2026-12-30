@@ -97,6 +97,26 @@ impl IntoResponse for ApiError {
 	}
 }
 
+/// ファイルの読み書きなどの待たせる処理を、専用のスレッドで行う。
+///
+/// # 引数
+/// - `message`: 処理が異常終了したときに画面に出す文
+/// - `work`: 待たせる処理
+///
+/// # エラー
+/// 処理が異常終了した (panic)
+///
+/// # 例
+/// `let dates = blocking("ログの一覧を読めません", move || list_dates(&dir)).await?;`
+async fn blocking<T: Send + 'static>(
+	message: &'static str,
+	work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApiError> {
+	tokio::task::spawn_blocking(work)
+		.await
+		.map_err(|error| ApiError::internal(&error, message))
+}
+
 /// JSON の本文。解釈できなければ `ApiError` を返す。
 struct Body<T>(T);
 
@@ -180,7 +200,7 @@ async fn login(
 ) -> Result<Response, ApiError> {
 	match state.auth.login(peer, body.password).await {
 		Ok(login) => {
-			state.audit.record(peer, "ログイン", "", true, "");
+			state.audit.record(peer, "ログイン", "", true, "").await;
 			let cookie = format!(
 				"{COOKIE_NAME}={}; Path=/; Max-Age={COOKIE_SECS}; Secure; HttpOnly; SameSite=Strict",
 				login.token
@@ -198,7 +218,10 @@ async fn login(
 				if state.auth.is_locked(peer) {
 					detail.push_str("。失敗が続いたため、しばらく締め出します");
 				}
-				state.audit.record(peer, "ログイン", "", false, &detail);
+				state
+					.audit
+					.record(peer, "ログイン", "", false, &detail)
+					.await;
 			}
 			let status = match error {
 				LoginError::WrongPassword => StatusCode::UNAUTHORIZED,
@@ -236,7 +259,7 @@ async fn logout(
 	if let Some(token) = session_token(&headers) {
 		state.auth.logout(token);
 	}
-	state.audit.record(peer, "ログアウト", "", true, "");
+	state.audit.record(peer, "ログアウト", "", true, "").await;
 	let cookie = format!("{COOKIE_NAME}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict");
 	([(header::SET_COOKIE, cookie)], Json(json!({}))).into_response()
 }

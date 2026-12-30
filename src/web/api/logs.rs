@@ -14,7 +14,7 @@ use serde_json::json;
 use time::macros::format_description;
 use time::Date;
 
-use super::{ApiError, ApiResult};
+use super::{blocking, ApiError, ApiResult};
 use crate::domain::GuildId;
 use crate::logging::{FILE_PREFIX, FILE_SUFFIX};
 use crate::web::audit::AuditEntry;
@@ -43,9 +43,10 @@ fn is_date(text: &str) -> bool {
 /// ログのある日付を新しい順に返す。
 pub(super) async fn dates(State(state): State<Arc<WebState>>) -> ApiResult {
 	let dir = state.config.paths.logs.clone();
-	let dates = tokio::task::spawn_blocking(move || list_dates(&dir))
-		.await
-		.map_err(|error| ApiError::internal(&error, "ログの一覧を読めません"))?;
+	let dates = blocking("ログの一覧を読めません", move || {
+		list_dates(&dir)
+	})
+	.await?;
 	Ok(Json(json!({ "dates": dates })))
 }
 
@@ -83,10 +84,7 @@ pub(super) async fn lines(
 		.logs
 		.join(format!("{FILE_PREFIX}.{}.{FILE_SUFFIX}", query.date));
 	let limit = query.lines.unwrap_or(MAX_LINES).clamp(1, MAX_LINES);
-	let lines = tokio::task::spawn_blocking(move || tail(&path, limit))
-		.await
-		.map_err(|error| ApiError::internal(&error, "ログを読めません"))?;
-	match lines {
+	match blocking("ログを読めません", move || tail(&path, limit)).await? {
 		Ok(lines) => Ok(Json(json!({ "lines": lines }))),
 		Err(error) if error.kind() == io::ErrorKind::NotFound => Err(ApiError::new(
 			StatusCode::NOT_FOUND,
@@ -153,7 +151,7 @@ pub(super) async fn audit(
 		.map(str::to_owned)
 		.collect();
 	let offset = query.offset;
-	let (total, items) = tokio::task::spawn_blocking(move || {
+	let (total, items) = blocking("操作の記録を読めません", move || {
 		let (total, found) = state.audit.search(offset, AUDIT_PAGE, |entry| {
 			matches(entry, target_name(&state, &entry.target).as_deref(), &words)
 		});
@@ -173,8 +171,7 @@ pub(super) async fn audit(
 			.collect();
 		(total, items)
 	})
-	.await
-	.map_err(|error| ApiError::internal(&error, "操作の記録を読めません"))?;
+	.await?;
 	Ok(Json(
 		json!({ "total": total, "offset": offset, "page": AUDIT_PAGE, "items": items }),
 	))

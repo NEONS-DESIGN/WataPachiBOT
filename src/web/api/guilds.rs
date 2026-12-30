@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use tokio::sync::oneshot;
 use twilight_model::channel::ChannelType;
 
-use super::{ApiError, ApiResult, Body};
+use super::{blocking, ApiError, ApiResult, Body};
 use crate::commands::admin::apply_setting;
 use crate::commands::SettingCommand;
 use crate::db::settings::{self, ALONE_TIMEOUT_MIN_SECS, PLAYLIST_LIMIT_MIN, QUEUE_LIMIT_MIN};
@@ -22,6 +22,7 @@ use crate::gateway::cache_view::listeners_in_channel;
 use crate::guild::message::{GuildMessage, GuildSnapshot, OpOutcome, Operation};
 use crate::guild::notifier::Notice;
 use crate::guild::state::PlayerState;
+use crate::guild::{keys, web_keys};
 use crate::lang::Lang;
 use crate::web::listener::Peer;
 use crate::web::snapshots::Reading;
@@ -88,9 +89,24 @@ fn state_name(state: PlayerState) -> &'static str {
 }
 
 /// 操作の結果の通知を、画面の文にする。
+fn describe(state: &WebState, notice: &Notice) -> String {
+	screen_text(notice, |channel| channel_name(state, channel)).unwrap_or_else(|| {
+		tracing::warn!(key = notice.key, "管理画面に文の無い結果");
+		"操作の結果を表示できません。状態を確かめてください".to_owned()
+	})
+}
+
+/// 画面の操作が返す通知の文。文の無い通知なら None。
 ///
 /// - Discord の文面と違い、チャンネルは名前で、強調の記号は付けずに書く
-fn describe(state: &WebState, notice: &Notice) -> String {
+///
+/// # 引数
+/// - `notice`: 操作の結果の通知
+/// - `channel_name`: チャンネルの名前を引く関数
+///
+/// # 例
+/// `let text = screen_text(&notice, |channel| channel.to_string());`
+fn screen_text(notice: &Notice, channel_name: impl Fn(ChannelId) -> String) -> Option<String> {
 	let arg = |name: &str| {
 		notice
 			.args
@@ -100,51 +116,59 @@ fn describe(state: &WebState, notice: &Notice) -> String {
 			.unwrap_or_default()
 	};
 	let text = match notice.key {
-		"web.accepted" => "受け付けました",
-		"web.joined" => "参加しました。キューの先頭の曲を準備しています",
-		"web.already_connected" => "既に通話に接続しています",
-		"web.track_gone" => "この曲は、もうキューにありません",
-		"control.paused" => "一時停止しました",
-		"control.resumed" => "再開しました",
-		"control.skipped" => return format!("スキップしました: {}", arg("title")),
-		"control.left" => "退出しました",
-		"control.moved" => {
-			let channel = arg("channel")
+		web_keys::ACCEPTED => "受け付けました",
+		web_keys::JOINED => "参加しました。キューの先頭の曲を準備しています",
+		web_keys::ALREADY_CONNECTED => "既に通話に接続しています",
+		web_keys::TRACK_GONE => "この曲は、もうキューにありません",
+		keys::PAUSED => "一時停止しました",
+		keys::RESUMED => "再開しました",
+		keys::SKIPPED => return Some(format!("スキップしました: {}", arg(keys::ARG_TITLE))),
+		keys::LEFT => "退出しました",
+		keys::MOVED => {
+			let channel = arg(keys::ARG_CHANNEL)
 				.trim_start_matches("<#")
 				.trim_end_matches('>')
 				.parse()
 				.ok()
 				.and_then(ChannelId::new_checked)
-				.map(|channel| channel_name(state, channel))
+				.map(channel_name)
 				.unwrap_or_default();
-			return format!("移動しました: {channel}");
+			return Some(format!("移動しました: {channel}"));
 		}
-		"control.rejoined" => "再参加しました。続きから再生します",
-		"control.volume" => return format!("音量を {}% にしました", arg("percent")),
-		"control.loop_on" => "ループを入れました",
-		"control.loop_off" => "ループを切りました",
-		"queue.cleared" => return format!("キューから {} 曲を消しました", arg("count")),
-		"queue.shuffled" => "キューをシャッフルしました",
-		"error.already_paused" => "既に一時停止しています",
-		"error.not_paused" => "一時停止していません",
-		"error.nothing_playing" => "再生中の曲がありません",
-		"error.not_connected" => "通話に接続していません",
-		"error.same_channel" => "既に同じ通話に居ます",
-		"error.queue_empty" => "キューに曲がありません",
-		"error.recovering" => "接続を回復しています。終わってから操作してください",
-		"error.volume_out_of_range" => "音量は 1 から 200 の間で指定してください",
-		"error.audio_failed" => "音声の操作に失敗しました",
-		"error.save_failed" => "データベースに保存できませんでした",
-		"error.connect_failed" => "通話に接続できませんでした",
-		"error.rejoin_failed" => "再参加できませんでした。キューは残っています",
-		"error.voice_full" => "通話が満員です",
-		"error.voice_no_permission" => "この通話に入る権限 (見る・接続・発言) が足りません",
-		other => {
-			tracing::debug!(key = other, "管理画面に文の無い結果");
-			"操作の結果を表示できません。状態を確かめてください"
+		keys::REJOINED => "再参加しました。続きから再生します",
+		keys::VOLUME => return Some(format!("音量を {}% にしました", arg(keys::ARG_PERCENT))),
+		keys::LOOP_ON => "ループを入れました",
+		keys::LOOP_OFF => "ループを切りました",
+		keys::CLEARED => {
+			return Some(format!(
+				"キューから {} 曲を消しました",
+				arg(keys::ARG_COUNT)
+			))
 		}
+		keys::SHUFFLED => "キューをシャッフルしました",
+		keys::ALREADY_PAUSED => "既に一時停止しています",
+		keys::NOT_PAUSED => "一時停止していません",
+		keys::NOTHING_PLAYING => "再生中の曲がありません",
+		keys::NOT_CONNECTED => "通話に接続していません",
+		keys::SAME_CHANNEL => "既に同じ通話に居ます",
+		keys::QUEUE_EMPTY => "キューに曲がありません",
+		keys::RECOVERING => "接続を回復しています。終わってから操作してください",
+		keys::VOLUME_OUT_OF_RANGE => {
+			return Some(format!(
+				"音量は {} から {} の間で指定してください",
+				arg(keys::ARG_MIN),
+				arg(keys::ARG_MAX)
+			))
+		}
+		keys::AUDIO_FAILED => "音声の操作に失敗しました",
+		keys::SAVE_FAILED => "データベースに保存できませんでした",
+		keys::CONNECT_FAILED => "通話に接続できませんでした",
+		keys::REJOIN_FAILED => "再参加できませんでした。キューは残っています",
+		keys::VOICE_FULL => "通話が満員です",
+		keys::VOICE_NO_PERMISSION => "この通話に入る権限 (見る・接続・発言) が足りません",
+		_ => return None,
 	};
-	text.to_owned()
+	Some(text.to_owned())
 }
 
 /// サーバーの再生に関わる、DB の値。
@@ -225,7 +249,7 @@ pub(super) async fn overview(State(state): State<Arc<WebState>>) -> ApiResult {
 		})
 		.collect();
 	let shared = Arc::clone(&state);
-	let (unapplied, rollback) = tokio::task::spawn_blocking(move || {
+	let (unapplied, rollback) = blocking("設定の状態を読めません", move || {
 		(
 			shared.editor.has_unapplied(),
 			shared.editor.guard().rollback(),
@@ -484,22 +508,17 @@ pub(super) async fn change_setting(
 		SettingBody::AdminAdd(user) => SettingCommand::AdminAdd(*user),
 		SettingBody::AdminRemove(user) => SettingCommand::AdminRemove(*user),
 	};
-	// 途中で打ち切ると、書き込みだけ済んでアクターへの知らせが抜けるため、別のタスクで最後まで行う
-	let shared = Arc::clone(&state);
-	let applied = tokio::spawn(async move {
-		apply_setting(&shared.db, &shared.registry, &shared.langs, guild, &command)
-			.await
-			.map(drop)
-	})
-	.await
-	.map_err(|error| ApiError::internal(&error, "設定を保存できません"))?;
-	state.audit.record(
-		peer,
-		"サーバーの設定の変更",
-		&guild.to_string(),
-		applied.is_ok(),
-		&body.label(),
-	);
+	let applied = apply_setting(&state.db, &state.registry, &state.langs, guild, &command).await;
+	state
+		.audit
+		.record(
+			peer,
+			"サーバーの設定の変更",
+			&guild.to_string(),
+			applied.is_ok(),
+			&body.label(),
+		)
+		.await;
 	applied.map_err(|error| ApiError::internal(&error, "設定を保存できません"))?;
 	Ok(Json(json!({ "message": "保存しました" })))
 }
@@ -631,7 +650,8 @@ pub(super) async fn operate(
 	};
 	state
 		.audit
-		.record(peer, &action, &guild.to_string(), ok, &detail);
+		.record(peer, &action, &guild.to_string(), ok, &detail)
+		.await;
 	let (outcome, message) = result?;
 	let outcome = match outcome {
 		OpOutcome::Done => "done",
@@ -665,5 +685,92 @@ async fn send_operation(
 			StatusCode::GATEWAY_TIMEOUT,
 			"結果を確認できません。状態の表示で確かめてください",
 		)),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// 画面の操作が返す通知のキー。操作の結果のキーを足したら、ここにも足す。
+	const RESULTS: [&str; 29] = [
+		web_keys::ACCEPTED,
+		web_keys::JOINED,
+		web_keys::ALREADY_CONNECTED,
+		web_keys::TRACK_GONE,
+		keys::PAUSED,
+		keys::RESUMED,
+		keys::SKIPPED,
+		keys::LEFT,
+		keys::MOVED,
+		keys::REJOINED,
+		keys::VOLUME,
+		keys::LOOP_ON,
+		keys::LOOP_OFF,
+		keys::CLEARED,
+		keys::SHUFFLED,
+		keys::ALREADY_PAUSED,
+		keys::NOT_PAUSED,
+		keys::NOTHING_PLAYING,
+		keys::NOT_CONNECTED,
+		keys::SAME_CHANNEL,
+		keys::QUEUE_EMPTY,
+		keys::RECOVERING,
+		keys::VOLUME_OUT_OF_RANGE,
+		keys::AUDIO_FAILED,
+		keys::SAVE_FAILED,
+		keys::CONNECT_FAILED,
+		keys::REJOIN_FAILED,
+		keys::VOICE_FULL,
+		keys::VOICE_NO_PERMISSION,
+	];
+
+	fn text(key: &'static str, args: &[(&'static str, &str)]) -> Option<String> {
+		let args = args
+			.iter()
+			.map(|(name, value)| (*name, (*value).to_owned()))
+			.collect();
+		screen_text(&Notice::text(key, args), |channel| format!("通話{channel}"))
+	}
+
+	#[test]
+	fn every_operation_result_has_a_text() {
+		for key in RESULTS {
+			assert!(text(key, &[]).is_some(), "{key}");
+		}
+		assert_eq!(text(keys::PREPARING, &[]), None);
+	}
+
+	#[test]
+	fn values_come_from_the_notice() {
+		for (key, args, expected) in [
+			(
+				keys::VOLUME_OUT_OF_RANGE,
+				&[(keys::ARG_MIN, "1"), (keys::ARG_MAX, "150")][..],
+				"音量は 1 から 150 の間で指定してください",
+			),
+			(
+				keys::MOVED,
+				&[(keys::ARG_CHANNEL, "<#20>")],
+				"移動しました: 通話20",
+			),
+			(
+				keys::SKIPPED,
+				&[(keys::ARG_TITLE, "曲")],
+				"スキップしました: 曲",
+			),
+			(
+				keys::VOLUME,
+				&[(keys::ARG_PERCENT, "30")],
+				"音量を 30% にしました",
+			),
+			(
+				keys::CLEARED,
+				&[(keys::ARG_COUNT, "3")],
+				"キューから 3 曲を消しました",
+			),
+		] {
+			assert_eq!(text(key, args).as_deref(), Some(expected));
+		}
 	}
 }

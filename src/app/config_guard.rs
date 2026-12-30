@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use time::macros::format_description;
-use time::{OffsetDateTime, PrimitiveDateTime};
+use time::PrimitiveDateTime;
 
 use crate::config::{Config, ConfigError};
 use crate::db::now_secs;
@@ -288,36 +288,47 @@ impl ConfigGuard {
 		Ok(rollback)
 	}
 
+	/// 起動の確認を待っている保存があれば、その戻す先の内容。無い、または読めなければ None。
+	///
+	/// # 例
+	/// `let base = guard.pending_target().or(started);`
+	pub fn pending_target(&self) -> Option<String> {
+		let pending = read_json::<Pending>(&self.pending_path()).ok().flatten()?;
+		self.history().read(&pending.backup).ok()
+	}
+
 	/// 新しい内容を保存する。それまでの内容を履歴に写し、起動の確認を待つ記録を書いてから置き換える。
 	///
-	/// - 前の保存がまだ起動で確かめられていなければ、戻す先は変えない (最後に起動できた設定のままにする)
-	/// - 起動の後に手で書き換えられていたら、起動したときの内容も写し、そちらを戻す先にする
+	/// - 戻す先の内容 (`target`) が今の内容や前の写しと違えば、それも写して戻す先にする
+	/// - `target` が無ければ、前の保存の戻す先を保つ。前の保存も無ければ今の内容を戻す先にする
+	/// - 置き換えられなければ、起動の確認を待つ記録を保存の前に戻す (手で書き換えた設定を後で戻さないため)
 	///
 	/// # 引数
 	/// - `current`: それまでの内容
 	/// - `next`: 新しい内容 (検査は済ませておく)
-	/// - `started`: 今の Bot が起動したときの内容。分からなければ None
+	/// - `target`: 起動できなかったときに戻す先の内容。前の保存がまだ起動で確かめられていなければ、
+	///   `pending_target` を元に作る。分からなければ None
 	///
 	/// # エラー
-	/// 写し、記録、置き換えのどれかの失敗。置き換えの前の失敗では設定は変わらない
+	/// 写し、記録、置き換えのどれかの失敗。どの失敗でも設定は変わらない
 	///
 	/// # 例
 	/// `guard.save(&before, &after, Some(&started))?;`
-	pub fn save(&self, current: &str, next: &str, started: Option<&str>) -> io::Result<()> {
+	pub fn save(&self, current: &str, next: &str, target: Option<&str>) -> io::Result<()> {
 		let history = self.history();
-		let pending = read_json::<Pending>(&self.pending_path()).ok().flatten();
-		let backup = match (pending, started.filter(|started| *started != current)) {
-			(Some(pending), _) => {
-				history.store(current, false)?;
-				pending.backup
+		let previous = read_json::<Pending>(&self.pending_path()).ok().flatten();
+		let previous_target = self.pending_target();
+		let kept = match &previous {
+			Some(pending) if target.is_none() || target == previous_target.as_deref() => {
+				Some(pending.backup.clone())
 			}
-			(None, Some(started)) => {
-				let backup = history.store(started, false)?;
-				history.store(current, false)?;
-				backup
-			}
-			(None, None) => history.store(current, false)?,
+			_ => match target.filter(|target| *target != current) {
+				Some(target) => Some(history.store(target, false)?),
+				None => None,
+			},
 		};
+		let stored = history.store(current, false)?;
+		let backup = kept.unwrap_or(stored);
 		// 回数を 0 に戻す。今の起動の確認 (`confirm_started`) で、まだ試していない内容の記録を消さないため
 		write_json(
 			&self.pending_path(),
@@ -326,7 +337,13 @@ impl ConfigGuard {
 				attempts: 0,
 			},
 		)?;
-		replace_file(&self.config, next.as_bytes())
+		replace_file(&self.config, next.as_bytes()).inspect_err(|_| {
+			// 戻せなくても、返すのは置き換えの失敗のほうにする
+			let _ = match &previous {
+				Some(pending) => write_json(&self.pending_path(), pending),
+				None => fs::remove_file(self.pending_path()),
+			};
+		})
 	}
 
 	/// 起動の準備が終わったことを記録する (起動の確認を待つ記録を消す)。
@@ -468,16 +485,6 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
 	replace_file(path, &bytes)
 }
 
-/// UNIX 秒を現地時刻に直す。範囲の外なら None。
-///
-/// # 例
-/// `let local = local_time(now_secs());`
-pub fn local_time(unix_secs: i64) -> Option<OffsetDateTime> {
-	OffsetDateTime::from_unix_timestamp(unix_secs)
-		.ok()
-		.map(|at| at.to_offset(local_now().offset()))
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -557,6 +564,33 @@ mod tests {
 		guard.confirm_started();
 		assert!(guard.before_load(check).unwrap().is_some());
 		assert_eq!(text(&guard), "one");
+	}
+
+	/// ほかのプログラムが設定を開いていて置き換えられなかったら、巻き戻しの記録も前のままにすること。
+	#[test]
+	fn failed_save_leaves_the_record_as_it_was() {
+		use std::os::windows::fs::OpenOptionsExt as _;
+		/// 読み取りの共有だけを許す (置き換えと削除を断る)
+		const FILE_SHARE_READ: u32 = 1;
+		let (_dir, guard) = setup("one");
+		let refuse = |next: &str| {
+			let _held = fs::OpenOptions::new()
+				.read(true)
+				.share_mode(FILE_SHARE_READ)
+				.open(guard.config_path())
+				.unwrap();
+			guard.save(&text(&guard), next, None).unwrap_err();
+		};
+		refuse("two");
+		assert!(!guard.has_pending());
+		assert_eq!(text(&guard), "one");
+
+		guard.save("one", "two", None).unwrap();
+		guard.before_load(check).unwrap();
+		refuse("three");
+		// 起動を試した回数も戻り、今の起動の確認で記録が消える
+		guard.confirm_started();
+		assert!(!guard.has_pending());
 	}
 
 	#[test]
