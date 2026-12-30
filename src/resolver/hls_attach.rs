@@ -1,6 +1,6 @@
 //! SoundCloud とニコニコ動画の解決器が共有する、HLS の目録を解決結果に付ける部分。
 //!
-//! - 目録を作る対象のプロトコルの名前、コード付きのエラーの作り方、目録の失敗の扱いをまとめる
+//! - 目録を作る対象のプロトコルの名前と、目録の失敗の扱いをまとめる
 //! - 想定の形から外れた (`UnexpectedShape`) ときと、初期化の断片が無い (`MissingMap`) ときは失敗にせず、
 //!   目録の無い解決結果を返す (PipeInput で流れる。シークはできない)
 //! - 一覧・鍵・断片の URL、鍵、Cookie はログにもエラーの文言にも出さない
@@ -12,29 +12,12 @@ use url::Url;
 
 use crate::audio::hls::{HlsError, HlsIndex};
 use crate::domain::{ResolveError, ResolveErrorCode, ResolvedStream};
+use crate::resolver::coded;
 
 /// 断片の目録を作る対象のプロトコル (yt-dlp の HLS の取得の名前)。
 pub(crate) const HLS_PROTOCOL: &str = "m3u8_native";
 /// 一覧の URL を読めないときのエラーの文言。
 const BAD_PLAYLIST_URL_MESSAGE: &str = "一覧の URL を読めません";
-
-/// コード付きのエラーを作る。
-///
-/// # 引数
-/// - `code`: エラーコード
-/// - `message`: ログに出る説明 (URL や Cookie を含めない)
-///
-/// # 戻り値
-/// `ResolveError::Worker`
-///
-/// # 例
-/// `return Err(coded(ResolveErrorCode::UnsupportedUrl, "理由"));`
-pub(crate) fn coded(code: ResolveErrorCode, message: &str) -> ResolveError {
-	ResolveError::Worker {
-		code,
-		message: message.to_owned(),
-	}
-}
 
 /// 解決結果の一覧の URL を読む。
 ///

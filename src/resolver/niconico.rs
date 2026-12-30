@@ -36,8 +36,8 @@ use crate::config::{HlsSourceConfig, NiconicoConfig};
 use crate::domain::{Priority, ResolveError, ResolveErrorCode, ResolvedStream, TrackKey};
 use crate::guild::query::normalize_niconico_mylist;
 use crate::resolver::cached::CachedResolver;
-use crate::resolver::hls_attach::{coded, finish_index, playlist_url, HLS_PROTOCOL};
-use crate::resolver::Resolver;
+use crate::resolver::hls_attach::{finish_index, playlist_url, HLS_PROTOCOL};
+use crate::resolver::{coded, Resolver};
 
 /// ニコニコ動画の再生が無効なときのエラーの文言 (ログに出る。利用者には文面の表で見せる)。
 const DISABLED_MESSAGE: &str = "ニコニコ動画の再生は無効です";

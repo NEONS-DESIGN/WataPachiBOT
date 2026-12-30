@@ -4,7 +4,7 @@ yt-dlp 常駐ワーカー。
 - 起動時に fd 1 を複製してプロトコル専用にし、fd 1 自体は標準エラーへ向ける
 	(yt-dlp や Deno などの子プロセスが標準出力へ書いても通信が壊れないようにするため)
 - 入出力はバイト列のまま UTF-8 で扱う。標準入力の EOF で終了する
-- YoutubeDL はスレッド間で共有しない。解決用と一覧用の 2 インスタンスを持つ (形式の固定と予備設定の分は別に持つ)
+- YoutubeDL はスレッド間で共有しない。解決用・一覧用・検索用の 3 インスタンスを持つ (形式の固定と予備設定の分は別に持つ)
 - 予備設定のインスタンスは専用のスレッドの中で作って使う (持ち時間で待ちを打ち切るため)。
 	起動の最後に、そのスレッドへインスタンスの作成と Cookie の読み込みを投げておく (最初の予備設定の待ちを減らす)
 - 一覧 (flat_playlist、search) は要素を 1 件ずつ読み、持ち時間の残りが少なくなったら途中までの一覧を返す
@@ -417,6 +417,22 @@ def build_options(cachedir: str, cookies: str | None, user_agent: str | None) ->
 	return options
 
 
+def without_cookies(options: dict[str, Any]) -> dict[str, Any]:
+	"""
+	yt-dlp のオプションから、Cookie を読むもの (COOKIE_OPTION_KEYS) を除いた写しを返す。
+
+	Args:
+		options: YoutubeDL のオプション
+	Returns:
+		Cookie のオプションを除いた新しい辞書 (値は共有する)
+	Raises:
+		なし
+	Example:
+		without_cookies({"quiet": True, "cookiesfrombrowser": ("firefox",)}) -> {"quiet": True}
+	"""
+	return {key: value for key, value in options.items() if key not in COOKIE_OPTION_KEYS}
+
+
 def search_options(options: dict[str, Any]) -> dict[str, Any]:
 	"""
 	検索用の YoutubeDL のオプションを返す。一覧用と同じく要素を処理させず、Cookie を外して ytcfg の取得を省く。
@@ -433,7 +449,7 @@ def search_options(options: dict[str, Any]) -> dict[str, Any]:
 	Example:
 		search_options(build_options(".cache", "firefox", None))["extractor_args"] -> {"youtubetab": {"skip": ["webpage"]}}
 	"""
-	result = {key: value for key, value in options.items() if key not in COOKIE_OPTION_KEYS}
+	result = without_cookies(options)
 	result["extract_flat"] = "in_playlist"
 	result["noplaylist"] = False
 	result["extractor_args"] = {"youtubetab": {"skip": list(SEARCH_TAB_SKIP)}}
@@ -954,7 +970,7 @@ class Worker:
 		# 検索用のインスタンス (Cookie なし、ytcfg の取得を省く)。メインスレッドだけが使う
 		self.searcher = yt_dlp.YoutubeDL(search_options(options))
 		# SoundCloud 用の設定。Cookie を含めない。インスタンスは最初の SoundCloud の要求で作る (メインスレッドだけが使う)
-		soundcloud_base = {key: value for key, value in options.items() if key not in COOKIE_OPTION_KEYS}
+		soundcloud_base = without_cookies(options)
 		# yt-dlp の失敗の文言や警告に限定公開の鍵が入るため、伏せるロガーに替える
 		if isinstance(soundcloud_base.get("logger"), StderrLogger):
 			soundcloud_base["logger"] = SoundCloudStderrLogger()
@@ -986,9 +1002,7 @@ class Worker:
 		# Cookie 関連の失敗で使う、予備設定から Cookie を外した設定。Cookie を使っていなければ作らない
 		self._cookieless_base: dict[str, Any] | None = None
 		if self._fallback_base is not None and any(key in self._stream_base for key in COOKIE_OPTION_KEYS):
-			self._cookieless_base = {
-				key: value for key, value in self._fallback_base.items() if key not in COOKIE_OPTION_KEYS
-			}
+			self._cookieless_base = without_cookies(self._fallback_base)
 		self._cookieless_runner = make_runner(COOKIELESS_THREAD_NAME)
 		# プレイヤーの URL の取り直しは専用のスレッドで行い、メインスレッドは待たない (インスタンスはそのスレッドで作る)
 		self._refresh_runner = make_runner(PLAYER_REFRESH_THREAD_NAME)
@@ -1617,7 +1631,7 @@ class Worker:
 			return False
 		# iframe_api とプレイヤーの JS は Cookie によらないため外す (このスレッドで Firefox の Cookie を読み込まない)。
 		# プレイヤーの種類を選ぶ設定 (player_js_variant など) は解決用と同じになる
-		base = {key: value for key, value in self._stream_base.items() if key not in COOKIE_OPTION_KEYS}
+		base = without_cookies(self._stream_base)
 
 		def refresh(cache: dict[str | None, Any]) -> None:
 			"""取り直しのスレッドの中で取り直し、門に結果を返す。Args: cache はそのスレッドの辞書"""

@@ -12,7 +12,7 @@ pub const OPS: [&str; 5] = ["resolve", "flat_playlist", "search", "ping", "warm"
 
 /// プロトコルの解釈で起きるエラー。
 ///
-/// - `parse_response`・`parse_response_bytes` と `WorkerRequest::to_line` が返す
+/// - `parse_response_bytes` と `WorkerRequest::to_line` が返す
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
 	/// 行が JSON として不正、または型が合わない。
@@ -199,24 +199,6 @@ struct RawError {
 	message: String,
 }
 
-/// ワーカーの応答 1 行を解釈する。
-///
-/// # 引数
-/// - `line`: 改行を除いた 1 行
-///
-/// # 戻り値
-/// 成功または失敗の応答。未知のエラーコードは `ErrorCode::Internal` になる
-///
-/// # エラー
-/// - JSON として不正: `ProtocolError::Json`
-/// - `ok` が真なのに `result` が無い、偽なのに `error` が無い: `ProtocolError::Malformed`
-///
-/// # 例
-/// `let response = parse_response(r#"{"id":1,"ok":true,"result":{}}"#)?;`
-pub fn parse_response(line: &str) -> Result<WorkerResponse, ProtocolError> {
-	parse_response_bytes(line.as_bytes())
-}
-
 /// ワーカーの応答 1 行をバイト列のまま解釈する。文字列への変換と UTF-8 の検査を JSON の解釈と 1 回で済ませる。
 ///
 /// - 前後の空白 (末尾の改行を含む) は無視する
@@ -225,7 +207,7 @@ pub fn parse_response(line: &str) -> Result<WorkerResponse, ProtocolError> {
 /// - `line`: 標準出力から読んだ 1 行 (改行を含んでよい)
 ///
 /// # 戻り値
-/// `parse_response` と同じ
+/// 成功または失敗の応答。未知のエラーコードは `ErrorCode::Internal` になる
 ///
 /// # エラー
 /// - JSON として不正、UTF-8 として不正: `ProtocolError::Json`

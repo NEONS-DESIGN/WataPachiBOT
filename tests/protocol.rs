@@ -1,8 +1,7 @@
 //! ワーカープロトコルの試験。protocol/worker-protocol.json と Rust 側の定義の一致を確かめる。
 
 use watapachi_bot::resolver::protocol::{
-	parse_response, parse_response_bytes, ErrorCode, ProtocolError, WorkerRequest, WorkerResponse,
-	OPS,
+	parse_response_bytes, ErrorCode, ProtocolError, WorkerRequest, WorkerResponse, OPS,
 };
 
 fn definition() -> serde_json::Value {
@@ -80,7 +79,7 @@ fn request_line_has_id_and_no_newline() {
 #[test]
 fn parses_resolve_response() {
 	let line = r#"{"id": 1, "ok": true, "result": {"id": "abc", "title": "t", "duration": 262, "is_live": false}}"#;
-	match parse_response(line).unwrap() {
+	match parse_response_bytes(line.as_bytes()).unwrap() {
 		WorkerResponse::Success { id, result } => {
 			assert_eq!(id, Some(1));
 			assert_eq!(result["title"], "t");
@@ -93,7 +92,7 @@ fn parses_resolve_response() {
 #[test]
 fn paid_code_from_worker() {
 	let line = r#"{"id": 2, "ok": false, "error": {"code": "paid", "message": "pay"}}"#;
-	match parse_response(line).unwrap() {
+	match parse_response_bytes(line.as_bytes()).unwrap() {
 		WorkerResponse::Failure { code, .. } => {
 			assert_eq!(code, ErrorCode::Paid);
 			assert_eq!(
@@ -108,7 +107,7 @@ fn paid_code_from_worker() {
 #[test]
 fn parses_error_response() {
 	let line = r#"{"id": 2, "ok": false, "error": {"code": "not_found", "message": "gone"}}"#;
-	match parse_response(line).unwrap() {
+	match parse_response_bytes(line.as_bytes()).unwrap() {
 		WorkerResponse::Failure { id, code, message } => {
 			assert_eq!(id, Some(2));
 			assert_eq!(code, ErrorCode::NotFound);
@@ -121,7 +120,7 @@ fn parses_error_response() {
 #[test]
 fn null_id_and_unknown_code_are_handled() {
 	let line = r#"{"id": null, "ok": false, "error": {"code": "weird", "message": "m"}}"#;
-	match parse_response(line).unwrap() {
+	match parse_response_bytes(line.as_bytes()).unwrap() {
 		WorkerResponse::Failure { id, code, .. } => {
 			assert_eq!(id, None);
 			assert_eq!(code, ErrorCode::Internal);
@@ -133,15 +132,15 @@ fn null_id_and_unknown_code_are_handled() {
 #[test]
 fn rejects_malformed_lines() {
 	assert!(matches!(
-		parse_response("not json"),
+		parse_response_bytes(b"not json"),
 		Err(ProtocolError::Json(_))
 	));
 	assert!(matches!(
-		parse_response(r#"{"id":1,"ok":true}"#),
+		parse_response_bytes(br#"{"id":1,"ok":true}"#),
 		Err(ProtocolError::Malformed(_))
 	));
 	assert!(matches!(
-		parse_response(r#"{"id":1,"ok":false}"#),
+		parse_response_bytes(br#"{"id":1,"ok":false}"#),
 		Err(ProtocolError::Malformed(_))
 	));
 }

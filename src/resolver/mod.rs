@@ -29,6 +29,24 @@ pub mod soundcloud;
 /// 短縮リンクを扱わない解決器が返すエラーの文言。
 const SHORT_LINK_UNSUPPORTED_MESSAGE: &str = "短縮リンクの展開には対応していません";
 
+/// コード付きのエラーを作る。
+///
+/// # 引数
+/// - `code`: エラーコード
+/// - `message`: ログに出る説明 (URL や Cookie を含めない)
+///
+/// # 戻り値
+/// `ResolveError::Worker`
+///
+/// # 例
+/// `return Err(coded(ResolveErrorCode::UnsupportedUrl, "理由"));`
+pub(crate) fn coded(code: ResolveErrorCode, message: impl Into<String>) -> ResolveError {
+	ResolveError::Worker {
+		code,
+		message: message.into(),
+	}
+}
+
 /// 動画の解決。再生経路とコマンド処理が使う。
 ///
 /// 呼び出し方:
@@ -141,10 +159,10 @@ pub trait Resolver: Send + Sync {
 	/// `let query = resolver.expand_short_link(&url).await?;`
 	async fn expand_short_link(&self, url: &Url) -> Result<Query, ResolveError> {
 		let _ = url;
-		Err(ResolveError::Worker {
-			code: ResolveErrorCode::UnsupportedUrl,
-			message: SHORT_LINK_UNSUPPORTED_MESSAGE.to_owned(),
-		})
+		Err(coded(
+			ResolveErrorCode::UnsupportedUrl,
+			SHORT_LINK_UNSUPPORTED_MESSAGE,
+		))
 	}
 
 	/// 待機中のワーカーを温める。投げっぱなしで、待たず、結果も返さない。

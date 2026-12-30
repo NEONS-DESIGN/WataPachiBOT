@@ -36,8 +36,8 @@ use crate::domain::{
 };
 use crate::guild::query::{classify, Query};
 use crate::resolver::cached::CachedResolver;
-use crate::resolver::hls_attach::{coded, finish_index, playlist_url, HLS_PROTOCOL};
-use crate::resolver::Resolver;
+use crate::resolver::hls_attach::{finish_index, playlist_url, HLS_PROTOCOL};
+use crate::resolver::{coded, Resolver};
 
 /// 本番の短縮リンクの要求に https を求めるか。
 const SHORT_LINK_REQUIRE_HTTPS: bool = true;
@@ -56,20 +56,6 @@ const SHORT_LINK_BAD_TARGET_MESSAGE: &str =
 	"短縮リンクの行き先が SoundCloud の曲でもプレイリストでもありません";
 /// 短縮リンクの応答が転送でないときのエラーの文言の頭。後ろに状態コードを付ける。
 const SHORT_LINK_NOT_REDIRECT_MESSAGE: &str = "短縮リンクの応答が転送ではありません";
-
-/// 設定で SoundCloud を断るときのエラーを作る。
-///
-/// # 戻り値
-/// `SoundCloudDisabled` のエラー
-///
-/// # 例
-/// `return Err(disabled());`
-fn disabled() -> ResolveError {
-	ResolveError::Worker {
-		code: ResolveErrorCode::SoundCloudDisabled,
-		message: DISABLED_MESSAGE.to_owned(),
-	}
-}
 
 /// 文字列が SoundCloud のページのホスト (`soundcloud.com`) の URL か。
 ///
@@ -177,11 +163,11 @@ impl ShortLinkExpander {
 			.await
 			.map_err(|_| ResolveError::Timeout)?
 			.map_err(|e| {
-				ResolveError::Worker {
-					code: ResolveErrorCode::Internal,
-					// URL には追跡の問い合わせが入りうるため、エラーの文言から除く
-					message: format!("{SHORT_LINK_REQUEST_FAILED_MESSAGE}: {}", e.without_url()),
-				}
+				// URL には追跡の問い合わせが入りうるため、エラーの文言から除く
+				coded(
+					ResolveErrorCode::Internal,
+					format!("{SHORT_LINK_REQUEST_FAILED_MESSAGE}: {}", e.without_url()),
+				)
 			})?;
 		let status = response.status();
 		if !status.is_redirection() {
@@ -240,10 +226,10 @@ fn status_error(status: StatusCode) -> ResolveError {
 	} else {
 		ResolveErrorCode::UnsupportedUrl
 	};
-	ResolveError::Worker {
+	coded(
 		code,
-		message: format!("{SHORT_LINK_NOT_REDIRECT_MESSAGE}: HTTP {status}"),
-	}
+		format!("{SHORT_LINK_NOT_REDIRECT_MESSAGE}: HTTP {status}"),
+	)
 }
 
 /// SoundCloud の曲の解決器。ワーカーの解決に断片の目録を付ける。
@@ -336,7 +322,10 @@ impl SoundCloudResolver {
 		if self.config.enabled {
 			Ok(())
 		} else {
-			Err(disabled())
+			Err(coded(
+				ResolveErrorCode::SoundCloudDisabled,
+				DISABLED_MESSAGE,
+			))
 		}
 	}
 
