@@ -149,6 +149,26 @@ impl CurrentTrack {
 		self.clock.run(Instant::now());
 	}
 
+	/// 音声に問い合わせない、位置の見積もり。再生を始める前なら次に始める位置。
+	///
+	/// # 引数
+	/// - `now`: 今の時刻
+	///
+	/// # 戻り値
+	/// 位置
+	///
+	/// # 呼び出し例
+	/// ```ignore
+	/// let position = current.estimated_position(Instant::now());
+	/// ```
+	pub fn estimated_position(&self, now: Instant) -> Duration {
+		if self.is_preparing() {
+			self.start_at
+		} else {
+			self.clock.position(now)
+		}
+	}
+
 	/// 再生を始める前 (解決待ち) か。
 	///
 	/// # 戻り値

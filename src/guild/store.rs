@@ -10,7 +10,7 @@ use super::state::SessionChannels;
 use crate::db::playback::{self, PlaybackState};
 use crate::db::queue::{self, AppendResult, NewQueueItem};
 use crate::db::{history, Connection, DbError, DbWriter};
-use crate::domain::{GuildId, ResolvedStream, TrackMeta, UserId};
+use crate::domain::{GuildId, ResolvedStream, TrackKey, TrackMeta, UserId};
 
 /// 書き込みスレッドで処理を実行する。失敗したら 1 回だけやり直す。
 ///
@@ -111,12 +111,43 @@ pub(super) fn item_from_meta(meta: TrackMeta, user: UserId) -> NewQueueItem {
 ///
 /// - `played_row` は追加の時点で `playback_state` に行があったか。今の曲が無いときにあれば、
 ///   前のセッションで戻せなかった曲で、次のセッションの最初の取り出しでキューの先頭へ戻る (`pop_session_first`)
+/// - `first` は追加の後に新しいセッションを始めたら最初に再生する曲 (`first_of_session`)
 pub(super) struct Enqueued {
 	pub(super) appended: AppendResult,
 	pub(super) played_row: bool,
+	pub(super) first: Option<TrackKey>,
 }
 
-/// キューの末尾へ追加する。追加前の件数と `playback_state` の行の有無も返す (すぐ再生する曲かどうかの判断に使う)。
+/// 新しいセッションの最初の取り出し (`pop_session_first`) が返す曲を、取り出さずに調べる。
+///
+/// - `playback_state` に行が残っていればその曲、無ければキューの先頭
+///
+/// # 引数
+/// - `c`: 接続
+/// - `guild`: 対象のギルド
+///
+/// # 戻り値
+/// 最初に再生する曲。無ければ None
+///
+/// # エラー
+/// SQLite のエラー
+///
+/// # 呼び出し例
+/// ```ignore
+/// let first = reader.read(move |c| first_of_session(c, guild)).await?;
+/// ```
+pub(super) fn first_of_session(
+	c: &Connection,
+	guild: GuildId,
+) -> Result<Option<TrackKey>, DbError> {
+	if let Some(leftover) = playback::load(c, guild)? {
+		return Ok(Some(leftover.item.key));
+	}
+	Ok(queue::peek(c, guild, 1)?.pop().map(|head| head.item.key))
+}
+
+/// キューの末尾へ追加する。追加前の件数、`playback_state` の行の有無、次のセッションで最初に再生する曲も返す
+/// (すぐ再生する曲かどうかの判断と、先行の解決に使う)。
 ///
 /// - 件数は `queue::append` が数えたもの (`AppendResult::before`) を使い、数え直さない
 ///
@@ -127,7 +158,7 @@ pub(super) struct Enqueued {
 /// - `limit`: キューの上限件数
 ///
 /// # 戻り値
-/// 追加の結果 (追加前の件数を含む) と `playback_state` の行の有無
+/// 追加の結果 (追加前の件数を含む)、`playback_state` の行の有無、次のセッションで最初に再生する曲
 ///
 /// # エラー
 /// SQLite のエラー
@@ -144,9 +175,11 @@ pub(super) fn enqueue(
 ) -> Result<Enqueued, DbError> {
 	let appended = queue::append(c, guild, items, limit)?;
 	let played_row = playback::load(c, guild)?.is_some();
+	let first = first_of_session(c, guild)?;
 	Ok(Enqueued {
 		appended,
 		played_row,
+		first,
 	})
 }
 
@@ -579,7 +612,7 @@ pub(super) fn finish_and_pop_next(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::domain::{ChannelId, TrackKey};
+	use crate::domain::ChannelId;
 
 	/// 移行 SQL を適用したメモリ DB。
 	fn conn() -> Connection {

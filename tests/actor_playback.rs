@@ -30,9 +30,7 @@ use watapachi_bot::domain::{
 	ChannelId, GuildId, PlaylistMeta, Priority, ResolveError, ResolveErrorCode, ResolvedStream,
 	TrackKey, TrackKind, TrackMeta, UserId,
 };
-use watapachi_bot::guild::message::{
-	GuildCommand, GuildMessage, LookupKind, QueryResult, TickKind,
-};
+use watapachi_bot::guild::message::{GuildCommand, GuildMessage, LookupKind, QueryResult};
 use watapachi_bot::guild::notifier::{Card, Notice, TrackCard};
 use watapachi_bot::guild::query::Query;
 use watapachi_bot::guild::registry::GuildBusy;
@@ -811,20 +809,16 @@ async fn full_mailbox_returns_busy_without_blocking() {
 
 	// 現在のスレッドで動くランタイムなので、譲るまでアクターはメールボックスを読まない
 	for _ in 0..capacity {
-		handle
-			.try_send(GuildMessage::Tick(TickKind::Position))
-			.unwrap();
+		handle.try_send(GuildMessage::SettingsChanged).unwrap();
 	}
 	let begin = Instant::now();
-	let result = handle.try_send(GuildMessage::Tick(TickKind::Position));
+	let result = handle.try_send(GuildMessage::SettingsChanged);
 	assert_eq!(result, Err(GuildBusy));
 	assert!(begin.elapsed() < Duration::from_secs(1));
 
 	// 譲るとアクターが読み進め、また送れるようになる
 	wait_until("メールボックスの空き", || {
-		handle
-			.try_send(GuildMessage::Tick(TickKind::Position))
-			.is_ok()
+		handle.try_send(GuildMessage::SettingsChanged).is_ok()
 	})
 	.await;
 }

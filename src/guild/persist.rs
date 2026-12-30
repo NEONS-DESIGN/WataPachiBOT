@@ -53,7 +53,7 @@ impl GuildActor {
 		}
 	}
 
-	/// 定期的な保存の時刻になった (または `Tick(TickKind::Position)` が届いた)。再生中なら位置を保存する。
+	/// 定期的な保存の時刻になった。再生中なら位置を保存する。
 	///
 	/// - 次の時刻はループの先頭の `refresh_save_timer` が今から数え直す
 	///
@@ -181,10 +181,13 @@ impl GuildActor {
 			paused = saved.paused,
 			"再生状態を復元します"
 		);
-		self.open_session(SessionChannels {
-			voice: saved.voice_channel_id,
-			text: saved.text_channel_id,
-		});
+		self.open_session(
+			SessionChannels {
+				voice: saved.voice_channel_id,
+				text: saved.text_channel_id,
+			},
+			None,
+		);
 		self.spawn_early_resolve(saved.item.key.clone());
 		self.pending_restore = Some(saved);
 	}
@@ -332,7 +335,7 @@ impl GuildActor {
 	/// self.announce_start(&item, waiting, thumbnail, webpage_url, resume_at);
 	/// ```
 	pub(super) fn announce_start(
-		&self,
+		&mut self,
 		item: &NewQueueItem,
 		waiting: u32,
 		thumbnail: Option<String>,

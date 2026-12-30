@@ -13,7 +13,7 @@ use tokio::time::Instant;
 
 use super::supervise::Trigger;
 use super::GuildActor;
-use crate::db::{now_secs, playback, queue};
+use crate::db::{now_secs, queue};
 use crate::domain::ChannelId;
 use crate::guild::message::{
 	GuildSnapshot, LateResult, OpOutcome, OpResult, Operation, TrackSnapshot,
@@ -21,6 +21,7 @@ use crate::guild::message::{
 use crate::guild::notices::{denial_notice, keys, plain, with_args};
 use crate::guild::notifier::Notice;
 use crate::guild::state::{PlayerState, SessionChannels};
+use crate::guild::store;
 use crate::guild::voice_call::{check_access, AccessPurpose};
 
 /// 画面だけに出す結果のキー。Discord の文面の表には無い。
@@ -154,7 +155,7 @@ impl GuildActor {
 
 	/// 画面からの操作を行う。
 	///
-	/// - 回復中は、退出と再参加のほかを断る (コマンドと同じ)
+	/// - 回復中は、退出のほかを断る。再参加にも、コマンドと同じく回復中であることを返す
 	///
 	/// # 引数
 	/// - `operation`: 操作
@@ -273,6 +274,7 @@ impl GuildActor {
 	///
 	/// - 未接続のときだけ受け付ける。キューに曲が無ければ断る
 	/// - 権限と満員を先に確かめ、断るなら理由を返す
+	/// - 接続を待つ間に、最初に再生する曲の解決を始める (`spawn_early_resolve`)
 	/// - 接続に失敗しても、キューは残す (`web_connect` の印で見分ける)
 	///
 	/// # 引数
@@ -290,24 +292,24 @@ impl GuildActor {
 		}
 		let guild = self.guild;
 		// 前のセッションで戻せなかった曲 (`playback_state` の行) も、最初の取り出しでキューへ戻る
-		let waiting = self
+		let first = self
 			.deps
 			.db
 			.reader
-			.read(move |c| Ok(queue::count(c, guild)? > 0 || playback::load(c, guild)?.is_some()))
+			.read(move |c| store::first_of_session(c, guild))
 			.await;
-		match waiting {
-			Ok(true) => {}
-			Ok(false) => {
+		let first = match first {
+			Ok(Some(first)) => first,
+			Ok(None) => {
 				self.respond(&mut reply, false, plain(keys::QUEUE_EMPTY));
 				return;
 			}
 			Err(error) => {
-				tracing::error!(guild = guild.get(), %error, "キューの件数を読めません");
+				tracing::error!(guild = guild.get(), %error, "キューの先頭を読めません");
 				self.respond(&mut reply, false, plain(keys::SAVE_FAILED));
 				return;
 			}
-		}
+		};
 		let access = self.deps.access.clone();
 		let limit = self.voice_limits().access();
 		if let Some(denial) = check_access(
@@ -324,7 +326,8 @@ impl GuildActor {
 		}
 		self.accept(&mut reply);
 		self.web_connect = true;
-		self.begin_session(channels);
+		self.begin_session(channels, None);
+		self.spawn_early_resolve(first);
 	}
 
 	/// 今の状態を写す。音声には問い合わせず、位置は見積もりを使う。
@@ -338,20 +341,14 @@ impl GuildActor {
 	/// ```
 	pub(super) fn snapshot(&self) -> GuildSnapshot {
 		let track = self.current.as_ref().map(|current| TrackSnapshot {
-			key: current.item.key.clone(),
 			title: current.item.title.clone(),
 			duration_s: current.item.duration_s,
-			position: if current.is_preparing() {
-				current.start_at
-			} else {
-				current.clock.position(Instant::now())
-			},
+			position: current.estimated_position(Instant::now()),
 			started: !current.is_preparing(),
 		});
 		GuildSnapshot {
 			state: self.state,
 			voice: self.channels.map(|channels| channels.voice),
-			listeners: self.listeners,
 			lingering: self.linger.is_some(),
 			track,
 			last_result: self.last_result.clone(),

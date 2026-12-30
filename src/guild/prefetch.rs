@@ -219,7 +219,7 @@ impl Prefetcher {
 
 	/// 先行の解決を始めてよいかを決め、よければ解決中として記録する。
 	///
-	/// - すでに解決済み、または同じ曲の先行の解決の最中なら始めない
+	/// - すでに解決済み、同じ曲の先行の解決の最中、または失敗した曲なら始めない (失敗した曲は再生するときに解決し直す)
 	///
 	/// # 引数
 	/// - `key`: すぐ再生する曲
@@ -232,7 +232,10 @@ impl Prefetcher {
 	/// if prefetcher.begin_early(&item.key) { /* 解決を起動する */ }
 	/// ```
 	pub fn begin_early(&mut self, key: &TrackKey) -> bool {
-		if self.resolved.contains_key(key) || self.early.as_ref() == Some(key) {
+		if self.resolved.contains_key(key)
+			|| self.failed.contains(key)
+			|| self.early.as_ref() == Some(key)
+		{
 			return false;
 		}
 		self.early = Some(key.clone());
