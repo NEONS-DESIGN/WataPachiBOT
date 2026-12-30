@@ -16,6 +16,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use axum::body::Body;
+use axum::Router;
 use reqwest::{Client, Method, Response, StatusCode};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -24,6 +26,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tower::ServiceExt as _;
 use twilight_cache_inmemory::DefaultInMemoryCache;
 use twilight_model::gateway::payload::incoming::GuildCreate;
 use twilight_model::guild::Guild;
@@ -34,8 +37,9 @@ use watapachi_bot::app::config_guard::ConfigGuard;
 use watapachi_bot::audio::backend::AudioError;
 use watapachi_bot::config::{Config, WebAddress};
 use watapachi_bot::domain::UserId;
-use watapachi_bot::guild::message::GuildMessage;
+use watapachi_bot::guild::message::{GuildMessage, Operation};
 use watapachi_bot::guild::registry::GuildRegistry;
+use watapachi_bot::guild::state::PlayerState;
 use watapachi_bot::lang::{GuildLangs, Lang};
 use watapachi_bot::resolver::pool::WorkerState;
 use watapachi_bot::web::auth::hash_password;
@@ -125,6 +129,8 @@ struct Site {
 	stop: watch::Sender<bool>,
 	task: JoinHandle<()>,
 	dir: TempDir,
+	/// 待ち受けを通さずに要求を渡す口 (時間を止めた試験で使う)
+	router: Router,
 }
 
 /// ログイン済みの利用者。
@@ -177,12 +183,13 @@ impl Site {
 			restart: supervised.then_some(restart_sender),
 		};
 		let state = WebState::new(parts, &address, hash_password(PASSWORD).unwrap(), info).unwrap();
+		let router = api::router(Arc::new(state));
 		let (stop, stop_receiver) = watch::channel(false);
 		let task = tokio::spawn(listener::serve(
 			tcp,
 			tls,
 			address.allow,
-			api::router(Arc::new(state)),
+			router.clone(),
 			stop_receiver,
 		));
 		let ca = reqwest::Certificate::from_pem(issued.ca_pem.as_bytes()).unwrap();
@@ -199,6 +206,7 @@ impl Site {
 			stop,
 			task,
 			dir,
+			router,
 		}
 	}
 
@@ -763,10 +771,8 @@ async fn logs_are_read_by_date_only() {
 	assert_eq!(none.status(), StatusCode::NOT_FOUND);
 }
 
-/// 本文を送り切らない要求は時間で断り、接続の枠を返すこと。
-#[tokio::test]
-async fn slow_bodies_do_not_hold_connections() {
-	let site = Site::open().await;
+/// HTTP の決まりに縛られずに送れる、画面への TLS の接続。
+async fn raw_tls(site: &Site) -> tokio_rustls::client::TlsStream<TcpStream> {
 	let ca = std::fs::read(site.dir.path().join("certs").join("ca.crt")).unwrap();
 	let mut roots = rustls::RootCertStore::empty();
 	roots
@@ -778,7 +784,14 @@ async fn slow_bodies_do_not_hold_connections() {
 	let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
 	let tcp = TcpStream::connect(("127.0.0.1", site.port)).await.unwrap();
 	let name = rustls::pki_types::ServerName::from(std::net::IpAddr::from([127, 0, 0, 1]));
-	let mut stream = connector.connect(name, tcp).await.unwrap();
+	connector.connect(name, tcp).await.unwrap()
+}
+
+/// 本文を送り切らない要求は時間で断り、接続の枠を返すこと。
+#[tokio::test]
+async fn slow_bodies_do_not_hold_connections() {
+	let site = Site::open().await;
+	let mut stream = raw_tls(&site).await;
 	let head = format!(
 		"POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{",
 		site.port, site.base
@@ -855,7 +868,7 @@ async fn snapshots_do_not_pile_up() {
 	let (reply, _result) = tokio::sync::oneshot::channel();
 	env.handle()
 		.try_send(GuildMessage::Operate {
-			operation: watapachi_bot::guild::message::Operation::Leave { keep_queue: true },
+			operation: Operation::Leave { keep_queue: true },
 			reply,
 		})
 		.unwrap();
@@ -865,4 +878,102 @@ async fn snapshots_do_not_pile_up() {
 		assert_eq!(found[&guild()], Reading::Busy);
 	}
 	assert_eq!(sender.capacity(), full - 1);
+}
+
+/// 応答待ちの後に届いた古い写しを、次の読み取りで返さないこと。
+#[tokio::test(start_paused = true)]
+async fn late_snapshot_is_not_shown_as_the_current_state() {
+	let env = Env::new();
+	let (a, b) = (vid('a'), vid('b'));
+	env.set_videos(&[&a, &b]);
+	env.play(&watch_url(&a));
+	wait_until("再生の開始", || started(&env.audio, &a)).await;
+	env.barrier().await;
+	let snapshots = Snapshots::default();
+	env.audio.hold_disconnect();
+	let (reply, _result) = tokio::sync::oneshot::channel();
+	env.handle()
+		.try_send(GuildMessage::Operate {
+			operation: Operation::Leave { keep_queue: false },
+			reply,
+		})
+		.unwrap();
+	settle().await;
+	let found = snapshots.read(&env.registry, &[guild()]).await;
+	assert_eq!(found[&guild()], Reading::Busy);
+	// アクターが動き出して前の問い合わせに答えた後、別の曲を始める
+	env.audio.release_disconnect();
+	env.barrier().await;
+	env.play(&watch_url(&b));
+	wait_until("次の曲の開始", || started(&env.audio, &b)).await;
+	env.barrier().await;
+	let found = snapshots.read(&env.registry, &[guild()]).await;
+	let Reading::Ready(shot) = &found[&guild()] else {
+		panic!("{found:?}");
+	};
+	assert_eq!(shot.state, PlayerState::Playing);
+	assert_eq!(
+		shot.track.as_ref().map(|track| &track.title),
+		Some(&title(&b))
+	);
+}
+
+/// 画面を開いたままの読み取りではログインの期限が延びず、変更を伴う要求では延びること。
+#[tokio::test]
+async fn only_changes_keep_the_login_alive() {
+	let site = Site::open().await;
+	let user = site.login().await;
+	let send = |method: Method, path: &str| {
+		let request = axum::http::Request::builder()
+			.method(method)
+			.uri(path)
+			.header("host", format!("127.0.0.1:{}", site.port))
+			.header("origin", &site.base)
+			.header("cookie", &user.cookie)
+			.header("x-csrf-token", &user.csrf)
+			.header("content-type", "application/json")
+			.body(Body::from("{}"))
+			.unwrap();
+		let answered = site.router.clone().oneshot(request);
+		async move { answered.await.unwrap().status() }
+	};
+	let hours = |hours: u64| Duration::from_secs(hours * 60 * 60);
+	tokio::time::pause();
+	tokio::time::advance(hours(11)).await;
+	let changed = send(Method::POST, "/api/config/rollback/dismiss").await;
+	assert_eq!(changed, StatusCode::OK);
+	tokio::time::advance(hours(11)).await;
+	assert_eq!(send(Method::GET, "/api/session").await, StatusCode::OK);
+	assert_eq!(send(Method::GET, "/api/overview").await, StatusCode::OK);
+	tokio::time::advance(hours(2)).await;
+	assert_eq!(
+		send(Method::GET, "/api/session").await,
+		StatusCode::UNAUTHORIZED
+	);
+}
+
+/// 返事を読まずに要求を重ねる接続を、いつまでも残さないこと。
+#[tokio::test]
+async fn unread_answers_do_not_hold_connections() {
+	/// 送る側と受ける側の溜めに収まりきらない数
+	const REQUESTS: usize = 200;
+	let site = Site::open().await;
+	let mut stream = raw_tls(&site).await;
+	let request = format!(
+		"GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+		site.port
+	);
+	stream
+		.write_all(request.repeat(REQUESTS).as_bytes())
+		.await
+		.unwrap();
+	stream.flush().await.unwrap();
+	tokio::time::sleep(Duration::from_secs(15)).await;
+	// 切られていれば、残りの返事は届かない
+	let mut received = Vec::new();
+	let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut received)).await;
+	let answers = String::from_utf8_lossy(&received)
+		.matches("HTTP/1.1 200")
+		.count();
+	assert!(answers < REQUESTS, "{answers} 件の返事が届いた");
 }

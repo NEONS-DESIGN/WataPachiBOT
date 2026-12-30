@@ -2,6 +2,7 @@
 //! - すべての要求: `Host` が登録した宛先であること
 //! - 変更を伴う要求: `Origin` が登録した宛先であること
 //! - `/api/` の要求 (ログインを除く): ログインしていること。変更を伴うものは合言葉のヘッダーも合うこと
+//! - ログインの期限は、変更を伴う要求でだけ延ばす (画面の自動の更新では延ばさない)
 //! - すべての返事に、外の部品を読ませない・枠に入れさせない・残させないためのヘッダーを付ける
 
 use std::sync::Arc;
@@ -150,18 +151,22 @@ fn check(state: &WebState, request: &Request) -> Result<(), ApiError> {
 	if !path.starts_with(API_PREFIX) || path == LOGIN_PATH {
 		return Ok(());
 	}
-	let csrf = session_token(headers)
-		.and_then(|token| state.auth.session(token))
+	let (token, csrf) = session_token(headers)
+		.and_then(|token| Some((token, state.auth.session(token)?)))
 		.ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "ログインしてください"))?;
+	if !changes {
+		return Ok(());
+	}
 	let sent = headers
 		.get(CSRF_HEADER)
 		.and_then(|value| value.to_str().ok());
-	if changes && sent != Some(csrf.as_str()) {
+	if sent != Some(csrf.as_str()) {
 		return Err(ApiError::new(
 			StatusCode::FORBIDDEN,
 			"画面を読み込み直してください",
 		));
 	}
+	state.auth.touch(token);
 	Ok(())
 }
 

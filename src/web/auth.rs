@@ -8,7 +8,7 @@
 //! ```ignore
 //! let auth = Authenticator::new(hash);
 //! let token = auth.login(peer, password).await?;
-//! let csrf = auth.session(&token, Instant::now());
+//! let csrf = auth.session(&token);
 //! ```
 
 use std::collections::{HashMap, VecDeque};
@@ -39,7 +39,7 @@ const FORGET_AFTER: Duration = Duration::from_secs(60 * 60);
 /// 全体の失敗を数える間隔と、その間の上限。
 const GLOBAL_WINDOW: Duration = Duration::from_secs(60);
 const GLOBAL_FAILURES: usize = 20;
-/// 使われなくなってから、ログインの印が切れるまでの時間。
+/// 最後の操作 (ログインか、変更を伴う要求) から、ログインの印が切れるまでの時間。
 const IDLE_LIMIT: Duration = Duration::from_secs(12 * 60 * 60);
 /// ログインから、使っていても印が切れるまでの時間。
 const ABSOLUTE_LIMIT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -271,7 +271,9 @@ impl Authenticator {
 		Ok(login)
 	}
 
-	/// ログインの印が有効なら、その合言葉を返し、使った時刻を更新する。
+	/// ログインの印が有効なら、その合言葉を返す。
+	///
+	/// - 期限は延ばさない (画面の自動の更新で、離席の間もログインが続かないように)。延ばすのは `touch`
 	///
 	/// # 引数
 	/// - `token`: Cookie の印
@@ -291,9 +293,23 @@ impl Authenticator {
 		{
 			state.sessions.remove(token);
 		}
-		let session = state.sessions.get_mut(token)?;
-		session.last_used = now;
-		Some(session.csrf.clone())
+		state
+			.sessions
+			.get(token)
+			.map(|session| session.csrf.clone())
+	}
+
+	/// 利用者が操作したことを記録し、使われない間の期限を延ばす。印が無ければ何もしない。
+	///
+	/// # 引数
+	/// - `token`: `session` で有効と確かめた Cookie の印
+	///
+	/// # 例
+	/// `auth.touch(token);`
+	pub fn touch(&self, token: &str) {
+		if let Some(session) = self.lock().sessions.get_mut(token) {
+			session.last_used = Instant::now();
+		}
 	}
 
 	/// ログインの印を捨てる。
@@ -452,10 +468,11 @@ mod tests {
 		let auth = auth();
 		let first = auth.login(PEER, GOOD.to_owned()).await.unwrap();
 		tokio::time::pause();
-		// 使い続けていれば 12 時間を過ぎても切れず、7 日で切れる
+		// 操作を続けていれば 12 時間を過ぎても切れず、7 日で切れる
 		for _ in 0..13 {
 			tokio::time::advance(IDLE_LIMIT - Duration::from_secs(1)).await;
 			assert!(auth.session(&first.token).is_some());
+			auth.touch(&first.token);
 		}
 		tokio::time::advance(IDLE_LIMIT - Duration::from_secs(1)).await;
 		tokio::time::advance(Duration::from_secs(60)).await;

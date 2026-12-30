@@ -2,6 +2,7 @@
 //! - 接続元を TLS の前に確かめ、許す範囲の外なら何も返さずに切る
 //! - 同時の接続の数、TLS の開始、ヘッダーの受信、1 つの要求の処理に上限を置く
 //! - 要求の本文は、大きさと時間の上限を付けて先に読み切る (少しずつ送って接続の枠をふさがせないため)
+//! - 返事を読まない相手は、書き出しが `WRITE_LIMIT` の間まったく進まなければ切る
 //! - 要求の処理は、相手が切っても最後まで行う (ログインの失敗の数と操作の記録を、切ることで逃れさせないため)。
 //!   その間も接続の数に数える
 //! - 停止の合図を受けたら新しい接続を受けず、残りは `DRAIN_LIMIT` で切る
@@ -32,6 +33,7 @@ use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt as _;
 
 use super::net::Ipv4Range;
+use super::stall::StallLimit;
 
 /// 同時に受ける接続の数。
 const MAX_CONNECTIONS: usize = 32;
@@ -45,6 +47,8 @@ const BODY_BYTES: usize = 64 * 1024;
 const BODY_LIMIT: Duration = Duration::from_secs(10);
 /// 1 つの要求の処理の上限。
 const REQUEST_LIMIT: Duration = Duration::from_secs(15);
+/// 相手が返事を読まず、書き出しがまったく進まないときに待つ上限。
+const WRITE_LIMIT: Duration = Duration::from_secs(10);
 /// 停止の合図の後、残りの接続を待つ上限。
 const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 /// 受け付けの失敗 (ハンドルの不足など) が続くときに、繰り返しを空ける時間。
@@ -139,6 +143,7 @@ async fn serve_connection(
 	slot: Arc<OwnedSemaphorePermit>,
 ) {
 	let _ = stream.set_nodelay(true);
+	let stream = StallLimit::new(stream, WRITE_LIMIT);
 	let accepted = tokio::select! {
 		accepted = tokio::time::timeout(TLS_LIMIT, acceptor.accept(stream)) => accepted,
 		() = stopped(&mut stop) => return,

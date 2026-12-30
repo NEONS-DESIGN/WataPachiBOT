@@ -493,13 +493,16 @@ pub(super) async fn change_setting(
 	})
 	.await
 	.map_err(|error| ApiError::internal(&error, "設定を保存できません"))?;
-	state.audit.record(
-		peer,
-		"サーバーの設定の変更",
-		&guild.to_string(),
-		applied.is_ok(),
-		&body.label(),
-	);
+	state
+		.audit
+		.record(
+			peer,
+			"サーバーの設定の変更",
+			&guild.to_string(),
+			applied.is_ok(),
+			&body.label(),
+		)
+		.await;
 	applied.map_err(|error| ApiError::internal(&error, "設定を保存できません"))?;
 	Ok(Json(json!({ "message": "保存しました" })))
 }
@@ -631,7 +634,8 @@ pub(super) async fn operate(
 	};
 	state
 		.audit
-		.record(peer, &action, &guild.to_string(), ok, &detail);
+		.record(peer, &action, &guild.to_string(), ok, &detail)
+		.await;
 	let (outcome, message) = result?;
 	let outcome = match outcome {
 		OpOutcome::Done => "done",

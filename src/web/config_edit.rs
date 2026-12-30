@@ -313,26 +313,30 @@ impl ConfigEditor {
 			self.guard.save(
 				&next.raw,
 				&next.render(),
-				self.started_target(next).as_deref(),
+				self.rollback_target(next).as_deref(),
 			)?;
 			self.guard.dismiss_rollback();
 		}
 		Ok(applied)
 	}
 
-	/// 起動できなかったときの戻し先にする、起動したときの内容。
+	/// 起動できなかったときの戻し先にする、最後に起動できた内容。
 	///
+	/// - 前の保存がまだ起動で確かめられていなければ、その戻し先を元にする。無ければ起動したときの内容を元にする
 	/// - 表示だけの項目は今の値にする。起動の後に手で狭めた接続の範囲などを、巻き戻しで広げないため
 	///
 	/// # 引数
 	/// - `now`: 保存する前に読んだ設定 (表示だけの項目は、保存で変わらない)
 	///
 	/// # 戻り値
-	/// 戻し先の内容。起動したときの内容が分からない、組み合わせが検査を通らないなら None
-	/// (今の内容がそのまま戻し先になる)
-	fn started_target(&self, now: &Source) -> Option<String> {
-		let started = self.started.as_deref()?;
-		let mut target = Source::parse(started.to_owned()).ok()?;
+	/// 戻し先の内容。元にする内容が分からない、組み合わせが検査を通らないなら None
+	/// (前の保存の戻し先か、今の内容がそのまま戻し先になる)
+	fn rollback_target(&self, now: &Source) -> Option<String> {
+		let base = self
+			.guard
+			.pending_target()
+			.or_else(|| self.started.clone())?;
+		let mut target = Source::parse(base).ok()?;
 		for item in ITEMS {
 			if is_editable(item, &now.doc) {
 				continue;
@@ -772,6 +776,28 @@ mod tests {
 		let config = Config::load(editor.guard().config_path()).unwrap();
 		assert_eq!(config.web.allow, ["192.168.0.2/32"]);
 		// ほかの項目は、起動したときの値に戻る
+		assert_eq!(
+			(config.bot.prefix.as_str(), config.playback.linger_secs),
+			("?", 30)
+		);
+	}
+
+	/// 再起動せずに 2 回保存しても、間に手で狭めた接続の範囲を巻き戻しで広げないこと。
+	#[test]
+	fn second_save_carries_hand_edited_read_only_items_into_the_rollback() {
+		let (_dir, editor) =
+			setup(|text| text.replace("allow = [] ", "allow = [\"192.168.0.0/16\"] "));
+		save(&editor, &[("bot.prefix", json!("!"))]).unwrap();
+		let edited = text(&editor).replace("192.168.0.0/16", "192.168.0.2/32");
+		fs::write(editor.guard().config_path(), edited).unwrap();
+		save(&editor, &[("playback.linger_secs", json!(5))]).unwrap();
+		let rolled = editor
+			.guard()
+			.before_load(|_| Err("だめ".to_owned()))
+			.unwrap();
+		assert!(rolled.is_some());
+		let config = Config::load(editor.guard().config_path()).unwrap();
+		assert_eq!(config.web.allow, ["192.168.0.2/32"]);
 		assert_eq!(
 			(config.bot.prefix.as_str(), config.playback.linger_secs),
 			("?", 30)
