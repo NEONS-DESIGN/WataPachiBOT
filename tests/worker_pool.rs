@@ -18,7 +18,7 @@ use watapachi_bot::config::{ProcessPriority, WorkerConfig};
 use watapachi_bot::domain::{Priority, ResolveError, ResolveErrorCode};
 use watapachi_bot::platform::job::Job;
 use watapachi_bot::resolver::pool::{
-	pause_duration, RollingRestartError, WorkerClient, WorkerPool,
+	pause_duration, RollingRestartError, WorkerClient, WorkerPool, WorkerState,
 };
 use watapachi_bot::resolver::process::WorkerSpec;
 use watapachi_bot::resolver::protocol::WorkerRequest;
@@ -823,6 +823,48 @@ async fn rolling_restart_serves_with_the_old_worker_while_starting() {
 			"新しいワーカーへ切り替わる"
 		);
 		assert_all_gone(&old, &fixture.marker()).await;
+		fixture.pool.shutdown().await;
+	})
+	.await;
+}
+
+/// 要求の実行中に入れ替え先の確かめが終わっても、待ち行列から割り当てた次の要求を実行する間、その台を空きとして扱わないこと。
+#[tokio::test]
+async fn rolling_restart_keeps_the_swapped_worker_busy() {
+	/// 入れ替え先の起動にかける時間 (この間に最初の要求を始め、その要求が終わる前に確かめを終わらせる)。
+	const START_DELAY_SECS: &str = "1";
+	within(async {
+		let fixture = Fixture::start(config(1, 0, 30)).await;
+		// 受付に入ってから入れ替えを始める (実行中の台の入れ替えは、要求が終わってから始まるため)
+		fixture.submit("ok").await.expect("成功");
+		let mut slow = spec(python::test_python(), &fixture.log_path(), false);
+		slow.args
+			.extend(["--start-delay".to_string(), START_DELAY_SECS.to_string()]);
+		let pool = fixture.pool.clone();
+		let restart = tokio::spawn(async move { pool.rolling_restart(Some(slow)).await });
+		fixture.wait_for_starts(2).await;
+		let running = fixture.spawn("slow:3", Priority::Interactive);
+		wait_until("最初の要求の受信", || {
+			fixture.received().iter().any(|url| url == "slow:3")
+		})
+		.await;
+		let queued = fixture.spawn("slow:4", Priority::Interactive);
+
+		let first = running.await.expect("タスク").expect("成功");
+		restart.await.expect("タスク").expect("入れ替えに成功");
+		wait_until("次の要求の受信", || {
+			fixture.received().iter().any(|url| url == "slow:4")
+		})
+		.await;
+		assert_eq!(fixture.pool.worker_states().await, [WorkerState::Busy]);
+
+		let second = queued.await.expect("タスク").expect("成功");
+		assert_ne!(
+			pid_of(&first),
+			pid_of(&second),
+			"入れ替えた後の台が実行する"
+		);
+		assert_eq!(fixture.pool.worker_states().await, [WorkerState::Idle]);
 		fixture.pool.shutdown().await;
 	})
 	.await;
