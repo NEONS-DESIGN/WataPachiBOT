@@ -1,6 +1,7 @@
 //! WataPachiBOT の実行入口。
 //! - `watapachi-bot run` (引数なしも同じ) でコンソールで動かす
 //! - `watapachi-bot update-worker` でワーカーの環境を作る (Bot の停止中だけ)
+//! - `watapachi-bot web-setup` で管理画面のパスワードと証明書を作る
 //! - `watapachi-bot stop` で動いている Bot に終了処理をさせ、止まるまで待つ
 //! - `watapachi-bot service install|uninstall|run` で Windows サービスを操作する
 //! - それ以外は使い方を表示して終了コード 2 で終える
@@ -22,11 +23,16 @@ use watapachi_bot::platform::single_instance::{
 };
 use watapachi_bot::platform::stop_request::{request_stop, StopOutcome, STOP_EVENT_NAME};
 use watapachi_bot::update::procedure::UpdateOutcome;
+use watapachi_bot::web::setup;
 
 /// コンソールで実行するサブコマンド。
 const COMMAND_RUN: &str = "run";
 /// ワーカーの環境を作るサブコマンド。
 const COMMAND_UPDATE_WORKER: &str = "update-worker";
+/// 管理画面のパスワードと証明書を作るサブコマンド。
+const COMMAND_WEB_SETUP: &str = "web-setup";
+/// `web-setup` で、証明書を作り直さずにパスワードだけを替える指定。
+const WEB_PASSWORD_ONLY: &str = "--password-only";
 /// 動いている Bot を止めるサブコマンド。
 const COMMAND_STOP: &str = "stop";
 /// Windows サービスの操作のサブコマンド。
@@ -39,9 +45,10 @@ const SERVICE_UNINSTALL: &str = "uninstall";
 const SERVICE_RUN: &str = "run";
 
 /// 使い方の表示。
-const USAGE: &str = "使い方: watapachi-bot [run | update-worker | stop | service <install | uninstall>]
+const USAGE: &str = "使い方: watapachi-bot [run | update-worker | web-setup | stop | service <install | uninstall>]
   run                コンソールで実行する (省略時も同じ)。Ctrl+C で終了する
   update-worker      Bot を止めている間に yt-dlp のワーカーの環境を作る (最初の環境もこれで作る)
+  web-setup          管理画面のパスワードと証明書を作る (--password-only でパスワードだけを替える)
   stop               動いている Bot に終了処理をさせ、止まるまで待つ (別のセッションからも送れる)
   service install    Windows サービスとして登録する (管理者権限が要る。カレントディレクトリを作業ディレクトリにする)
   service uninstall  Windows サービスを解除する (管理者権限が要る)";
@@ -57,6 +64,10 @@ const ENV_USERNAME: &str = "USERNAME";
 const LOCAL_ACCOUNT_PREFIX: &str = ".\\";
 /// パスワードの入力の案内。
 const PASSWORD_PROMPT: &str = "このアカウントの Windows のパスワード (画面には出ません): ";
+/// 管理画面のパスワードの入力の案内。
+const WEB_PASSWORD_PROMPT: &str = "管理画面のパスワード (12 文字以上。画面には出ません): ";
+/// 管理画面のパスワードの 2 回目の入力の案内。
+const WEB_PASSWORD_AGAIN: &str = "もう一度: ";
 /// 登録後の起動の案内。
 const SERVICE_START_HINT: &str =
 	"登録しました。`sc start WataPachiBOT` で起動できます (次回の Windows 起動からは自動で起動します)";
@@ -98,6 +109,10 @@ fn main() -> ExitCode {
 		None => run(),
 		Some(COMMAND_RUN) if args.len() == 1 => run(),
 		Some(COMMAND_UPDATE_WORKER) if args.len() == 1 => update_worker(),
+		Some(COMMAND_WEB_SETUP) if args.len() == 1 => web_setup(false),
+		Some(COMMAND_WEB_SETUP) if args.len() == 2 && args[1] == WEB_PASSWORD_ONLY => {
+			web_setup(true)
+		}
 		Some(COMMAND_STOP) if args.len() == 1 => stop(),
 		Some(COMMAND_SERVICE) => service_command(&args[1..]),
 		Some(_) => {
@@ -207,6 +222,63 @@ fn update_worker() -> ExitCode {
 			ExitCode::FAILURE
 		}
 	}
+}
+
+/// `web-setup`: 管理画面のパスワードを対話で読み、証明書と一緒に作る。
+///
+/// - パスワードは 2 回尋ねる。画面には出さず、ハッシュだけを保存する
+///
+/// # 引数
+/// - `password_only`: パスワードだけを替えるか
+///
+/// # 戻り値
+/// 作れたら 0、入力の誤りと失敗は 1
+///
+/// # 例
+/// `let code = web_setup(false);`
+fn web_setup(password_only: bool) -> ExitCode {
+	match try_web_setup(password_only) {
+		Ok(()) => ExitCode::SUCCESS,
+		Err(error) => {
+			eprintln!("エラー: {error:#}");
+			ExitCode::FAILURE
+		}
+	}
+}
+
+/// `web_setup` の本体。
+///
+/// # エラー
+/// パスワードを読めない、2 回の入力が違う、`setup::run` の失敗
+///
+/// # 例
+/// `try_web_setup(false)?;`
+fn try_web_setup(password_only: bool) -> anyhow::Result<()> {
+	let password =
+		rpassword::prompt_password(WEB_PASSWORD_PROMPT).context("パスワードを読めません")?;
+	setup::check_password(&password)?;
+	let again = rpassword::prompt_password(WEB_PASSWORD_AGAIN).context("パスワードを読めません")?;
+	if password != again {
+		anyhow::bail!("2 回の入力が違います");
+	}
+	let report = setup::run(
+		std::path::Path::new(app::CONFIG_PATH),
+		std::path::Path::new(app::STATE_DIR),
+		password_only,
+		&password,
+		setup::protect_dir,
+	)?;
+	println!("管理画面のパスワードを保存しました");
+	if let Some((path, fingerprint)) = report.certificate {
+		println!("証明書を作りました: {}", path.display());
+		println!("指紋 (SHA-256): {fingerprint}");
+		println!("画面を開く PC にこのファイルを写し、tools\\web-trust.ps1 で登録してください");
+	}
+	println!(
+		"Bot を起動し直すと、{} で開けます ([web] の enabled が true のとき)",
+		report.url
+	);
+	Ok(())
 }
 
 /// `stop`: 動いている Bot に停止の命令を送り、止まるまで待つ。

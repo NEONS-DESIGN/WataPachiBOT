@@ -6,7 +6,7 @@
 
 use rusqlite::{params, Connection};
 
-use super::DbError;
+use super::{id_from_sql, DbError};
 use crate::config::{DefaultsConfig, LimitsConfig};
 use crate::domain::{GuildId, UserId};
 use crate::lang::Lang;
@@ -258,6 +258,22 @@ pub fn add_admin(c: &Connection, guild: GuildId, user: UserId) -> Result<bool, D
 		.prepare_cached("INSERT OR IGNORE INTO bot_admins (guild_id, user_id) VALUES (?1, ?2)")?
 		.execute(params![guild.get() as i64, user.get() as i64])?;
 	Ok(changed > 0)
+}
+
+/// 管理者を ID の順に返す。
+///
+/// # エラー
+/// - SQLite のエラー
+///
+/// # 呼び出し例
+/// `reader.read(move |c| settings::list_admins(c, guild)).await`
+pub fn list_admins(c: &Connection, guild: GuildId) -> Result<Vec<UserId>, DbError> {
+	let mut stmt =
+		c.prepare_cached("SELECT user_id FROM bot_admins WHERE guild_id = ?1 ORDER BY user_id")?;
+	let admins = stmt
+		.query_map([guild.get() as i64], |row| id_from_sql(row.get(0)?))?
+		.collect::<Result<_, _>>()?;
+	Ok(admins)
 }
 
 /// 管理者を外す。

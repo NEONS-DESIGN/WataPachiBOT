@@ -18,3 +18,4 @@ pub mod resolver;
 pub mod scheduler;
 pub mod ui;
 pub mod update;
+pub mod web;

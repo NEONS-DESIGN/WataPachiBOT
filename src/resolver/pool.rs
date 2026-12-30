@@ -258,6 +258,8 @@ enum Event {
 	PingDue(usize),
 	/// 待機中のワーカーを温めたい。空いていて、待っている要求が無ければ 1 台に送る。
 	Warm,
+	/// ワーカーごとの状態を尋ねる。
+	Inspect(oneshot::Sender<Vec<WorkerState>>),
 	/// 全体を終了する。完了の通知先が無い場合は `None`。
 	Shutdown(Option<oneshot::Sender<()>>),
 }
@@ -274,7 +276,7 @@ enum SlotCommand {
 
 /// 管理タスクから見たワーカーの状態。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SlotState {
+pub enum WorkerState {
 	/// 起動前か再起動の待機中。間もなく `Idle` になる見込みがある。
 	Starting,
 	/// 要求を受けられる。
@@ -289,22 +291,22 @@ enum SlotState {
 	Exited,
 }
 
-impl SlotState {
+impl WorkerState {
 	/// 要求を処理できる見込みがあるか。
 	///
 	/// # 戻り値
 	/// `Failed` と `Exited` 以外で真
 	///
 	/// # 例
-	/// `assert!(SlotState::Starting.can_serve());`
+	/// `assert!(WorkerState::Starting.can_serve());`
 	fn can_serve(self) -> bool {
-		!matches!(self, SlotState::Failed | SlotState::Exited)
+		!matches!(self, WorkerState::Failed | WorkerState::Exited)
 	}
 }
 
 /// 管理タスクが持つ 1 台分の情報。
 struct SlotEntry {
-	state: SlotState,
+	state: WorkerState,
 	commands: mpsc::UnboundedSender<SlotCommand>,
 	/// 実行中の要求が終わるのを待っている入れ替え。
 	pending_replace: Option<ReplaceRequest>,
@@ -342,7 +344,7 @@ impl Manager {
 				&& self
 					.slots
 					.iter()
-					.all(|slot| slot.state == SlotState::Exited)
+					.all(|slot| slot.state == WorkerState::Exited)
 			{
 				break;
 			}
@@ -364,17 +366,17 @@ impl Manager {
 			Event::Submit(task) => self.enqueue(task, false),
 			Event::Requeue(task) => self.enqueue(task, true),
 			Event::Ready(slot) => self.on_ready(slot),
-			Event::Down(slot) => self.slots[slot].state = SlotState::Starting,
+			Event::Down(slot) => self.slots[slot].state = WorkerState::Starting,
 			Event::SpawnFailed(slot) => {
 				let entry = &mut self.slots[slot];
-				entry.state = SlotState::Failed;
+				entry.state = WorkerState::Failed;
 				if let Some(request) = entry.pending_replace.take() {
 					request.answer(ReplaceOutcome::Failed);
 				}
 			}
 			Event::SlotExited(slot) => {
 				let entry = &mut self.slots[slot];
-				entry.state = SlotState::Exited;
+				entry.state = WorkerState::Exited;
 				if let Some(request) = entry.pending_replace.take() {
 					request.answer(ReplaceOutcome::Stopped);
 				}
@@ -383,12 +385,15 @@ impl Manager {
 			Event::PingDue(slot) => {
 				let entry = &mut self.slots[slot];
 				// 空いていない (要求を送った後など) なら見送る。次の間隔で再び届く
-				if !self.stopping && entry.state == SlotState::Idle {
-					entry.state = SlotState::Busy;
+				if !self.stopping && entry.state == WorkerState::Idle {
+					entry.state = WorkerState::Busy;
 					let _ = entry.commands.send(SlotCommand::Ping);
 				}
 			}
 			Event::Warm => self.on_warm(),
+			Event::Inspect(reply) => {
+				let _ = reply.send(self.slots.iter().map(|slot| slot.state).collect());
+			}
 			Event::Shutdown(waiter) => self.on_shutdown(waiter),
 		}
 	}
@@ -420,7 +425,7 @@ impl Manager {
 		let Some(entry) = self
 			.slots
 			.iter_mut()
-			.find(|slot| slot.state == SlotState::Idle)
+			.find(|slot| slot.state == WorkerState::Idle)
 		else {
 			return;
 		};
@@ -434,7 +439,7 @@ impl Manager {
 			avoid: None,
 			dispatched: None,
 		};
-		entry.state = SlotState::Busy;
+		entry.state = WorkerState::Busy;
 		let _ = entry.commands.send(SlotCommand::Run(task));
 		self.last_warm = Some(now);
 	}
@@ -485,10 +490,10 @@ impl Manager {
 		let entry = &mut self.slots[slot];
 		match entry.pending_replace.take() {
 			Some(request) => {
-				entry.state = SlotState::Replacing;
+				entry.state = WorkerState::Replacing;
 				let _ = entry.commands.send(SlotCommand::Replace(request));
 			}
-			None => entry.state = SlotState::Idle,
+			None => entry.state = WorkerState::Idle,
 		}
 	}
 
@@ -503,10 +508,10 @@ impl Manager {
 	fn on_replace(&mut self, slot: usize, request: ReplaceRequest) {
 		let stopping = self.stopping;
 		let entry = &mut self.slots[slot];
-		if stopping || entry.state == SlotState::Exited {
+		if stopping || entry.state == WorkerState::Exited {
 			request.answer(ReplaceOutcome::Stopped);
-		} else if entry.state == SlotState::Idle {
-			entry.state = SlotState::Replacing;
+		} else if entry.state == WorkerState::Idle {
+			entry.state = WorkerState::Replacing;
 			let _ = entry.commands.send(SlotCommand::Replace(request));
 		} else {
 			// Busy と Starting は Ready で、Failed は次の Ready か SpawnFailed で決着する
@@ -633,7 +638,7 @@ impl Manager {
 					continue;
 				}
 				let entry = &mut self.slots[slot];
-				entry.state = SlotState::Busy;
+				entry.state = WorkerState::Busy;
 				// 実行タスクが消えていると要求ごと破棄され、submit は Unavailable を返す
 				let _ = entry.commands.send(SlotCommand::Run(task));
 			}
@@ -647,7 +652,7 @@ impl Manager {
 	fn idle_count(&self) -> usize {
 		self.slots
 			.iter()
-			.filter(|slot| slot.state == SlotState::Idle)
+			.filter(|slot| slot.state == WorkerState::Idle)
 			.count()
 	}
 
@@ -670,7 +675,7 @@ impl Manager {
 	/// # 例
 	/// `let slot = self.pick_slot(&task);`
 	fn pick_slot(&self, task: &Task) -> Option<usize> {
-		let is_idle = |index: usize| self.slots[index].state == SlotState::Idle;
+		let is_idle = |index: usize| self.slots[index].state == WorkerState::Idle;
 		let usable = |index: &usize| Some(*index) != task.avoid && is_idle(*index);
 		let mut order = 0..self.slots.len();
 		let preferred = match task.priority {
@@ -1502,7 +1507,7 @@ impl WorkerPool {
 		for index in 0..worker_count {
 			let (commands, command_receiver) = mpsc::unbounded_channel();
 			slots.push(SlotEntry {
-				state: SlotState::Starting,
+				state: WorkerState::Starting,
 				commands,
 				pending_replace: None,
 			});
@@ -1558,6 +1563,21 @@ impl WorkerPool {
 	/// `if let Some(retry_at) = pool.paused_until() { tokio::time::sleep_until(retry_at).await; }`
 	pub fn paused_until(&self) -> Option<Instant> {
 		self.pause.paused_until()
+	}
+
+	/// ワーカーごとの状態を返す。
+	///
+	/// # 戻り値
+	/// 番号の順の状態。プールが終わっていれば空
+	///
+	/// # 例
+	/// `let states = pool.worker_states().await;`
+	pub async fn worker_states(&self) -> Vec<WorkerState> {
+		let (reply, receiver) = oneshot::channel();
+		if self.events.send(Event::Inspect(reply)).is_err() {
+			return Vec::new();
+		}
+		receiver.await.unwrap_or_default()
 	}
 
 	/// 回数制限で一時停止中か。

@@ -3,6 +3,7 @@
 //!   Discord (HTTP、Shard、Songbird、キャッシュ) → バックエンドと登録簿と Dispatcher → Shard の受信 →
 //!   Scheduler
 //! - 復元は Dispatcher が `Ready` の後に行う。ここでは呼ばない
+//! - 管理画面 (`[web]`) は Discord への接続の後に始め、終了では最初に止める
 //! - 終了: 受付の停止と Scheduler への停止の合図 → アクター → DB → ワーカー → Scheduler の終わりを待つ →
 //!   Shard。全体で `shutdown.timeout_secs` を上限とし、各段は残りの時間で打ち切って次の段へ進む。
 //!   アクターの段は `DB_STAGE_RESERVE` を残して打ち切る
@@ -49,6 +50,7 @@ use songbird::Songbird;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use twilight_cache_inmemory::DefaultInMemoryCache;
 use twilight_gateway::{ConfigBuilder, Shard, ShardId};
 use twilight_http::Client;
 
@@ -60,6 +62,7 @@ use crate::audio::pipe::PipeSpec;
 use crate::audio::songbird_backend::{InputFactory, LeaveWatch, SongbirdBackend};
 use crate::config::Config;
 use crate::db::{settings, Database};
+use crate::domain::UserId;
 use crate::gateway::attachments::{AttachmentSource, DiscordAttachments};
 use crate::gateway::dispatcher::{Dispatcher, DispatcherParts};
 use crate::gateway::notifier::DiscordNotifier;
@@ -83,6 +86,9 @@ use crate::resolver::routing::RoutingResolver;
 use crate::resolver::soundcloud::SoundCloudResolver;
 use crate::resolver::Resolver;
 use crate::scheduler::{self, SchedulerDeps};
+use crate::update::envs::EnvStore;
+use crate::web::probe::LiveProbe;
+use crate::web::{self, WebParts};
 
 pub use env_file::{parse_env_value, read_token};
 pub use runtime::{build_runtime, shutdown_runtime, Finished};
@@ -119,6 +125,7 @@ const MEDIA_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MIXERS_PER_THREAD: std::num::NonZeroUsize = std::num::NonZeroUsize::MIN;
 
 /// 終了の段の名前 (ログ用)。
+const STAGE_WEB: &str = "管理画面の終了";
 const STAGE_ACTORS: &str = "アクターの終了";
 const STAGE_DATABASE: &str = "DB の終了";
 const STAGE_WORKERS: &str = "ワーカーの終了";
@@ -193,6 +200,8 @@ pub enum RunMode {
 
 /// 動いている部品のうち、終了の順序で止めるもの。`shutdown` に渡す。
 pub struct RunningParts {
+	/// 管理画面への停止の合図とタスク。画面を使わなければ None
+	web: Option<(watch::Sender<bool>, JoinHandle<()>)>,
 	dispatcher: Arc<Dispatcher>,
 	registry: Arc<GuildRegistry>,
 	database: Database,
@@ -316,6 +325,7 @@ async fn start_and_run(
 		mode,
 		instance,
 		guard,
+		paths.state,
 	)
 	.await;
 	match &result {
@@ -323,6 +333,14 @@ async fn start_and_run(
 		Err(error) => tracing::error!("異常終了します: {error:#}"),
 	}
 	result
+}
+
+/// 終了コードを見て起動し直す起動スクリプトの下で動いているか。
+///
+/// # 例
+/// `let restart = is_supervised().then(|| sender.clone());`
+fn is_supervised() -> bool {
+	std::env::var(SUPERVISED_ENV).is_ok_and(|value| value == SUPERVISED_VALUE)
 }
 
 /// 画面から保存した設定の記録があれば、起動の回数を数え、要るなら前の設定へ戻す。
@@ -358,6 +376,7 @@ fn restore_config_if_needed(guard: &ConfigGuard) {
 /// - `mode`: 終了の合図の待ち方
 /// - `instance`: 取ったミューテックスを置く場所。呼び出し側がランタイムとログの片付けの後まで持つ
 /// - `guard`: 設定の保存の記録。起動の準備が終わったら確認済みにする
+/// - `state`: 記録の置き場 (管理画面の鍵もこの下にある)
 ///
 /// # エラー
 /// `run_with` の「ログの初期化の後」のエラー
@@ -371,6 +390,7 @@ async fn run_logged(
 	mut mode: RunMode,
 	instance: &mut Option<SingleInstance>,
 	guard: ConfigGuard,
+	state: PathBuf,
 ) -> anyhow::Result<RunEnd> {
 	// 型のまま渡す。main が二重起動を見分けて専用の終了コードを返すため
 	*instance = Some(acquire_instance(|| {
@@ -420,18 +440,42 @@ async fn run_logged(
 	let Connected {
 		dispatcher,
 		registry,
+		cache,
+		langs,
+		bot_id,
 		shard_stop,
 		mut shard_task,
 	} = parts;
 	let (scheduler_stop, scheduler_task) =
 		start_scheduler(&config, &job, &database, &pool, &pipe, &python);
 	let confirm = Arc::clone(&dispatcher);
+	let started = guard.clone();
 	tokio::spawn(async move {
 		confirm.wait_accepting().await;
-		guard.confirm_started();
+		started.confirm_started();
 	});
 	// 送り手は管理画面が使う。画面が無くても受け手を終わらせないよう、最後まで持つ
 	let (restart, mut restart_receiver) = watch::channel(false);
+	let web = config.web.enabled.then(|| {
+		let (stop, stop_receiver) = watch::channel(false);
+		let parts = WebParts {
+			config: Arc::clone(&config),
+			guard,
+			state,
+			db: database.handles.clone(),
+			registry: Arc::clone(&registry),
+			langs,
+			cache,
+			bot_id,
+			probe: Arc::new(LiveProbe {
+				dispatcher: Arc::clone(&dispatcher),
+				pool: Arc::clone(&pool),
+				envs: EnvStore::new(&config.paths.worker_envs),
+			}),
+			restart: is_supervised().then(|| restart.clone()),
+		};
+		(stop, web::spawn(parts, stop_receiver))
+	});
 	match mode {
 		RunMode::Console => tracing::info!("起動しました。Ctrl+C で終了します"),
 		RunMode::Service { .. } => tracing::info!("起動しました。サービスの停止で終了します"),
@@ -455,6 +499,7 @@ async fn run_logged(
 	};
 	let deadline = Instant::now() + budget;
 	let running = RunningParts {
+		web,
 		dispatcher,
 		registry,
 		database,
@@ -491,6 +536,9 @@ async fn run_logged(
 struct Connected {
 	dispatcher: Arc<Dispatcher>,
 	registry: Arc<GuildRegistry>,
+	cache: Arc<DefaultInMemoryCache>,
+	langs: Arc<GuildLangs>,
+	bot_id: UserId,
 	shard_stop: watch::Sender<bool>,
 	shard_task: JoinHandle<ShardExit>,
 }
@@ -682,7 +730,7 @@ async fn connect(
 		db: database.handles.clone(),
 		config: Arc::clone(config),
 		catalog: Arc::clone(catalog),
-		langs,
+		langs: Arc::clone(&langs),
 		bot_id,
 		resolver,
 	});
@@ -690,7 +738,7 @@ async fn connect(
 	let (shard_stop, stop_receiver) = watch::channel(false);
 	let shard_task = tokio::spawn(run_shard(
 		shard,
-		cache,
+		Arc::clone(&cache),
 		songbird,
 		Duration::from_secs(config.voice.call_timeout_secs),
 		leaves,
@@ -700,6 +748,9 @@ async fn connect(
 	Ok(Connected {
 		dispatcher,
 		registry,
+		cache,
+		langs,
+		bot_id,
 		shard_stop,
 		shard_task,
 	})
@@ -994,6 +1045,7 @@ fn watch_console_end<S: ConsoleEndSignal>(
 /// `shutdown(parts, Instant::now() + Duration::from_secs(config.shutdown.timeout_secs)).await;`
 pub async fn shutdown(parts: RunningParts, deadline: Instant) {
 	let RunningParts {
+		web,
 		dispatcher,
 		registry,
 		database,
@@ -1005,6 +1057,11 @@ pub async fn shutdown(parts: RunningParts, deadline: Instant) {
 	} = parts;
 	tracing::info!("終了処理を始めます");
 	dispatcher.stop_accepting();
+	// 画面は残りの接続を短い時間で切る。終了処理の間に操作を受けないよう、アクターより先に止める
+	if let Some((stop, task)) = web {
+		stop.send_replace(true);
+		join_or_abort(STAGE_WEB, deadline, task).await;
+	}
 	// Scheduler が先に終わっていれば、送信の失敗は無視してよい
 	let _ = scheduler_stop.send(true);
 	// アクターの段は自分の期限で戻る。外側の `deadline` は万一戻らないときの打ち切り

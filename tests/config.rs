@@ -1509,8 +1509,11 @@ fn code_message_keys_are_validated() {
 	let mut unknown = Vec::new();
 	let mut scanned = 0;
 	for file in &files {
-		// config.rs の `ui.xxx` は config.toml の [ui] の項目名で、文面のキーではない
-		if file.file_name().is_some_and(|name| name == "config.rs") {
+		// config.rs と、管理画面の設定の項目の表 (schema.rs) の `ui.xxx` は config.toml の [ui] の項目名で、文面のキーではない
+		if file
+			.file_name()
+			.is_some_and(|name| name == "config.rs" || name == "schema.rs")
+		{
 			continue;
 		}
 		let source = std::fs::read_to_string(file).unwrap();
@@ -1540,4 +1543,62 @@ fn code_message_keys_are_validated() {
 		"一覧にないキー:\n{}",
 		unknown.join("\n")
 	);
+}
+
+/// `[web]` を差し替えた見本を読む。
+fn with_web(web: &str) -> Result<Config, toml::de::Error> {
+	let text = std::fs::read_to_string(root("config.example.toml")).unwrap();
+	let start = text.find("[web]").unwrap();
+	toml::from_str(&format!("{}{web}", &text[..start]))
+}
+
+#[test]
+fn web_section_is_optional_and_unchecked_while_disabled() {
+	assert!(!with_web("").unwrap().web.enabled);
+	let config = with_web("[web]\nlisten = \"0.0.0.0:1\"\nallow = [\"0.0.0.0/0\"]").unwrap();
+	assert!(config.validate().is_ok());
+	assert!(with_web("[web]\nport = 1").is_err(), "知らない項目");
+}
+
+#[test]
+fn enabled_web_accepts_only_local_addresses() {
+	let check = |listen: &str, allow: &str, hostname: &str| {
+		let web = format!(
+			"[web]\nenabled = true\nlisten = \"{listen}\"\nallow = [{allow}]\nhostname = \"{hostname}\""
+		);
+		match with_web(&web).unwrap().validate() {
+			Ok(()) => None,
+			Err(ConfigError::Invalid { key, .. }) => Some(key),
+			Err(other) => panic!("{other}"),
+		}
+	};
+	let lan = "\"192.168.0.0/24\"";
+	assert_eq!(check("192.168.0.10:8443", lan, "bot"), None);
+	assert_eq!(check("127.0.0.1:8443", "\"127.0.0.1\"", ""), None);
+	for listen in [
+		"",
+		"0.0.0.0:8443",
+		"8.8.8.8:8443",
+		"[::1]:8443",
+		"192.168.0.10",
+		"192.168.0.10:0",
+		"bot:8443",
+	] {
+		assert_eq!(
+			check(listen, lan, "").as_deref(),
+			Some("web.listen"),
+			"{listen}"
+		);
+	}
+	for allow in [
+		"",
+		"\"0.0.0.0/0\"",
+		"\"192.168.0.0/24\", \"8.8.8.8\"",
+		"\"lan\"",
+	] {
+		let key = check("192.168.0.10:8443", allow, "");
+		assert_eq!(key.as_deref(), Some("web.allow"), "{allow}");
+	}
+	let key = check("192.168.0.10:8443", lan, "Bot PC");
+	assert_eq!(key.as_deref(), Some("web.hostname"));
 }

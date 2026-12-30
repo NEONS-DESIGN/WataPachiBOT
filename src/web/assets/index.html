@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<meta name="color-scheme" content="light dark">
+	<meta name="robots" content="noindex">
+	<title>WataPachiBOT 管理画面</title>
+	<link rel="icon" href="/icon.svg" type="image/svg+xml">
+	<link rel="stylesheet" href="/app.css">
+	<script src="/app.js" defer></script>
+</head>
+<body>
+	<noscript>この画面を使うには JavaScript を有効にしてください。</noscript>
+
+	<main id="login" class="login" hidden>
+		<form id="login-form" class="panel">
+			<img src="/icon.svg" alt="" width="64" height="64">
+			<h1>WataPachiBOT 管理画面</h1>
+			<label for="password">パスワード</label>
+			<input id="password" type="password" autocomplete="current-password" required>
+			<p id="login-error" class="error" role="alert"></p>
+			<button type="submit" class="primary">ログイン</button>
+		</form>
+	</main>
+
+	<div id="app" hidden>
+		<header class="top">
+			<div class="brand">
+				<img src="/icon.svg" alt="" width="32" height="32">
+				<div>
+					<strong>WataPachiBOT</strong>
+					<span id="bot-summary" class="muted"></span>
+				</div>
+			</div>
+			<span id="bot-state" class="badge"></span>
+			<div class="top-actions">
+				<button type="button" id="restart">再起動</button>
+				<button type="button" id="logout">ログアウト</button>
+			</div>
+		</header>
+		<nav class="tabs" aria-label="画面の切り替え">
+			<a href="#guilds">サーバー</a>
+			<a href="#config">設定</a>
+			<a href="#logs">ログ</a>
+			<a href="#status">状態</a>
+		</nav>
+		<div id="banners" aria-live="polite"></div>
+		<main id="view"></main>
+	</div>
+
+	<div id="toasts" role="status" aria-live="polite"></div>
+	<dialog id="dialog"></dialog>
+	<template id="icons">
+		<svg data-icon="play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+		<svg data-icon="pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>
+		<svg data-icon="skip" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5v14l9-7zM16 5h3v14h-3z"/></svg>
+		<svg data-icon="loop" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h10v3l4-4-4-4v3H5v6h2zM17 17H7v-3l-4 4 4 4v-3h12v-6h-2z"/></svg>
+		<svg data-icon="leave" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 17l1.4-1.4L8.8 13H20v-2H8.8l2.6-2.6L10 7l-5 5zM4 5h8V3H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h8v-2H4z"/></svg>
+	</template>
+</body>
+</html>

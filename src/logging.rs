@@ -55,9 +55,9 @@ const QUIET_DEPENDENCIES: &str =
 	"songbird=warn,twilight_http=info,twilight_http::response=warn,twilight_gateway=info";
 
 /// ログファイル名の前置き。
-const FILE_PREFIX: &str = "watapachi-bot";
+pub const FILE_PREFIX: &str = "watapachi-bot";
 /// ログファイル名の拡張子。
-const FILE_SUFFIX: &str = "log";
+pub const FILE_SUFFIX: &str = "log";
 /// 各行の時刻の形式 (RFC 3339、マイクロ秒、ずれ付き)。
 const TIME_FORMAT: &[BorrowedFormatItem<'static>] = format_description!(
 	"[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:6][offset_hour sign:mandatory]:[offset_minute]"

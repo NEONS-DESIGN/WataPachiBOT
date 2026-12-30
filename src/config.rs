@@ -3,6 +3,7 @@
 //! - 未知のキーは `deny_unknown_fields` で拒否する（綴り間違いを黙って無視しない）
 //! - 既定値は config.example.toml が持つ。コードに既定値を重ねて持たない
 
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use serde::Deserialize;
 
 use crate::audio::limits::{VoiceLimits, OUTER_MARGIN};
 use crate::lang::Lang;
+use crate::web::net::{is_local_address, Ipv4Range};
 
 pub use crate::error::ConfigError;
 
@@ -389,6 +391,9 @@ pub struct Config {
 	/// ニコニコ動画の再生。節ごと省略できる
 	#[serde(default)]
 	pub niconico: NiconicoConfig,
+	/// Web の管理画面。節ごと省略できる (省略時は無効)
+	#[serde(default)]
+	pub web: WebConfig,
 }
 
 /// `[direct]` 添付ファイルと音声ファイルの直リンクの再生。すべての項目を省略できる。
@@ -842,6 +847,69 @@ fn default_mention_reply_interval() -> u64 {
 	DEFAULT_MENTION_REPLY_INTERVAL_SECS
 }
 
+/// `[web]` Web の管理画面。すべての項目を省略でき、省略時は無効。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct WebConfig {
+	/// 画面を開くか
+	pub enabled: bool,
+	/// 待ち受けの IPv4 アドレスとポート。プライベートアドレスかループバックだけを使える
+	pub listen: String,
+	/// 接続を許す範囲 (CIDR か 1 つのアドレス)。プライベートアドレスかループバックだけを使える
+	pub allow: Vec<String>,
+	/// IP アドレスのほかに使うホスト名。空なら使わない
+	pub hostname: String,
+}
+
+/// 検証済みの `[web]` の値。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebAddress {
+	pub listen: SocketAddrV4,
+	pub allow: Vec<Ipv4Range>,
+	pub hostname: Option<String>,
+}
+
+impl WebConfig {
+	/// 値を検証して、型の付いた形にする。`enabled` は見ない。
+	///
+	/// # 戻り値
+	/// 待ち受けのアドレス、接続を許す範囲、ホスト名
+	///
+	/// # エラー
+	/// `ConfigError::Invalid`: 値が無い、書式が違う、プライベートアドレスとループバックの外を含む
+	///
+	/// # 例
+	/// `let address = config.web.parse()?;`
+	pub fn parse(&self) -> Result<WebAddress, ConfigError> {
+		let listen: Option<SocketAddrV4> = self.listen.parse().ok();
+		check(
+			listen.is_some_and(|listen| listen.port() != 0 && is_local_address(*listen.ip())),
+			"web.listen",
+			"この PC の LAN の IPv4 アドレスとポート (例: 192.168.0.10:8443)。プライベートアドレスだけを使える",
+		)?;
+		let allow: Option<Vec<Ipv4Range>> = self
+			.allow
+			.iter()
+			.map(|text| Ipv4Range::parse(text).filter(Ipv4Range::is_local))
+			.collect();
+		check(
+			allow.as_ref().is_some_and(|allow| !allow.is_empty()),
+			"web.allow",
+			"1 件以上の範囲 (例: 192.168.0.0/24)。プライベートアドレスの範囲だけを使える",
+		)?;
+		check(
+			self.hostname.is_empty() || is_lowercase_hostname(&self.hostname),
+			"web.hostname",
+			"空、または小文字のホスト名",
+		)?;
+		Ok(WebAddress {
+			listen: listen.unwrap_or(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+			allow: allow.unwrap_or_default(),
+			hostname: Some(self.hostname.clone()).filter(|hostname| !hostname.is_empty()),
+		})
+	}
+}
+
 impl Config {
 	/// 設定ファイルを読み込んで検証する。
 	///
@@ -1248,6 +1316,9 @@ impl Config {
 			1,
 			"gateway.event_send_timeout_secs",
 		)?;
+		if self.web.enabled {
+			self.web.parse()?;
+		}
 		Ok(())
 	}
 }

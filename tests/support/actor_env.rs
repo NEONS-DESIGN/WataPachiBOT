@@ -290,6 +290,19 @@ impl Env {
 		}
 	}
 
+	/// 同じ偽実装と DB を使う部品の一式 (別の登録簿を作るとき)。
+	pub fn deps(&self) -> ActorDeps {
+		ActorDeps {
+			audio: Arc::new(self.audio.clone()),
+			access: Arc::new(self.access.clone()),
+			resolver: Arc::new(self.resolver.clone()),
+			attachments: Arc::new(self.attachments.clone()),
+			notifier: Arc::new(self.notifier.clone()),
+			db: self.db.handles.clone(),
+			config: self.config.clone(),
+		}
+	}
+
 	pub fn handle(&self) -> GuildHandle {
 		self.registry.get_or_spawn(guild())
 	}
