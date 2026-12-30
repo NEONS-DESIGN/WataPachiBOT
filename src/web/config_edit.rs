@@ -84,8 +84,6 @@ pub struct ItemView {
 	/// 今の値。ファイルに無ければ既定値
 	pub value: Json,
 	pub default: Json,
-	/// ファイルに書かれているか
-	pub present: bool,
 	pub editable: bool,
 }
 
@@ -212,12 +210,10 @@ impl ConfigEditor {
 		let items = ITEMS
 			.iter()
 			.map(|item| {
-				let own = value_of(&source.doc, item.key);
 				let default = value_of(&self.defaults, item.key).unwrap_or(Json::Null);
 				ItemView {
 					key: item.key,
-					present: own.is_some(),
-					value: own.unwrap_or_else(|| default.clone()),
+					value: value_of(&source.doc, item.key).unwrap_or_else(|| default.clone()),
 					default,
 					editable: is_editable(item, &source.doc),
 				}
@@ -662,7 +658,8 @@ mod tests {
 			.iter()
 			.find(|item| item.key == "playback.linger_secs")
 			.unwrap();
-		assert_eq!((linger.present, &linger.value), (false, &json!(30)));
+		assert_eq!(linger.value, json!(30));
+		assert!(!text(&editor).contains("linger_secs"));
 		save(
 			&editor,
 			&[

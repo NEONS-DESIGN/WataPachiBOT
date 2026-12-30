@@ -25,3 +25,6 @@ pub mod restore;
 pub mod state;
 mod store;
 mod voice_call;
+
+pub(crate) use actor::operate::web_keys;
+pub(crate) use notices::keys;

@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use time::macros::format_description;
-use time::{OffsetDateTime, PrimitiveDateTime};
+use time::PrimitiveDateTime;
 
 use crate::config::{Config, ConfigError};
 use crate::db::now_secs;
@@ -483,16 +483,6 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
 fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
 	let bytes = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
 	replace_file(path, &bytes)
-}
-
-/// UNIX 秒を現地時刻に直す。範囲の外なら None。
-///
-/// # 例
-/// `let local = local_time(now_secs());`
-pub fn local_time(unix_secs: i64) -> Option<OffsetDateTime> {
-	OffsetDateTime::from_unix_timestamp(unix_secs)
-		.ok()
-		.map(|at| at.to_offset(local_now().offset()))
 }
 
 #[cfg(test)]

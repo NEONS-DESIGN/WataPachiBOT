@@ -9,7 +9,7 @@ use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{ApiError, ApiResult, Body};
+use super::{blocking, ApiError, ApiResult, Body};
 use crate::web::config_edit::{Change, Changes, ConfigEditor, EditError};
 use crate::web::listener::Peer;
 use crate::web::schema::{Kind, ITEMS, SECTIONS};
@@ -56,9 +56,8 @@ async fn with_editor<T: Send + 'static>(
 	work: impl FnOnce(&ConfigEditor) -> Result<T, EditError> + Send + 'static,
 ) -> Result<T, ApiError> {
 	let state = Arc::clone(state);
-	tokio::task::spawn_blocking(move || work(&state.editor))
-		.await
-		.map_err(|error| ApiError::internal(&error, "設定を扱えません"))?
+	blocking("設定を扱えません", move || work(&state.editor))
+		.await?
 		.map_err(ApiError::from)
 }
 

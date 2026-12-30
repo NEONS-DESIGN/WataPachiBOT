@@ -8,7 +8,7 @@ use axum::{Extension, Json};
 use serde_json::{json, Value};
 use time::OffsetDateTime;
 
-use super::{ApiError, ApiResult};
+use super::{blocking, ApiError, ApiResult};
 use crate::resolver::pool::WorkerState;
 use crate::web::listener::Peer;
 use crate::web::WebState;
@@ -45,9 +45,11 @@ pub(super) async fn status(State(state): State<Arc<WebState>>) -> ApiResult {
 	let days_left =
 		(state.cert.not_after - OffsetDateTime::now_utc().unix_timestamp()).max(0) / DAY_SECS;
 	let probe = Arc::clone(&state.probe);
-	let yt_dlp = tokio::task::spawn_blocking(move || probe.yt_dlp_version())
-		.await
-		.unwrap_or_default();
+	let yt_dlp = blocking("yt-dlp の版を読めません", move || {
+		probe.yt_dlp_version()
+	})
+	.await
+	.unwrap_or_default();
 	Ok(Json(json!({
 		"version": env!("CARGO_PKG_VERSION"),
 		"uptime_secs": state.started.elapsed().as_secs(),

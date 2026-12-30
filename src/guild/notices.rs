@@ -14,7 +14,7 @@ use crate::domain::{ChannelId, ResolveError, ResolveErrorCode};
 use crate::ui::embed::{code_span_text, escape_markdown};
 
 /// 通知のキーと差し込みの名前。
-pub(super) mod keys {
+pub(crate) mod keys {
 	pub const PREPARING: &str = "play.preparing";
 	pub const SLOW: &str = "play.slow";
 	pub const QUEUED: &str = "play.queued";

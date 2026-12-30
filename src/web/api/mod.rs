@@ -97,6 +97,26 @@ impl IntoResponse for ApiError {
 	}
 }
 
+/// ファイルの読み書きなどの待たせる処理を、専用のスレッドで行う。
+///
+/// # 引数
+/// - `message`: 処理が異常終了したときに画面に出す文
+/// - `work`: 待たせる処理
+///
+/// # エラー
+/// 処理が異常終了した (panic)
+///
+/// # 例
+/// `let dates = blocking("ログの一覧を読めません", move || list_dates(&dir)).await?;`
+async fn blocking<T: Send + 'static>(
+	message: &'static str,
+	work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApiError> {
+	tokio::task::spawn_blocking(work)
+		.await
+		.map_err(|error| ApiError::internal(&error, message))
+}
+
 /// JSON の本文。解釈できなければ `ApiError` を返す。
 struct Body<T>(T);
 
