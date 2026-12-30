@@ -42,10 +42,10 @@ button, input, select {
 	padding: .35rem .8rem;
 }
 button { cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: .4rem; }
-button:hover:not(:disabled) { background: var(--soft); }
-button:disabled { opacity: .5; cursor: not-allowed; }
+button:hover:not(:disabled, [aria-disabled="true"]) { background: var(--soft); }
+button:is(:disabled, [aria-disabled="true"]) { opacity: .5; cursor: not-allowed; }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-button.primary:hover:not(:disabled) { filter: brightness(1.08); background: var(--accent); }
+button.primary:hover:not(:disabled, [aria-disabled="true"]) { filter: brightness(1.08); background: var(--accent); }
 button.danger { color: var(--bad); border-color: var(--bad); }
 button.on { border-color: var(--accent); color: var(--accent); }
 button svg { width: 18px; height: 18px; fill: currentColor; flex: none; }

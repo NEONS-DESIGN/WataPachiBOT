@@ -1,4 +1,3 @@
-"use strict";
 // 管理画面。外から来る文字 (曲名、サーバー名、ログなど) は、必ず文字として入れる (el の子の文字列は textContent になる)
 
 const POLL_MS = 2000; // サーバーの一覧を開いているときの更新の間隔
@@ -7,6 +6,7 @@ const LOG_POLL_MS = 5000; // ログの自動の更新の間隔
 const LOG_END_PX = 40; // 末尾を見ているとみなす、下端からの距離
 const TOP_BUTTON_PX = 300; // これより下へ進んだら、上へ戻るボタンを出す
 const SEARCH_WAIT_MS = 300; // 検索の文字を打ち終えたとみなすまでの時間
+const VOLUME_WAIT_MS = 300; // 音量を動かし終えたとみなすまでの時間
 const TOAST_MS = 5000; // 知らせを出しておく時間
 const TOAST_MAX = 4; // 続けて出しておく知らせの数。超えたら一番下 (最も古いもの) から消す
 const TOAST_FADE_MS = 200; // 知らせが薄れて消えるまでの時間。app.css の .toast と合わせる
@@ -25,7 +25,7 @@ const STATES = {
 	busy: ["応答待ち", "warn"],
 };
 
-const state = { csrf: null, overview: null, fetchedAt: 0, online: true, restarting: false, timer: 0, cards: new Map(), detail: null, view: "", leaveView: null };
+const state = { csrf: null, overview: null, fetchedAt: 0, online: true, restarting: false, timer: 0, lost: false, trouble: "", banners: "", asking: false, cards: new Map(), detail: null, view: "", opened: 0, leaveView: null };
 const $ = (id) => document.getElementById(id);
 
 /** 要素を作る。props の on で始まる名前は聞き手、ほかは属性かプロパティ。children の文字列は文字として入る。 */
@@ -55,8 +55,8 @@ class ApiFailure extends Error {
 	}
 }
 
-/** API を呼ぶ。body があれば POST。失敗は ApiFailure (つながらないときは status が 0)。 */
-async function api(path, body) {
+/** 要求を 1 回送る。body があれば POST。つながらなければ status が 0 の ApiFailure。 */
+async function send(path, body) {
 	const options = { headers: {}, credentials: "same-origin" };
 	if (body !== undefined) {
 		options.method = "POST";
@@ -72,8 +72,25 @@ async function api(path, body) {
 		throw new ApiFailure(0, "Bot に接続できません");
 	}
 	setOnline(true);
+	return response;
+}
+
+/** ほかのタブのログインで合言葉が替わっていれば、新しいものを受け取る。替わっていたら true。 */
+async function renewCsrf() {
+	const response = await send("/api/session");
+	const session = response.ok ? await response.json().catch(() => ({})) : {};
+	if (!state.csrf || !session.csrf || session.csrf === state.csrf) return false;
+	state.csrf = session.csrf;
+	return true;
+}
+
+/** API を呼ぶ。body があれば POST。失敗は ApiFailure (つながらないときは status が 0)。 */
+async function api(path, body) {
+	let response = await send(path, body);
+	if (response.status === 403 && body !== undefined && state.csrf && await renewCsrf()) response = await send(path, body);
 	const data = await response.json().catch(() => ({}));
-	if (response.status === 401 && path !== "/api/login") showLogin();
+	// 再起動を待つ間は、戻ったことを確かめる側がログインの画面へ移す
+	if (response.status === 401 && path !== "/api/login" && !state.restarting) showLogin();
 	if (!response.ok) throw new ApiFailure(response.status, data.error ?? "操作に失敗しました。状態の表示で確かめてください", data.key);
 	return data;
 }
@@ -107,38 +124,60 @@ function report(error) {
 	if (!(error instanceof ApiFailure)) console.error(error);
 }
 
-/** 押している間は二重に押せないようにして、非同期の処理を行うボタン。 */
+/**
+ * 押している間は二重に押せないようにして、非同期の処理を行うボタン。
+ * disabled にするとキーボードの位置が失われるため、aria-disabled で示して押しても何もしない。
+ */
 function button(label, action, props = {}, name) {
 	const node = el("button", { type: "button", ...props }, name ? icon(name) : null, el("span", {}, label));
+	let running = false;
 	node.addEventListener("click", async () => {
-		node.disabled = true;
+		if (running) return;
+		running = true;
+		node.setAttribute("aria-disabled", "true");
 		node.setAttribute("aria-busy", "true");
 		try {
 			await action();
 		} catch (error) {
 			report(error);
 		} finally {
-			node.disabled = false;
+			running = false;
+			node.removeAttribute("aria-disabled");
 			node.removeAttribute("aria-busy");
 		}
 	});
 	return node;
 }
 
-/** 窓を出し、押されたボタンの値を返す。Esc で閉じたら null。 */
+/** change で並びの中のボタンが隠れてキーボードの位置を失うなら、最も近い見えているボタンへ移す。 */
+function keepFocus(buttons, change) {
+	// 隠した後では、どこにあったか分からない
+	const at = buttons.indexOf(document.activeElement);
+	change();
+	if (at < 0 || !buttons[at].hidden) return;
+	const near = buttons.map((node, to) => ({ node, far: Math.abs(to - at) })).filter(({ node }) => !node.hidden).sort((a, b) => a.far - b.far);
+	near[0]?.node.focus({ preventScroll: true });
+}
+
+/** 窓を出し、押されたボタンの値を返す。Esc で閉じたら null。先に出した窓の答えを待っている間は、出さずに null。 */
 function ask({ title, body = [], actions }) {
+	if (state.asking) return Promise.resolve(null);
+	state.asking = true;
 	const dialog = $("dialog");
 	return new Promise((resolve) => {
 		const form = el("form", { method: "dialog" },
 			el("h2", { id: "dialog-title" }, title),
-			...[body].flat(),
+			body,
 			el("div", { class: "actions" },
 				el("button", { value: "", formNoValidate: true }, "キャンセル"),
 				...actions.map(({ label, value, kind, disabled }) => el("button", { value, class: kind ?? "primary", disabled: disabled ?? false }, label))));
 		dialog.replaceChildren(form);
 		dialog.setAttribute("aria-labelledby", "dialog-title");
 		dialog.returnValue = "";
-		dialog.addEventListener("close", () => resolve(dialog.returnValue || null), { once: true });
+		dialog.addEventListener("close", () => {
+			state.asking = false;
+			resolve(dialog.returnValue || null);
+		}, { once: true });
 		dialog.showModal();
 	});
 }
@@ -194,6 +233,11 @@ function showLogin() {
 }
 
 function showApp(session) {
+	// 開いたままの間に Bot の版が替わっていたら、画面の部品も新しくする
+	if (session.version !== PAGE_VERSION) {
+		location.reload();
+		return;
+	}
 	state.csrf = session.csrf;
 	$("login").hidden = true;
 	$("app").hidden = false;
@@ -208,7 +252,9 @@ async function login(event) {
 	submit.disabled = true;
 	$("login-error").textContent = "";
 	try {
-		showApp(await api("/api/login", { password: $("password").value }));
+		const session = await api("/api/login", { password: $("password").value });
+		$("password").value = "";
+		showApp(session);
 	} catch (error) {
 		$("login-error").textContent = error.message;
 		$("password").select();
@@ -247,11 +293,15 @@ async function poll() {
 		const overview = await api("/api/overview");
 		state.overview = overview;
 		state.fetchedAt = Date.now();
+		state.trouble = "";
 		renderTop();
 		renderBanners();
 		if (state.view === "guilds") renderGuilds();
 	} catch (error) {
-		report(error);
+		// 更新のたびに知らせが積まれないよう、画面の上に出す
+		if (!(error instanceof ApiFailure)) console.error(error);
+		else if (error.status !== 0 && error.status !== 401) state.trouble = error.message;
+		renderBanners();
 	}
 	if (state.csrf && !document.hidden && !state.restarting) {
 		clearTimeout(state.timer);
@@ -268,10 +318,20 @@ function renderTop() {
 	$("restart").title = can_restart ? "" : "起動スクリプト (tools/start.ps1) から起動していないため使えません";
 }
 
+/** 画面の上の知らせ。中身が前と同じなら作り直さない (ボタンのフォーカスを保ち、読み上げを繰り返させないため)。 */
 function renderBanners() {
+	const { restarting, lost, online, trouble } = state;
+	const content = JSON.stringify([restarting, lost, online, trouble, state.overview?.rollback, state.overview?.unapplied, state.overview?.can_restart]);
+	if (content === state.banners) return;
+	state.banners = content;
 	const banners = [];
-	if (state.restarting) banners.push(el("div", { class: "banner" }, "再起動しています。戻るまでお待ちください"));
-	else if (!state.online) banners.push(el("div", { class: "banner bad" }, "Bot に接続できません。再接続しています"));
+	if (lost) {
+		banners.push(el("div", { class: "banner bad" },
+			el("span", {}, "再起動の後、画面に戻れません。Bot を動かしている PC の窓と logs のログを確かめてください"),
+			el("button", { type: "button", onclick: () => location.reload() }, "もう一度つなぐ")));
+	} else if (restarting) banners.push(el("div", { class: "banner" }, "再起動しています。戻るまでお待ちください"));
+	else if (!online) banners.push(el("div", { class: "banner bad" }, "Bot に接続できません。再接続しています"));
+	else if (trouble) banners.push(el("div", { class: "banner bad" }, `サーバーの一覧を更新できません。${trouble}`));
 	const overview = state.overview;
 	if (overview?.rollback) {
 		banners.push(el("div", { class: "banner bad" },
@@ -281,7 +341,7 @@ function renderBanners() {
 				await poll();
 			})));
 	}
-	if (overview?.unapplied && !state.restarting) {
+	if (overview?.unapplied && !restarting) {
 		banners.push(el("div", { class: "banner" }, el("span", {}, "まだ反映されていない設定があります。再起動すると反映されます"),
 			overview.can_restart ? button("再起動する", restart) : null));
 	}
@@ -295,10 +355,11 @@ async function restart() {
 		body: [
 			el("p", {}, playing ? `今 ${playing} つのサーバーで再生しています。音が一度止まり、再起動の後に続きから流れます。` : "再生中のサーバーはありません。"),
 			el("p", { class: "muted" }, "戻ったら、もう一度ログインしてください。"),
+			unsavedNote(),
 		],
 		actions: [{ label: "再起動する", value: "yes" }],
 	});
-	if (answer) await restartNow();
+	if (answer === "yes") await restartNow();
 }
 
 async function restartNow() {
@@ -310,9 +371,8 @@ async function restartNow() {
 	const limit = Date.now() + RESTART_LIMIT_MS;
 	for (;;) {
 		if (Date.now() > limit) {
-			$("banners").replaceChildren(el("div", { class: "banner bad" },
-				el("span", {}, "再起動の後、画面に戻れません。Bot を動かしている PC の窓と logs のログを確かめてください"),
-				el("button", { type: "button", onclick: () => location.reload() }, "もう一度つなぐ")));
+			state.lost = true;
+			renderBanners();
 			return;
 		}
 		await new Promise((done) => setTimeout(done, RESTART_CHECK_MS));
@@ -339,6 +399,7 @@ function openView(name) {
 	state.leaveView = null;
 	closeDetail();
 	state.view = name;
+	state.opened += 1;
 	document.body.dataset.view = name;
 	$("view").replaceChildren();
 }
@@ -398,10 +459,15 @@ function tick() {
 	state.detail?.tick();
 }
 
-/** サーバーへの操作を送り、結果を知らせて一覧を読み直す。 */
-async function operateGuild(id, body) {
+/** サーバーへの操作を送り、結果を知らせる。 */
+async function sendOperation(id, body) {
 	const result = await api(`/api/guilds/${id}/operate`, body);
 	toast(result.message, result.outcome === "rejected");
+}
+
+/** サーバーへの操作を送り、結果を知らせて一覧を読み直す。 */
+async function operateGuild(id, body) {
+	await sendOperation(id, body);
 	await poll();
 }
 
@@ -460,7 +526,7 @@ function guildCard(id) {
 		basics.place, basics.track, basics.late,
 		el("div", { class: "card-foot" }, facts, el("div", { class: "row" }, basics.transport, more)));
 	const update = (guild) => {
-		basics.update(guild);
+		keepFocus([...basics.transport, more], () => basics.update(guild));
 		facts.textContent = `キュー ${guild.queue ?? 0}曲 ・ 音量 ${guild.volume_percent ?? 100}%${guild.loop ? " ・ ループ中" : ""}`;
 		more.setAttribute("aria-label", `${guild.name} の詳細`);
 	};
@@ -488,6 +554,7 @@ function setupDetail() {
 	dialog.addEventListener("pointerdown", (event) => { pressedOutside = event.target === dialog; });
 	dialog.addEventListener("click", (event) => { if (pressedOutside && event.target === dialog) dialog.close(); });
 	dialog.addEventListener("close", () => {
+		state.detail?.stop();
 		state.detail = null;
 		dialog.replaceChildren();
 	});
@@ -509,23 +576,22 @@ function guildDetail(id) {
 	const leave = button("退出", leaveGuild, {}, "leave");
 	const volume = volumeControl((percent) => operate({ op: "volume", percent }));
 
-	const queue = pagedList("キュー", `${path}/queue`, (item, number, reload) => el("li", {},
+	/** キューを変える操作。状態の更新が曲数の変化に気付いて一覧を読み直したら、ここでは重ねて読まない。 */
+	const changeQueue = async (body) => {
+		await sendOperation(id, body);
+		const turn = queue.turn();
+		await poll();
+		if (queue.turn() === turn) await queue.reload();
+	};
+	const queue = pagedList("キュー", `${path}/queue`, (item, number) => el("li", {},
 		el("span", { class: "number" }, String(number)),
 		el("span", { class: "grow" }, item.title, el("span", { class: "muted" }, ` ${duration(item.duration_secs)}${item.requester ? ` ・ ${item.requester}` : ""}`)),
-		button("削除", async () => {
-			await operate({ op: "remove", id: item.id });
-			await reload();
-		}, { "aria-label": `${item.title} をキューから削除` })), "キューに曲はありません");
+		button("削除", () => changeQueue({ op: "remove", id: item.id }), { "aria-label": `${item.title} をキューから削除` })), "キューに曲はありません");
 	queue.tools.append(
-		button("シャッフル", async () => {
-			await operate({ op: "shuffle" });
-			await queue.reload();
-		}),
+		button("シャッフル", () => changeQueue({ op: "shuffle" })),
 		button("すべて削除", async () => {
 			const answer = await ask({ title: "キューの曲をすべて消しますか?", body: el("p", {}, "今流れている曲は消えません。消した曲は戻せません。"), actions: [{ label: "すべて消す", value: "yes", kind: "danger" }] });
-			if (!answer) return;
-			await operate({ op: "clear" });
-			await queue.reload();
+			if (answer === "yes") await changeQueue({ op: "clear" });
 		}, { class: "danger" }));
 	const past = pagedList("履歴", `${path}/history`, (item) => el("li", {},
 		el("span", { class: "grow" }, item.title, el("span", { class: "muted" }, ` ${duration(item.duration_secs)}${item.requester ? ` ・ ${item.requester}` : ""}`)),
@@ -557,11 +623,13 @@ function guildDetail(id) {
 				{ label: "キューを残して退出", value: "keep" },
 			],
 		});
-		if (answer) await operate({ op: "leave", keep_queue: answer === "keep" });
+		if (answer === "keep" || answer === "clear") await operate({ op: "leave", keep_queue: answer === "keep" });
 	}
 
 	async function chooseChannel(op) {
 		const [channels, own] = await Promise.all([api(`${path}/channels`), api(`${path}/settings`)]);
+		// 読んでいる間に詳細を閉じたら出さない
+		if (state.detail?.id !== id) return;
 		const canBeAlone = own.alone_timeout_secs === 0;
 		const remembered = `notice-channel-${id}`;
 		const voice = el("select", { required: true }, channels.voice.map((channel) => el("option", {
@@ -588,7 +656,7 @@ function guildDetail(id) {
 			body,
 			actions: [{ label: op === "join" ? "参加する" : "移動する", value: "yes", disabled: !usable }],
 		});
-		if (!answer) return;
+		if (answer !== "yes") return;
 		if (text) localStorage.setItem(remembered, text.value);
 		await operate(op === "join" ? { op, voice: voice.value, text: text.value } : { op, voice: voice.value });
 	}
@@ -596,11 +664,13 @@ function guildDetail(id) {
 	function update(next) {
 		const before = guild;
 		guild = next;
-		basics.update(guild);
-		const idle = guild.state === "idle";
-		join.hidden = !idle || !guild.queue;
-		rejoin.hidden = move.hidden = !["playing", "paused", "preparing"].includes(guild.state);
-		leave.hidden = idle || guild.state === "busy";
+		keepFocus([...basics.transport, loop, join, rejoin, move, leave], () => {
+			basics.update(guild);
+			const idle = guild.state === "idle";
+			join.hidden = !idle || !guild.queue;
+			rejoin.hidden = move.hidden = !["playing", "paused", "preparing"].includes(guild.state);
+			leave.hidden = idle || guild.state === "busy";
+		});
 		loop.classList.toggle("on", Boolean(guild.loop));
 		loop.setAttribute("aria-pressed", String(Boolean(guild.loop)));
 		volume.update(guild.volume_percent ?? 100);
@@ -613,25 +683,58 @@ function guildDetail(id) {
 	return {
 		id, node, update,
 		tick: basics.tick,
+		stop: volume.stop,
 		setOnline: (online) => { offline.hidden = online; },
 		say: (text) => { live.textContent = text; },
 	};
 }
 
-/** 目盛りの付いた音量のバー。離したときに change へ百分率を渡す。 */
+/**
+ * 目盛りの付いた音量のバー。動かし終えたら change へ百分率を渡す。
+ * 続けて動かしたら最後の値だけを、前の操作が終わってから渡す。つまみを持っている間と渡し終えるまでは、届いた値で動かさない。
+ */
 function volumeControl(change) {
+	let known = VOLUME.normal; // Bot の今の値
+	let wanted = null; // まだ渡していない値
+	let held = false;
+	let sending = false;
+	let waiting = 0;
 	const level = el("output");
 	const input = el("input", {
 		type: "range", min: VOLUME.min, max: VOLUME.max, step: 1, "aria-label": "音量",
 		oninput: () => show(),
-		onchange: () => change(Number(input.value)).catch(report),
+		onpointerdown: () => { held = true; },
+		onchange: () => {
+			wanted = Number(input.value);
+			clearTimeout(waiting);
+			waiting = setTimeout(flush, VOLUME_WAIT_MS);
+		},
 	});
+	// つまみはバーの外でも離せる
+	const release = new AbortController();
+	for (const name of ["pointerup", "pointercancel"]) window.addEventListener(name, () => { held = false; }, { signal: release.signal });
 	const ratio = (percent) => (percent - VOLUME.min) / (VOLUME.max - VOLUME.min);
 	const show = () => {
 		level.textContent = `${input.value}%`;
 		input.setAttribute("aria-valuetext", `${input.value}%`);
 		input.style.setProperty("--ratio", ratio(Number(input.value)));
 	};
+	const settle = () => {
+		if (held || sending || wanted !== null) return;
+		input.value = known;
+		show();
+	};
+	async function flush() {
+		if (sending) return;
+		sending = true;
+		while (wanted !== null) {
+			const percent = wanted;
+			wanted = null;
+			await change(percent).catch(report);
+		}
+		sending = false;
+		settle();
+	}
 	const mark = (percent) => {
 		const major = percent === VOLUME.min || percent % VOLUME.major === 0;
 		const node = el("span", { class: `${major ? "major" : ""} ${percent === VOLUME.normal ? "normal" : ""}` }, major ? String(percent) : null);
@@ -646,10 +749,10 @@ function volumeControl(change) {
 	return {
 		node,
 		update: (percent) => {
-			if (document.activeElement === input) return;
-			input.value = percent;
-			show();
+			known = percent;
+			settle();
 		},
+		stop: () => release.abort(),
 	};
 }
 
@@ -702,12 +805,16 @@ function pageNumbers(now, last) {
 function pagination(label, pathAt, draw) {
 	const node = el("nav", { class: "row pager", "aria-label": label });
 	let offset = 0;
+	let target = 0; // 読んでいる、または出しているページの位置
 	let newest = 0;
-	let moving = false;
 
 	async function load(from = 0) {
 		const turn = newest += 1;
-		const data = await api(pathAt(from));
+		target = from;
+		const data = await api(pathAt(from)).catch((error) => {
+			if (turn === newest) target = offset;
+			throw error;
+		});
 		// 後から頼んだ読み取りがあれば、古い方の返事は捨てる
 		if (turn !== newest) return;
 		const end = Math.max(0, Math.ceil(data.total / data.page) - 1) * data.page;
@@ -717,7 +824,7 @@ function pagination(label, pathAt, draw) {
 			return;
 		}
 		const moved = data.offset !== offset;
-		offset = data.offset;
+		offset = target = data.offset;
 		draw(data, moved);
 		show(data);
 	}
@@ -725,16 +832,8 @@ function pagination(label, pathAt, draw) {
 	function show({ total, page, items }) {
 		const now = Math.floor(offset / page) + 1;
 		const last = Math.max(1, Math.ceil(total / page));
-		const held = moving || node.contains(document.activeElement);
-		moving = false;
-		const go = (text, to, props = {}) => button(text, async () => {
-			moving = true;
-			try {
-				await load((to - 1) * page);
-			} finally {
-				moving = false;
-			}
-		}, props);
+		const held = node.contains(document.activeElement);
+		const go = (text, to, props = {}) => button(text, () => load((to - 1) * page), props);
 		const numbers = pageNumbers(now, last).map((number) => (number === 0
 			? el("span", { class: "muted", "aria-hidden": "true" }, "…")
 			: go(String(number), number, { class: "page", "aria-label": `${number} ページ目`, "aria-current": number === now ? "page" : null })));
@@ -744,15 +843,20 @@ function pagination(label, pathAt, draw) {
 		// 押したボタンは作り直しで無くなるため、キーボードの位置を今のページへ移す
 		if (held) node.querySelector("[aria-current]")?.focus({ preventScroll: true });
 	}
-	return { node, load, reload: () => load(offset) };
+	return { node, load, reload: () => load(target), turn: () => newest };
 }
 
 /** 詳細の窓の、ページに分けた一覧。 */
 function pagedList(label, path, row, empty) {
 	const list = el("ul", { class: "list" });
 	const tools = el("div", { class: "row" });
+	let ids = [];
 	const pages = pagination(`${label}のページ`, (offset) => `${path}?offset=${offset}`, (data, moved) => {
-		list.replaceChildren(...data.items.map((item, at) => row(item, data.offset + at + 1, pages.reload)));
+		const held = [...list.children].findIndex((line) => line.contains(document.activeElement));
+		const heldTools = tools.contains(document.activeElement);
+		const heldId = ids[held];
+		ids = data.items.map((item) => item.id);
+		list.replaceChildren(...data.items.map((item, at) => row(item, data.offset + at + 1)));
 		if (!data.items.length) list.append(el("li", { class: "muted" }, empty));
 		if (moved) {
 			list.scrollTop = 0;
@@ -760,9 +864,14 @@ function pagedList(label, path, row, empty) {
 			node.scrollIntoView();
 		}
 		tools.hidden = !data.total;
+		if (held < 0 && !(heldTools && tools.hidden)) return;
+		// キーボードの位置を同じ曲へ戻す。消えていたら同じ場所の曲、一覧が空ならタブへ移す
+		const same = ids.indexOf(heldId);
+		const line = list.children[same < 0 ? Math.min(held, ids.length - 1) : same];
+		(line?.querySelector("button") ?? document.querySelector(".detail-tabs [aria-selected=true]"))?.focus({ preventScroll: !moved });
 	});
 	const node = el("div", { class: "tab-panel" }, tools, list, pages.node);
-	return { node, tools, load: () => pages.load(0), reload: pages.reload };
+	return { node, tools, load: () => pages.load(0), reload: pages.reload, turn: pages.turn };
 }
 
 /** サーバーごとの設定の欄。load で今の値を読む。 */
@@ -770,7 +879,6 @@ function guildSettings(path) {
 	const body = el("div", { class: "tab-panel fields" });
 	const save = async (item, value) => {
 		toast((await api(`${path}/settings`, { item, value })).message);
-		await load();
 	};
 	async function load() {
 		const own = await api(`${path}/settings`);
@@ -781,20 +889,44 @@ function guildSettings(path) {
 					if (input.reportValidity()) await save(item, Number(input.value));
 				})));
 		};
-		const lang = el("select", { "aria-label": "表示言語", onchange: () => save("lang", lang.value).catch(report) },
+		let savedLang = own.lang;
+		const lang = el("select", { "aria-label": "表示言語", onchange: async () => {
+			const chosen = lang.value;
+			try {
+				await save("lang", chosen);
+				savedLang = chosen;
+			} catch (error) {
+				lang.value = savedLang;
+				report(error);
+			}
+		} },
 			el("option", { value: "ja" }, "日本語"), el("option", { value: "en" }, "English"));
-		lang.value = own.lang;
+		lang.value = savedLang;
 		const admin = el("input", { inputMode: "numeric", pattern: "[0-9]{17,20}", placeholder: "ユーザー ID", "aria-label": "Bot 管理者にするユーザーの ID", required: true });
+		const admins = el("ul", { class: "list" });
+		const showAdmins = (users) => {
+			const held = admins.contains(document.activeElement);
+			admins.replaceChildren(...users.map((user) => el("li", {}, el("span", { class: "grow" }, user.name ?? user.id),
+				button("外す", () => changeAdmin("admin_remove", user.id), { "aria-label": `${user.name ?? user.id} を Bot 管理者から外す` }))));
+			if (held) admin.focus({ preventScroll: true });
+		};
+		// ほかの欄の保存していない入力を消さないよう、管理者の一覧だけを読み直す
+		const changeAdmin = async (item, user) => {
+			await save(item, user);
+			showAdmins((await api(`${path}/settings`)).admins);
+		};
+		showAdmins(own.admins);
 		body.replaceChildren(
 			number("キューの最大曲数", "queue_limit", own.queue_limit, 1, own.queue_limit_max, "曲"),
 			number("プレイリストから追加する曲数", "playlist_limit", own.playlist_limit, 1, own.playlist_limit_max, "曲"),
 			number("自動退出までの秒数 (0 で退出しない)", "alone_timeout_secs", own.alone_timeout_secs, 0, own.alone_timeout_max_secs, "秒"),
 			el("div", { class: "field" }, el("p", { class: "name" }, "表示言語"), el("div", { class: "control" }, lang)),
 			el("div", { class: "field" }, el("p", { class: "name" }, "Bot 管理者"), el("div", { class: "stack" },
-				el("ul", { class: "list" }, own.admins.map((user) => el("li", {}, el("span", { class: "grow" }, user.name ?? user.id),
-					button("外す", () => save("admin_remove", user.id), { "aria-label": `${user.name ?? user.id} を Bot 管理者から外す` })))),
+				admins,
 				el("div", { class: "control" }, admin, button("追加", async () => {
-					if (admin.reportValidity()) await save("admin_add", admin.value.trim());
+					if (!admin.reportValidity()) return;
+					await changeAdmin("admin_add", admin.value.trim());
+					admin.value = "";
 				})))));
 	}
 	return { node: body, load };
@@ -804,9 +936,12 @@ function guildSettings(path) {
 
 let config = null;
 const configDirty = () => Boolean(config && Object.keys(config.changes).length);
+/** 保存していない変更があるときに、確認の窓へ足す注意。無ければ null。 */
+const unsavedNote = () => (configDirty() ? el("p", { class: "error" }, "保存していない設定の変更は消えます。") : null);
 
 async function openConfig() {
 	const view = $("view");
+	const turn = state.opened;
 	view.append(el("p", { class: "muted" }, "読み込んでいます"));
 	const warn = (event) => { if (configDirty()) event.preventDefault(); };
 	window.addEventListener("beforeunload", warn);
@@ -818,7 +953,7 @@ async function openConfig() {
 	};
 	try {
 		const data = await api("/api/config");
-		if (state.view !== "config") return;
+		if (turn !== state.opened) return;
 		renderConfig(data);
 		const place = document.getElementById(location.hash.slice(1));
 		if (place) {
@@ -826,6 +961,8 @@ async function openConfig() {
 			place.scrollIntoView();
 		}
 	} catch (error) {
+		// 読んでいる間にほかの画面へ移ったら、そちらを書き換えない
+		if (turn !== state.opened) return;
 		view.replaceChildren(el("p", { class: "error" }, error.message));
 	}
 }
@@ -850,18 +987,23 @@ function configToc(basic, advanced) {
 }
 
 function renderConfig(data) {
-	config = { hash: data.hash, changes: {}, fields: new Map() };
+	const form = { hash: data.hash, changes: {}, fields: new Map() };
+	config = form;
 	const count = el("span");
-	const review = button("確認へ", () => reviewChanges(), { class: "primary" });
-	const undo = button("変更を取り消す", () => renderConfig(data));
+	const review = button("確認へ", () => reviewChanges(form), { class: "primary" });
+	const undo = button("変更を取り消す", () => {
+		renderConfig(data);
+		// 押したボタンは作り直しで無くなるため、キーボードの位置を目次へ移す
+		document.querySelector(".toc a")?.focus({ preventScroll: true });
+	});
 	const bar = el("div", { class: "savebar", hidden: true }, count, el("div", { class: "row" }, undo, review));
-	config.refresh = () => {
-		const size = Object.keys(config.changes).length;
+	form.refresh = () => {
+		const size = Object.keys(form.changes).length;
 		bar.hidden = !size;
 		count.textContent = `${size} 項目を変更しています`;
 	};
 	const panel = (section) => {
-		const fields = section.items.map((item) => configField(item));
+		const fields = section.items.map((item) => configField(form, item));
 		const props = { class: "panel", id: `config/${section.name}` };
 		return [section.advanced
 			? el("details", props, el("summary", {}, section.label), ...fields)
@@ -869,7 +1011,7 @@ function renderConfig(data) {
 	};
 	const basic = data.sections.filter((section) => !section.advanced).map(panel);
 	const advanced = data.sections.filter((section) => section.advanced).map(panel);
-	const past = configHistory();
+	const past = configHistory(form);
 	const toTop = el("button", {
 		type: "button", id: "to-top", hidden: true,
 		onclick: () => {
@@ -889,7 +1031,8 @@ function renderConfig(data) {
 	showToTop();
 }
 
-function configField(item) {
+/** 設定の 1 項目の欄。変えた値は form.changes に入る。 */
+function configField(form, item) {
 	const { key, kind, value } = item;
 	const id = `config-${key}`;
 	const error = el("p", { class: "error", role: "alert" });
@@ -919,12 +1062,12 @@ function configField(item) {
 	input.addEventListener("input", () => {
 		const now = read();
 		error.textContent = input.validity.valid ? "" : input.validationMessage;
-		if (now === value) delete config.changes[key];
-		else config.changes[key] = now;
+		if (now === value) delete form.changes[key];
+		else form.changes[key] = now;
 		node.classList.toggle("changed", now !== value);
-		config.refresh();
+		form.refresh();
 	});
-	config.fields.set(key, { input, error });
+	form.fields.set(key, { input, error });
 	return node;
 }
 
@@ -936,9 +1079,9 @@ function changeTable(changes) {
 			el("td", {}, shown(change.before)), el("td", {}, shown(change.after)))))));
 }
 
-/** 誤りのある項目を示す。 */
-function showConfigError(error) {
-	const field = config?.fields.get(error.key);
+/** 誤りのある項目を示す。どの項目か分からなければ、そのまま投げる。 */
+function showConfigError(form, error) {
+	const field = form.fields.get(error.key);
 	if (!field) throw error;
 	field.error.textContent = error.message;
 	field.input.closest("details")?.setAttribute("open", "");
@@ -950,12 +1093,20 @@ function showConfigError(error) {
 async function afterSave(answer) {
 	config = null;
 	if (answer === "restart") {
-		await restartNow();
-		return;
+		try {
+			await restartNow();
+			return;
+		} catch (error) {
+			if (error.status === 401) return;
+			toast(`保存は済みました。再起動できませんでした: ${error.message}`, true);
+		}
+	} else {
+		toast("保存しました。再起動すると反映されます");
 	}
-	toast("保存しました。再起動すると反映されます");
-	openView("config");
-	await openConfig();
+	if (state.view === "config") {
+		openView("config");
+		await openConfig();
+	}
 	await poll();
 }
 
@@ -965,11 +1116,11 @@ function saveActions() {
 	return actions;
 }
 
-async function reviewChanges() {
-	const { hash, changes, fields } = config;
+async function reviewChanges(form) {
+	const { hash, changes, fields } = form;
 	for (const [key, { input }] of fields) {
 		if (key in changes && !input.validity.valid) {
-			showConfigError(new ApiFailure(422, input.validationMessage, key));
+			showConfigError(form, new ApiFailure(422, input.validationMessage, key));
 			return;
 		}
 	}
@@ -980,16 +1131,18 @@ async function reviewChanges() {
 			toast("変わる値がありません");
 			return;
 		}
+		// 読んでいる間に画面を離れたら出さない
+		if (config !== form) return;
 		const answer = await ask({ title: "この内容で保存しますか?", body: changeTable(preview.changes), actions: saveActions() });
 		if (!answer) return;
 		await api("/api/config/save", { hash, changes });
 		await afterSave(answer);
 	} catch (error) {
-		showConfigError(error);
+		showConfigError(form, error);
 	}
 }
 
-function configHistory() {
+function configHistory(form) {
 	const list = el("ul", { class: "list" });
 	async function load() {
 		const { items } = await api("/api/config/history");
@@ -997,14 +1150,15 @@ function configHistory() {
 			el("span", { class: "grow" }, item.at, item.failed ? el("span", { class: "error" }, " 起動できなかった設定") : null),
 			button("この内容へ戻す", async () => {
 				const { changes } = await api("/api/config/history/preview", { name: item.name });
+				if (config !== form) return;
 				const usable = changes.some((change) => change.applied);
 				const answer = await ask({
 					title: `${item.at} の内容へ戻しますか?`,
-					body: changes.length ? changeTable(changes) : el("p", {}, "今の設定と同じです。"),
+					body: [changes.length ? changeTable(changes) : el("p", {}, "今の設定と同じです。"), usable ? unsavedNote() : null],
 					actions: usable ? saveActions() : [],
 				});
 				if (!answer) return;
-				await api("/api/config/history/restore", { name: item.name, hash: config.hash });
+				await api("/api/config/history/restore", { name: item.name, hash: form.hash });
 				await afterSave(answer);
 			}))));
 		if (!items.length) list.append(el("li", { class: "muted" }, "履歴はありません"));
@@ -1153,10 +1307,13 @@ async function openStatus() {
 		if (moved && items.length) records.scrollIntoView();
 	});
 	let typing = 0;
-	word.addEventListener("input", () => {
+	const search = (event) => {
 		clearTimeout(typing);
-		typing = setTimeout(() => pages.load(0).catch(report), SEARCH_WAIT_MS);
-	});
+		// 変換の途中の文字では探さない。確定は compositionend で届く
+		if (!event.isComposing) typing = setTimeout(() => pages.load(0).catch(report), SEARCH_WAIT_MS);
+	};
+	word.addEventListener("input", search);
+	word.addEventListener("compositionend", search);
 	state.leaveView = () => clearTimeout(typing);
 	const records = el("section", { class: "panel stack" }, el("div", { class: "row spread" }, el("h2", {}, "操作の記録"), word),
 		el("p", { class: "muted" }, "日時、接続元、操作、サーバーの名前、結果から探します。空白で区切ると、すべてを含む記録に絞ります。"),

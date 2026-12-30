@@ -31,7 +31,13 @@ use super::WebState;
 const COOKIE_SECS: u32 = 7 * 24 * 60 * 60;
 
 const INDEX: &str = include_str!("../assets/index.html");
-const SCRIPT: &str = include_str!("../assets/app.js");
+/// 画面のスクリプト。先頭に版を入れ、開いたままの画面が Bot の版の違いに気付けるようにする
+const SCRIPT: &str = concat!(
+	"\"use strict\";\nconst PAGE_VERSION = \"",
+	env!("CARGO_PKG_VERSION"),
+	"\";\n",
+	include_str!("../assets/app.js"),
+);
 const STYLE: &str = include_str!("../assets/app.css");
 const ICON: &str = include_str!("../../../assets/icon/watapachi-icon.svg");
 
