@@ -168,7 +168,7 @@ body[data-view="logs"] #view { flex: 1; min-height: 0; width: 100%; padding-bott
 body[data-view="logs"] #view > .panel { display: flex; flex-direction: column; min-height: 0; }
 .log-box { position: relative; flex: 1; min-height: 200px; }
 .jump { position: absolute; left: 50%; bottom: .9rem; transform: translateX(-50%); border-radius: 999px; border-color: var(--accent); color: var(--accent); box-shadow: 0 4px 16px rgb(0 0 0 / .25); }
-/* 位置の保持は app.js で行うため、ブラウザの自動の補正は切る (二重にずれるのを防ぐ) */
+/* 位置の保持はスクリプトで行うため、ブラウザの自動の補正は切る (二重にずれるのを防ぐ) */
 .log { overflow-anchor: none; background: var(--soft); border-radius: 8px; padding: .75rem; margin: 0; height: 100%; overflow: auto; font: .8rem/1.5 Consolas, "Cascadia Mono", monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 .log .warn { color: var(--warn); }
 .log .bad { color: var(--bad); }
