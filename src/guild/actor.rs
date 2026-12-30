@@ -9,6 +9,7 @@
 //! - `playback_state` は曲の切替時に書き、再生位置は `persist.rs` が定期的に保存する
 //! - 曲が変わるたびに世代 (`generation`) を増やし、古い解決結果を捨てる
 //! - `?p` 以外の操作コマンドと自動退出は `commands.rs` (この下のモジュール) が処理する
+//! - 管理画面からの操作と状態の読み取りは `operate.rs` (この下のモジュール) が処理する
 //! - 解決と再生の失敗、音声接続の監視と回復は `supervise.rs` (この下のモジュール) が処理する
 //! - 再生位置の保存、起動時の復元、終了は `persist.rs` (この下のモジュール) が処理する
 //! - 起動した処理 (問い合わせ、接続、解決、先読み) の管理は `tasks.rs` (この下のモジュール) が行う
@@ -27,7 +28,9 @@ use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, Id, JoinSet};
 use tokio::time::Instant;
 
-use super::message::{CommandContext, GuildMessage, LookupKind, QueryResult, TickKind, VoiceLink};
+use super::message::{
+	CommandContext, GuildMessage, LateResult, LookupKind, QueryResult, TickKind, VoiceLink,
+};
 use super::notices::{
 	counted, denial_notice, keys, lookup_failure_key, plain, spawn_notice_task, titled,
 	titled_code, with_args, QueuedNotice,
@@ -58,6 +61,9 @@ use tasks::TaskKind;
 // 操作コマンドの処理。アクターの非公開の状態を直接扱うため、別ファイルにした子のモジュールとして持つ
 #[path = "commands.rs"]
 mod commands;
+// 管理画面からの操作と状態の読み取り。同じ理由で子のモジュールとして持つ
+#[path = "operate.rs"]
+pub(super) mod operate;
 // 失敗時の手順と接続の回復。同じ理由で子のモジュールとして持つ
 #[path = "supervise.rs"]
 mod supervise;
@@ -127,6 +133,8 @@ pub(crate) fn spawn(
 		startup: None,
 		linger: None,
 		first_audio_from: None,
+		web_connect: false,
+		last_result: None,
 	};
 	tokio::spawn(actor.run());
 	tx
@@ -225,6 +233,11 @@ struct GuildActor {
 	/// セッションを始めた時刻。最初の曲の再生を頼んでから、その曲の開始 (`TrackStarted`) を受けるまでの間だけ持つ
 	/// (最初の音までの時間をログに出す計測)。
 	first_audio_from: Option<Instant>,
+	/// 今の接続が、管理画面からの参加か再参加によるものか。接続の結果が出るまでの間だけ立てる。
+	/// 結果を `last_result` に残し、参加の失敗でキューを消さないために使う
+	web_connect: bool,
+	/// 管理画面から受け付けた、時間のかかる操作の最後の結果
+	last_result: Option<LateResult>,
 }
 
 /// セッションを始めてから最初の曲の再生を頼むまでの時間の記録 (ログに出す計測)。
@@ -270,10 +283,12 @@ impl GuildActor {
 					let Some(message) = message else {
 						break;
 					};
+					// 画面を開いたままにしても、待機の終了を延ばさない
+					let activity = !matches!(message, GuildMessage::Snapshot { .. });
 					if self.handle(message).await == Flow::Stop {
 						return;
 					}
-					self.refresh_idle(true);
+					self.refresh_idle(activity);
 				}
 				() = wait_deadline(slow) => self.on_slow(),
 				() = wait_deadline(alone) => self.on_alone_timeout().await,
@@ -347,6 +362,11 @@ impl GuildActor {
 				tracing::info!(guild = self.guild.get(), "音声の接続が自動で回復しました");
 			}
 			GuildMessage::Audio(AudioEvent::Moved { channel }) => self.on_moved(channel).await,
+			GuildMessage::Snapshot { reply } => {
+				// 画面が待つのをやめていれば捨てる
+				let _ = reply.send(self.snapshot());
+			}
+			GuildMessage::Operate { operation, reply } => self.on_operate(operation, reply).await,
 			GuildMessage::SettingsChanged => self.on_settings_changed().await,
 			GuildMessage::Tick(TickKind::Health) => self.check_health().await,
 			GuildMessage::Tick(TickKind::Position) => self.on_save_due().await,
@@ -1149,6 +1169,9 @@ impl GuildActor {
 				if rejoining {
 					self.on_rejoined().await;
 				} else {
+					if std::mem::take(&mut self.web_connect) {
+						self.record_late(true, plain(operate::web_keys::JOINED));
+					}
 					self.state = PlayerState::Preparing;
 					match self.pending_restore.take() {
 						Some(saved) => self.start_restored(saved).await,
@@ -1168,6 +1191,13 @@ impl GuildActor {
 						AudioError::Denied(denial) => denial_notice(denial, channels.voice),
 						_ => plain(keys::CONNECT_FAILED),
 					};
+					if std::mem::take(&mut self.web_connect) {
+						self.record_late(false, notice.clone());
+						self.notify_outcome(channels.text, notice);
+						// 画面からの参加は残したキューを流すためのものなので、失敗してもキューを消さない
+						self.leave().await;
+						return;
+					}
 					self.notify_outcome(channels.text, notice);
 				}
 				// 削除の失敗は leave_and_clear がログに残す。接続の失敗はすでに通知した
@@ -2368,6 +2398,7 @@ impl GuildActor {
 		self.startup = None;
 		self.linger = None;
 		self.first_audio_from = None;
+		self.web_connect = false;
 		self.abort_session_tasks();
 	}
 

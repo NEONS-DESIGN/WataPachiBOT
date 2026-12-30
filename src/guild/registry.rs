@@ -364,6 +364,7 @@ impl RegistryInner {
 	/// - 閉じる前に届いていたメッセージは、終了処理中でなければ新しいアクターへ引き継ぐ
 	/// - 閉じた後に送られたメッセージは、送信側が `try_send` の中で作り直したアクターへ送る
 	///   (表のロックを持って閉じるため、引き継ぎより先に届くことはない)
+	/// - 管理画面の状態の読み取り (`Snapshot`) は引き継がずに捨てる
 	/// - 引き継げずに捨てるメッセージ (終了処理中、新しいアクターのメールボックスが満杯) が成功した接続なら、
 	///   切断を別タスクで行う (Bot をボイスチャンネルに残さない)
 	///
@@ -389,7 +390,10 @@ impl RegistryInner {
 		rx.close();
 		let mut left = Vec::new();
 		while let Ok(message) = rx.try_recv() {
-			left.push(message);
+			// 状態の読み取りのためにアクターを作り直さない (読み取る側は返事が無ければ未接続とみなす)
+			if !matches!(message, GuildMessage::Snapshot { .. }) {
+				left.push(message);
+			}
 		}
 		if left.is_empty() {
 			return;

@@ -243,6 +243,26 @@ pub fn remove_range(c: &Connection, guild: GuildId, start: u32, end: u32) -> Res
 	Ok(removed as u32)
 }
 
+/// 行の ID で 1 曲を削除する。
+///
+/// # 引数
+/// - `id`: `QueueItem::id`
+///
+/// # 戻り値
+/// 消したら true。その行が無い、または別のギルドの行なら false
+///
+/// # エラー
+/// - SQLite のエラー
+///
+/// # 呼び出し例
+/// `writer.run(move |c| queue::remove_by_id(c, guild, id)).await`
+pub fn remove_by_id(c: &Connection, guild: GuildId, id: i64) -> Result<bool, DbError> {
+	let removed = c
+		.prepare_cached("DELETE FROM queue_items WHERE id = ?1 AND guild_id = ?2")?
+		.execute(params![id, guild.get() as i64])?;
+	Ok(removed > 0)
+}
+
 /// キューを空にする。
 ///
 /// # 戻り値

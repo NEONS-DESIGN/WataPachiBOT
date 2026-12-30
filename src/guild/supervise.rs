@@ -744,6 +744,9 @@ impl GuildActor {
 	pub(super) async fn on_rejoined(&mut self) {
 		tracing::info!(guild = self.guild.get(), "ボイスチャンネルに再接続しました");
 		self.state = PlayerState::Preparing;
+		if std::mem::take(&mut self.web_connect) {
+			self.record_late(true, plain(keys::REJOINED));
+		}
 		if let Some(reply) = self.sup.rejoin_reply.take() {
 			self.notify(reply, plain(keys::REJOINED));
 		}
@@ -802,8 +805,13 @@ impl GuildActor {
 			.rejoin_reply
 			.take()
 			.or(self.channels.map(|channels| channels.text));
+		// 退出で印が消えるため、先に取り出す
+		let from_web = std::mem::take(&mut self.web_connect);
 		let saved = self.leave_keeping_queue().await;
 		let notice = self.resume_notice(keys::REJOIN_FAILED, &saved);
+		if from_web {
+			self.record_late(false, notice.clone());
+		}
 		if let Some(reply) = reply {
 			self.notify(reply, notice);
 		}

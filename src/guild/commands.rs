@@ -1,6 +1,7 @@
 //! GuildActor の操作コマンドと、聞き手が居ないときの自動退出。
 //! - `actor.rs` の子のモジュール。アクターの状態を直接扱う
-//! - 応答はコマンドを送ったテキストチャンネル (`CommandContext::text_channel`) へ送る
+//! - 応答は `Reply` の宛先へ返す。コマンドなら送ったテキストチャンネル (`CommandContext::text_channel`)、
+//!   管理画面からの操作 (`operate.rs`) なら画面。どちらも同じ処理を通る
 //! - 再生が要るコマンド (?pause ?resume ?skip ?replay ?pnow) は、再生中でなければエラーを通知して何も変えない
 //! - 番号 (?pnow ?clear) は今の曲を含まないキューの 1 始まりで、`?qlist` の番号と同じ。範囲外はエラーを通知する
 //! - 準備済みの次の曲がキューの変更で次の曲でなくなったら、`kick_prefetch` がバックエンドから捨てる
@@ -17,6 +18,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use super::operate::Reply;
 use super::supervise::Trigger;
 use super::GuildActor;
 use crate::commands::{VOLUME_PERCENT_MAX, VOLUME_PERCENT_MIN};
@@ -127,17 +129,22 @@ impl GuildActor {
 			GuildCommand::PlayAttachments { attachments } => {
 				self.on_play_attachments(attachments, context).await;
 			}
-			GuildCommand::Pause => self.on_pause(reply).await,
-			GuildCommand::Resume => self.on_resume(reply).await,
+			GuildCommand::Pause => self.on_pause(Reply::Discord(reply)).await,
+			GuildCommand::Resume => self.on_resume(Reply::Discord(reply)).await,
 			GuildCommand::Replay => self.on_replay(reply).await,
-			GuildCommand::Skip => self.on_skip(reply).await,
+			GuildCommand::Skip => self.on_skip(Reply::Discord(reply)).await,
 			GuildCommand::PlayNow { index } => self.on_play_now(index, reply).await,
-			GuildCommand::Clear { range } => self.on_clear(range, reply).await,
-			GuildCommand::ToggleLoop => self.on_toggle_loop(reply).await,
-			GuildCommand::Shuffle => self.on_shuffle(reply).await,
-			GuildCommand::SetVolume { percent } => self.on_set_volume(percent, reply).await,
-			GuildCommand::Move => self.on_move(context.voice_channel, reply).await,
-			GuildCommand::Leave => self.on_leave(reply).await,
+			GuildCommand::Clear { range } => self.on_clear(range, Reply::Discord(reply)).await,
+			GuildCommand::ToggleLoop => self.on_toggle_loop(Reply::Discord(reply)).await,
+			GuildCommand::Shuffle => self.on_shuffle(Reply::Discord(reply)).await,
+			GuildCommand::SetVolume { percent } => {
+				self.on_set_volume(percent, Reply::Discord(reply)).await
+			}
+			GuildCommand::Move => {
+				self.on_move(context.voice_channel, Reply::Discord(reply))
+					.await
+			}
+			GuildCommand::Leave => self.on_leave(Reply::Discord(reply)).await,
 			GuildCommand::Rejoin => self.begin_recovery(Trigger::Manual(reply)).await,
 		}
 	}
@@ -182,15 +189,15 @@ impl GuildActor {
 	/// ```ignore
 	/// self.on_pause(reply).await;
 	/// ```
-	async fn on_pause(&mut self, reply: ChannelId) {
+	pub(super) async fn on_pause(&mut self, mut reply: Reply) {
 		match self.state {
 			PlayerState::Playing => {}
 			PlayerState::Paused => {
-				self.notify(reply, plain(keys::ALREADY_PAUSED));
+				self.respond(&mut reply, false, plain(keys::ALREADY_PAUSED));
 				return;
 			}
 			_ => {
-				self.notify(reply, plain(keys::NOTHING_PLAYING));
+				self.respond(&mut reply, false, plain(keys::NOTHING_PLAYING));
 				return;
 			}
 		}
@@ -201,12 +208,12 @@ impl GuildActor {
 					current.clock.halt(Instant::now());
 					current.pause_on_start = false;
 				}
-				self.notify(reply, plain(keys::PAUSED));
+				self.respond(&mut reply, true, plain(keys::PAUSED));
 				self.save_current_position().await;
 			}
 			Err(error) => {
 				tracing::warn!(guild = self.guild.get(), %error, "一時停止できません");
-				self.notify(reply, plain(keys::AUDIO_FAILED));
+				self.respond(&mut reply, false, plain(keys::AUDIO_FAILED));
 			}
 		}
 	}
@@ -224,15 +231,15 @@ impl GuildActor {
 	/// ```ignore
 	/// self.on_resume(reply).await;
 	/// ```
-	async fn on_resume(&mut self, reply: ChannelId) {
+	pub(super) async fn on_resume(&mut self, mut reply: Reply) {
 		match self.state {
 			PlayerState::Paused => {}
 			PlayerState::Playing => {
-				self.notify(reply, plain(keys::NOT_PAUSED));
+				self.respond(&mut reply, false, plain(keys::NOT_PAUSED));
 				return;
 			}
 			_ => {
-				self.notify(reply, plain(keys::NOTHING_PLAYING));
+				self.respond(&mut reply, false, plain(keys::NOTHING_PLAYING));
 				return;
 			}
 		}
@@ -243,12 +250,12 @@ impl GuildActor {
 					current.clock.run(Instant::now());
 					current.pause_on_start = false;
 				}
-				self.notify(reply, plain(keys::RESUMED));
+				self.respond(&mut reply, true, plain(keys::RESUMED));
 				self.save_current_position().await;
 			}
 			Err(error) => {
 				tracing::warn!(guild = self.guild.get(), %error, "再開できません");
-				self.notify(reply, plain(keys::AUDIO_FAILED));
+				self.respond(&mut reply, false, plain(keys::AUDIO_FAILED));
 			}
 		}
 	}
@@ -301,12 +308,12 @@ impl GuildActor {
 	/// ```ignore
 	/// self.on_skip(reply).await;
 	/// ```
-	async fn on_skip(&mut self, reply: ChannelId) {
+	pub(super) async fn on_skip(&mut self, mut reply: Reply) {
 		let Some(skipped) = self.current.take() else {
-			self.notify(reply, plain(keys::NOTHING_PLAYING));
+			self.respond(&mut reply, false, plain(keys::NOTHING_PLAYING));
 			return;
 		};
-		self.notify(reply, titled(keys::SKIPPED, &skipped.item.title));
+		self.respond(&mut reply, true, titled(keys::SKIPPED, &skipped.item.title));
 		self.sup.skip_streak = 0;
 		if !skipped.is_preparing() {
 			self.stop_playback().await;
@@ -344,7 +351,8 @@ impl GuildActor {
 		let chosen = match edit {
 			Ok(QueueEdit::Done(item)) => item,
 			Ok(other) => {
-				self.notify_rejected_edit(&other, reply, keys::INDEX_OUT_OF_RANGE);
+				let mut reply = Reply::Discord(reply);
+				self.notify_rejected_edit(&other, &mut reply, keys::INDEX_OUT_OF_RANGE);
 				return;
 			}
 			Err(error) => {
@@ -374,20 +382,21 @@ impl GuildActor {
 	/// ```ignore
 	/// self.on_clear(ClearRange::All, reply).await;
 	/// ```
-	async fn on_clear(&mut self, range: ClearRange, reply: ChannelId) {
+	pub(super) async fn on_clear(&mut self, range: ClearRange, mut reply: Reply) {
 		let guild = self.guild;
 		match self.write(move |c| store::clear(c, guild, range)).await {
 			Ok(QueueEdit::Done(removed)) => {
-				self.notify(
-					reply,
+				self.respond(
+					&mut reply,
+					true,
 					with_args(keys::CLEARED, [(keys::ARG_COUNT, removed.to_string())]),
 				);
 				self.kick_prefetch().await;
 			}
-			Ok(other) => self.notify_rejected_edit(&other, reply, keys::CLEAR_OUT_OF_RANGE),
+			Ok(other) => self.notify_rejected_edit(&other, &mut reply, keys::CLEAR_OUT_OF_RANGE),
 			Err(error) => {
 				tracing::error!(guild = guild.get(), %error, "キューを消せません");
-				self.notify(reply, plain(keys::SAVE_FAILED));
+				self.respond(&mut reply, false, plain(keys::SAVE_FAILED));
 			}
 		}
 	}
@@ -404,17 +413,17 @@ impl GuildActor {
 	/// ```ignore
 	/// self.on_shuffle(reply).await;
 	/// ```
-	async fn on_shuffle(&mut self, reply: ChannelId) {
+	pub(super) async fn on_shuffle(&mut self, mut reply: Reply) {
 		let guild = self.guild;
 		match self.write(move |c| store::shuffle(c, guild)).await {
 			Ok(QueueEdit::Done(_)) => {
-				self.notify(reply, plain(keys::SHUFFLED));
+				self.respond(&mut reply, true, plain(keys::SHUFFLED));
 				self.kick_prefetch().await;
 			}
-			Ok(other) => self.notify_rejected_edit(&other, reply, keys::INDEX_OUT_OF_RANGE),
+			Ok(other) => self.notify_rejected_edit(&other, &mut reply, keys::INDEX_OUT_OF_RANGE),
 			Err(error) => {
 				tracing::error!(guild = guild.get(), %error, "キューをシャッフルできません");
-				self.notify(reply, plain(keys::SAVE_FAILED));
+				self.respond(&mut reply, false, plain(keys::SAVE_FAILED));
 			}
 		}
 	}
@@ -428,18 +437,19 @@ impl GuildActor {
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// Ok(other) => self.notify_rejected_edit(&other, reply, keys::INDEX_OUT_OF_RANGE),
+	/// Ok(other) => self.notify_rejected_edit(&other, &mut reply, keys::INDEX_OUT_OF_RANGE),
 	/// ```
 	fn notify_rejected_edit<T>(
-		&self,
+		&mut self,
 		edit: &QueueEdit<T>,
-		reply: ChannelId,
+		reply: &mut Reply,
 		out_of_range_key: &'static str,
 	) {
 		match edit {
-			QueueEdit::Empty => self.notify(reply, plain(keys::QUEUE_EMPTY)),
-			QueueEdit::OutOfRange { count } => self.notify(
+			QueueEdit::Empty => self.respond(reply, false, plain(keys::QUEUE_EMPTY)),
+			QueueEdit::OutOfRange { count } => self.respond(
 				reply,
+				false,
 				with_args(out_of_range_key, [(keys::ARG_COUNT, count.to_string())]),
 			),
 			QueueEdit::Done(_) => {}
@@ -458,7 +468,7 @@ impl GuildActor {
 	/// ```ignore
 	/// self.on_toggle_loop(reply).await;
 	/// ```
-	async fn on_toggle_loop(&mut self, reply: ChannelId) {
+	pub(super) async fn on_toggle_loop(&mut self, mut reply: Reply) {
 		let enabled = !self.settings().await.loop_enabled;
 		let guild = self.guild;
 		if let Err(error) = self
@@ -466,7 +476,7 @@ impl GuildActor {
 			.await
 		{
 			tracing::error!(guild = guild.get(), %error, "ループの設定を保存できません");
-			self.notify(reply, plain(keys::SAVE_FAILED));
+			self.respond(&mut reply, false, plain(keys::SAVE_FAILED));
 			return;
 		}
 		if let Some(cached) = self.settings.as_mut() {
@@ -477,7 +487,7 @@ impl GuildActor {
 		} else {
 			keys::LOOP_OFF
 		};
-		self.notify(reply, plain(key));
+		self.respond(&mut reply, true, plain(key));
 	}
 
 	/// `?vol <1-200>`: 音量をギルドの設定に保存し、接続中なら今の音声にも反映する。
@@ -495,10 +505,11 @@ impl GuildActor {
 	/// ```ignore
 	/// self.on_set_volume(150, reply).await;
 	/// ```
-	async fn on_set_volume(&mut self, percent: u16, reply: ChannelId) {
+	pub(super) async fn on_set_volume(&mut self, percent: u16, mut reply: Reply) {
 		if !(VOLUME_PERCENT_MIN..=VOLUME_PERCENT_MAX).contains(&percent) {
-			self.notify(
-				reply,
+			self.respond(
+				&mut reply,
+				false,
 				with_args(
 					keys::VOLUME_OUT_OF_RANGE,
 					[
@@ -516,14 +527,15 @@ impl GuildActor {
 			.await
 		{
 			tracing::error!(guild = guild.get(), %error, "音量の設定を保存できません");
-			self.notify(reply, plain(keys::SAVE_FAILED));
+			self.respond(&mut reply, false, plain(keys::SAVE_FAILED));
 			return;
 		}
 		if let Some(cached) = self.settings.as_mut() {
 			cached.volume = volume;
 		}
-		self.notify(
-			reply,
+		self.respond(
+			&mut reply,
+			true,
 			with_args(keys::VOLUME, [(keys::ARG_PERCENT, percent.to_string())]),
 		);
 		if self.voice.is_some() {
@@ -552,17 +564,17 @@ impl GuildActor {
 	/// ```ignore
 	/// self.on_move(context.voice_channel, reply).await;
 	/// ```
-	async fn on_move(&mut self, target: Option<ChannelId>, reply: ChannelId) {
+	pub(super) async fn on_move(&mut self, target: Option<ChannelId>, mut reply: Reply) {
 		let Some(channels) = self.channels.filter(|_| self.voice.is_some()) else {
-			self.notify(reply, plain(keys::NOT_CONNECTED));
+			self.respond(&mut reply, false, plain(keys::NOT_CONNECTED));
 			return;
 		};
 		let Some(target) = target else {
-			self.notify(reply, plain(keys::NOT_IN_VOICE));
+			self.respond(&mut reply, false, plain(keys::NOT_IN_VOICE));
 			return;
 		};
 		if channels.voice == target {
-			self.notify(reply, plain(keys::SAME_CHANNEL));
+			self.respond(&mut reply, false, plain(keys::SAME_CHANNEL));
 			return;
 		}
 		let access_limit = self.voice_limits().access();
@@ -576,9 +588,11 @@ impl GuildActor {
 		)
 		.await
 		{
-			self.notify(reply, denial_notice(&denial, target));
+			self.respond(&mut reply, false, denial_notice(&denial, target));
 			return;
 		}
+		// 画面へは先に受け付けたことを返す (移動は参加の上限まで待つことがあるため)
+		self.accept(&mut reply);
 		// バックエンドの参加の上限 (`voice.join_timeout_secs`) より長く待つ
 		let limit = self.voice_limits().move_to();
 		if let Err(error) = self
@@ -586,13 +600,14 @@ impl GuildActor {
 			.await
 		{
 			tracing::warn!(guild = self.guild.get(), %error, "ボイスチャンネルを移動できません");
-			self.notify(reply, plain(keys::AUDIO_FAILED));
+			self.respond(&mut reply, false, plain(keys::AUDIO_FAILED));
 			return;
 		}
 		self.alone = None;
 		self.follow_channel(channels, target).await;
-		self.notify(
-			reply,
+		self.respond(
+			&mut reply,
+			true,
 			with_args(
 				keys::MOVED,
 				[(keys::ARG_CHANNEL, format!("<#{}>", target.get()))],
@@ -681,17 +696,19 @@ impl GuildActor {
 	/// ```ignore
 	/// self.on_leave(reply).await;
 	/// ```
-	async fn on_leave(&mut self, reply: ChannelId) {
+	pub(super) async fn on_leave(&mut self, mut reply: Reply) {
 		if self.state == PlayerState::Idle {
-			self.notify(reply, plain(keys::NOT_CONNECTED));
+			self.respond(&mut reply, false, plain(keys::NOT_CONNECTED));
 			return;
 		}
-		let key = match self.leave_and_clear().await {
-			Ok(()) => keys::LEFT,
-			Err(_) => keys::SAVE_FAILED,
+		let cleared = self.leave_and_clear().await.is_ok();
+		let key = if cleared {
+			keys::LEFT
+		} else {
+			keys::SAVE_FAILED
 		};
 		// 接続や準備の最中なら、同じチャンネルの準備中のメッセージをこの結果に置き換える (準備中のまま残さない)
-		self.notify_outcome(reply, plain(key));
+		self.respond_outcome(&mut reply, cleared, plain(key));
 	}
 
 	/// ボイスチャンネルの聞き手の人数の変化を受け、自動退出のタイマーを始める、または止める。

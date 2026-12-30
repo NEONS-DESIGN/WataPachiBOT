@@ -1,6 +1,7 @@
 //! GuildActor が受け取るメッセージの型。
 
 use std::fmt;
+use std::time::Duration;
 
 use tokio::sync::oneshot;
 
@@ -10,6 +11,8 @@ use crate::domain::{
 	AttachmentRef, ChannelId, PlaylistMeta, ResolveError, ResolvedStream, TrackKey, TrackMeta,
 	UserId,
 };
+use crate::guild::notifier::Notice;
+use crate::guild::state::PlayerState;
 
 /// アクターのメールボックスに届くメッセージ。
 #[derive(Debug)]
@@ -58,6 +61,103 @@ pub enum GuildMessage {
 		key: TrackKey,
 		result: Result<ResolvedStream, ResolveError>,
 	},
+	/// 管理画面の状態の読み取り。アクターの待機の時間は延ばさない。
+	Snapshot {
+		reply: oneshot::Sender<GuildSnapshot>,
+	},
+	/// 管理画面からの操作。
+	Operate {
+		operation: Operation,
+		reply: oneshot::Sender<OpResult>,
+	},
+}
+
+/// 管理画面からの操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+	Pause,
+	Resume,
+	Skip,
+	/// 音量を百分率で設定する
+	SetVolume {
+		percent: u16,
+	},
+	ToggleLoop,
+	Shuffle,
+	/// キューの曲をすべて消す (今の曲は消さない)
+	ClearQueue,
+	/// キューの 1 曲を行の ID で消す
+	RemoveTrack {
+		id: i64,
+	},
+	Rejoin,
+	Move {
+		voice: ChannelId,
+	},
+	Leave {
+		/// 今の曲とキューを残すか。false なら `?leave` と同じく消す
+		keep_queue: bool,
+	},
+	/// 未接続のときに参加し、残っているキューを流す
+	Join {
+		voice: ChannelId,
+		text: ChannelId,
+	},
+}
+
+/// 管理画面からの操作の結果の種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpOutcome {
+	/// 終わった
+	Done,
+	/// 受け付けた。終わりの結果は `GuildSnapshot::last_result` に出る
+	Accepted,
+	/// 断った、または失敗した
+	Rejected,
+}
+
+/// 管理画面からの操作の結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpResult {
+	pub outcome: OpOutcome,
+	/// 結果の内容。文面は受け取る側が作る
+	pub notice: Notice,
+}
+
+/// 受け付けた後に終わった操作の結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LateResult {
+	/// 終わった UNIX 秒
+	pub at: i64,
+	pub ok: bool,
+	pub notice: Notice,
+}
+
+/// 管理画面に出す、1 ギルドの状態の写し。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuildSnapshot {
+	pub state: PlayerState,
+	/// 接続中 (接続の途中を含む) のボイスチャンネル
+	pub voice: Option<ChannelId>,
+	/// 聞き手 (Bot 以外) の人数
+	pub listeners: u32,
+	/// キューを流し終えて、次の `?p` を待っているか
+	pub lingering: bool,
+	pub track: Option<TrackSnapshot>,
+	/// 最後に終わった、時間のかかる操作の結果
+	pub last_result: Option<LateResult>,
+}
+
+/// 今の曲の写し。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackSnapshot {
+	pub key: TrackKey,
+	pub title: String,
+	pub duration_s: Option<u32>,
+	/// 位置の見積もり
+	pub position: Duration,
+	/// 再生を始めているか。false なら準備中
+	pub started: bool,
 }
 
 /// `?p` の問い合わせの種類。失敗の通知の文言を選ぶのに使う。

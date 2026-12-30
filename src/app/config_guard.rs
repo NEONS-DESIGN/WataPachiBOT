@@ -119,9 +119,11 @@ impl ConfigHistory {
 
 	/// その時刻の写しが既にあるか。
 	fn taken(&self, stamp: &str) -> bool {
-		["", FAILED_MARK]
-			.iter()
-			.any(|mark| self.dir.join(format!("{stamp}{mark}{HISTORY_SUFFIX}")).exists())
+		["", FAILED_MARK].iter().any(|mark| {
+			self.dir
+				.join(format!("{stamp}{mark}{HISTORY_SUFFIX}"))
+				.exists()
+		})
 	}
 
 	/// 新しい順に一覧を返す。ディレクトリが無ければ空。
@@ -165,7 +167,11 @@ impl ConfigHistory {
 		let kept = self
 			.dir
 			.parent()
-			.and_then(|state| read_json::<Pending>(&state.join(PENDING_FILE)).ok().flatten())
+			.and_then(|state| {
+				read_json::<Pending>(&state.join(PENDING_FILE))
+					.ok()
+					.flatten()
+			})
 			.map(|pending| pending.backup);
 		for item in self.list().into_iter().skip(HISTORY_KEEP) {
 			if kept.as_deref() != Some(item.name.as_str()) {
