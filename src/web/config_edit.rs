@@ -310,11 +310,54 @@ impl ConfigEditor {
 	/// 書き換えた内容を保存する。
 	fn write(&self, next: &Source, applied: Vec<Change>) -> Result<Vec<Change>, EditError> {
 		if !applied.is_empty() {
-			self.guard
-				.save(&next.raw, &next.render(), self.started.as_deref())?;
+			self.guard.save(
+				&next.raw,
+				&next.render(),
+				self.started_target(next).as_deref(),
+			)?;
 			self.guard.dismiss_rollback();
 		}
 		Ok(applied)
+	}
+
+	/// 起動できなかったときの戻し先にする、起動したときの内容。
+	///
+	/// - 表示だけの項目は今の値にする。起動の後に手で狭めた接続の範囲などを、巻き戻しで広げないため
+	///
+	/// # 引数
+	/// - `now`: 保存する前に読んだ設定 (表示だけの項目は、保存で変わらない)
+	///
+	/// # 戻り値
+	/// 戻し先の内容。起動したときの内容が分からない、組み合わせが検査を通らないなら None
+	/// (今の内容がそのまま戻し先になる)
+	fn started_target(&self, now: &Source) -> Option<String> {
+		let started = self.started.as_deref()?;
+		let mut target = Source::parse(started.to_owned()).ok()?;
+		for item in ITEMS {
+			if is_editable(item, &now.doc) {
+				continue;
+			}
+			let own = value_of(&now.doc, item.key);
+			if own == value_of(&target.doc, item.key) {
+				continue;
+			}
+			match own {
+				Some(value) => {
+					let value = to_toml(item, &value).ok()?;
+					set_value(&mut target.doc, item.key, value).ok()?;
+				}
+				None => {
+					let (section, name) = split(item.key)?;
+					target
+						.doc
+						.get_mut(section)?
+						.as_table_like_mut()?
+						.remove(name);
+				}
+			}
+		}
+		check(&target.doc.to_string()).ok()?;
+		Some(target.render())
 	}
 
 	/// 変更を当て、起動時と同じ検査を通す。
@@ -404,11 +447,24 @@ fn check(text: &str) -> Result<(), EditError> {
 		})
 		.and_then(|config| config.validate());
 	checked.map_err(|error| match error {
-		ConfigError::Invalid { key, reason } => EditError::Invalid { key, reason },
+		ConfigError::Invalid { key, reason } => EditError::Invalid {
+			reason: with_labels(&reason),
+			key,
+		},
 		other => EditError::Invalid {
 			key: String::new(),
 			reason: describe_config_error(&other),
 		},
+	})
+}
+
+/// 検査の文の中の `節.項目` を、画面の名前に替える。
+fn with_labels(reason: &str) -> String {
+	// 長い名前から替える (`db.batch_size` のような名前が、別の項目の名前の先頭と重ならないように)
+	let mut items: Vec<&Item> = ITEMS.iter().collect();
+	items.sort_by_key(|item| std::cmp::Reverse(item.key.len()));
+	items.into_iter().fold(reason.to_owned(), |text, item| {
+		text.replace(item.key, &format!("「{}」", item.label))
 	})
 }
 
@@ -656,6 +712,16 @@ mod tests {
 	}
 
 	#[test]
+	fn reasons_use_the_labels_on_the_screen() {
+		let (_dir, editor) = setup(|text| text);
+		let error = save(&editor, &[("worker.worker_count", json!(1))]).unwrap_err();
+		assert!(
+			error.to_string().starts_with("「ワーカーの数」 未満"),
+			"{error}"
+		);
+	}
+
+	#[test]
 	fn read_only_and_unknown_items_are_refused() {
 		let (_dir, editor) = setup(|text| text);
 		for key in [
@@ -685,6 +751,31 @@ mod tests {
 		assert!(matches!(error, EditError::ReadOnly(_)));
 		let (_dir, editor) = setup(|text| text);
 		assert!(save(&editor, &[(COOKIES_BROWSER, json!(""))]).is_ok());
+	}
+
+	/// 起動の後に手で狭めた接続の範囲を、起動の失敗の巻き戻しで広げないこと。
+	#[test]
+	fn rollback_does_not_undo_hand_edited_read_only_items() {
+		let (_dir, editor) =
+			setup(|text| text.replace("allow = [] ", "allow = [\"192.168.0.0/16\"] "));
+		let edited = text(&editor)
+			.replace("192.168.0.0/16", "192.168.0.2/32")
+			.replace("prefix = \"?\"", "prefix = \"#\"");
+		fs::write(editor.guard().config_path(), edited).unwrap();
+		save(&editor, &[("playback.linger_secs", json!(5))]).unwrap();
+		// 保存した設定で起動できなかった
+		let rolled = editor
+			.guard()
+			.before_load(|_| Err("だめ".to_owned()))
+			.unwrap();
+		assert!(rolled.is_some());
+		let config = Config::load(editor.guard().config_path()).unwrap();
+		assert_eq!(config.web.allow, ["192.168.0.2/32"]);
+		// ほかの項目は、起動したときの値に戻る
+		assert_eq!(
+			(config.bot.prefix.as_str(), config.playback.linger_secs),
+			("?", 30)
+		);
 	}
 
 	#[test]

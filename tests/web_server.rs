@@ -750,6 +750,33 @@ async fn logs_are_read_by_date_only() {
 	assert_eq!(none.status(), StatusCode::NOT_FOUND);
 }
 
+/// 本文を送り切らない要求は時間で断り、接続の枠を返すこと。
+#[tokio::test]
+async fn slow_bodies_do_not_hold_connections() {
+	let site = Site::open().await;
+	let ca = std::fs::read(site.dir.path().join("certs").join("ca.crt")).unwrap();
+	let mut roots = rustls::RootCertStore::empty();
+	roots
+		.add(rustls::pki_types::pem::PemObject::from_pem_slice(&ca).unwrap())
+		.unwrap();
+	let tls = rustls::ClientConfig::builder()
+		.with_root_certificates(roots)
+		.with_no_client_auth();
+	let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
+	let tcp = TcpStream::connect(("127.0.0.1", site.port)).await.unwrap();
+	let name = rustls::pki_types::ServerName::from(std::net::IpAddr::from([127, 0, 0, 1]));
+	let mut stream = connector.connect(name, tcp).await.unwrap();
+	let head = format!(
+		"POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{",
+		site.port, site.base
+	);
+	stream.write_all(head.as_bytes()).await.unwrap();
+	let mut received = Vec::new();
+	let read = tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut received));
+	assert!(read.await.is_ok(), "切られないまま残っている");
+	assert!(String::from_utf8_lossy(&received).starts_with("HTTP/1.1 408"));
+}
+
 #[tokio::test]
 async fn oversized_and_malformed_bodies_are_refused() {
 	let site = Site::open().await;

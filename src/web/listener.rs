@@ -1,6 +1,7 @@
 //! 管理画面の待ち受け。
 //! - 接続元を TLS の前に確かめ、許す範囲の外なら何も返さずに切る
 //! - 同時の接続の数、TLS の開始、ヘッダーの受信、1 つの要求の処理に上限を置く
+//! - 要求の本文は、大きさと時間の上限を付けて先に読み切る (少しずつ送って接続の枠をふさがせないため)
 //! - 要求の処理は、相手が切っても最後まで行う (ログインの失敗の数と操作の記録を、切ることで逃れさせないため)。
 //!   その間も接続の数に数える
 //! - 停止の合図を受けたら新しい接続を受けず、残りは `DRAIN_LIMIT` で切る
@@ -16,7 +17,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Body;
+use axum::body::{to_bytes, Body};
 use axum::http::{Request, Response, StatusCode};
 use axum::Router;
 use hyper::body::Incoming;
@@ -38,6 +39,10 @@ const MAX_CONNECTIONS: usize = 32;
 const TLS_LIMIT: Duration = Duration::from_secs(5);
 /// 要求のヘッダーを待つ上限。何も送らない接続もこの時間で切る
 const HEADER_LIMIT: Duration = Duration::from_secs(30);
+/// 要求の本文の大きさの上限。
+const BODY_BYTES: usize = 64 * 1024;
+/// 要求の本文を待つ上限。
+const BODY_LIMIT: Duration = Duration::from_secs(10);
 /// 1 つの要求の処理の上限。
 const REQUEST_LIMIT: Duration = Duration::from_secs(15);
 /// 停止の合図の後、残りの接続を待つ上限。
@@ -144,9 +149,17 @@ async fn serve_connection(
 	};
 	let service = service_fn(move |mut request: Request<Incoming>| {
 		request.extensions_mut().insert(Peer(peer));
-		let answered = router.clone().oneshot(request.map(Body::new));
+		let router = router.clone();
 		let slot = Arc::clone(&slot);
 		async move {
+			let (parts, body) = request.into_parts();
+			let body = to_bytes(Body::new(body), BODY_BYTES);
+			let body = match tokio::time::timeout(BODY_LIMIT, body).await {
+				Ok(Ok(body)) => body,
+				Ok(Err(_)) => return Ok(empty(StatusCode::PAYLOAD_TOO_LARGE)),
+				Err(_) => return Ok(empty(StatusCode::REQUEST_TIMEOUT)),
+			};
+			let answered = router.oneshot(Request::from_parts(parts, Body::from(body)));
 			let task = tokio::spawn(async move {
 				let _slot = slot;
 				answered.await

@@ -11,7 +11,7 @@ mod status;
 use std::sync::Arc;
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
+use axum::extract::{FromRequest, Request, State};
 use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::http::StatusCode;
 use axum::middleware::from_fn_with_state;
@@ -27,8 +27,6 @@ use super::guard::{guard, session_token, COOKIE_NAME};
 use super::listener::Peer;
 use super::WebState;
 
-/// 要求の本文の大きさの上限。
-const BODY_LIMIT: usize = 64 * 1024;
 /// ログインの Cookie をブラウザに残させる時間 (秒)。サーバー側の期限 (7 日) と同じ
 const COOKIE_SECS: u32 = 7 * 24 * 60 * 60;
 
@@ -159,7 +157,6 @@ pub fn router(state: Arc<WebState>) -> Router {
 		.route("/api/status", get(status::status))
 		.route("/api/restart", post(status::restart))
 		.fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "ページがありません") })
-		.layer(DefaultBodyLimit::max(BODY_LIMIT))
 		.layer(from_fn_with_state(Arc::clone(&state), guard))
 		.with_state(state)
 }

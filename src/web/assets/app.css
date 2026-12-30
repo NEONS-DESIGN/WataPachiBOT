@@ -138,7 +138,7 @@ dialog form { display: grid; gap: 1rem; }
 dialog .actions { display: flex; flex-wrap: wrap; gap: .5rem; justify-content: flex-end; }
 dialog label { display: grid; gap: .25rem; }
 
-#toasts { position: fixed; right: 1rem; bottom: 1rem; display: grid; gap: .5rem; max-width: min(92vw, 420px); z-index: 10; }
+#toasts { position: fixed; right: 1rem; top: 1rem; display: grid; gap: .5rem; max-width: min(92vw, 420px); z-index: 10; }
 .toast { background: var(--text); color: var(--bg); border-radius: 8px; padding: .6rem 1rem; box-shadow: 0 4px 16px rgb(0 0 0 / .25); }
 .toast.bad { background: light-dark(#8c1d18, #ffb4ab); color: light-dark(#ffffff, #3b0906); }
 

@@ -230,14 +230,14 @@ impl Authenticator {
 		// 順番を待つ間に、同じアドレスの別の失敗で締め出されていれば照合しない
 		self.check_lock(peer)?;
 		let hash = self.hash.clone();
-		let matched = password.len() <= MAX_PASSWORD_BYTES
-			&& tokio::task::spawn_blocking(move || {
-				// 待つ側が居なくなっても、照合が終わるまで次の照合を始めさせない
-				let _turn = turn;
-				verify(&password, &hash)
-			})
-			.await
-			.map_err(|_| LoginError::Unavailable)?;
+		// 順番の許可は照合の処理に預け、結果と一緒に受け取る。待つ側が居なくなっても照合が終わるまで、
+		// 居れば下で失敗を数え終えるまで、次の照合を始めさせない (数える前の隙に余分に試させないため)
+		let (matched, _turn) = tokio::task::spawn_blocking(move || {
+			let matched = password.len() <= MAX_PASSWORD_BYTES && verify(&password, &hash);
+			(matched, turn)
+		})
+		.await
+		.map_err(|_| LoginError::Unavailable)?;
 		let now = Instant::now();
 		let mut state = self.lock();
 		if !matched {
@@ -415,6 +415,25 @@ mod tests {
 			auth.login(PEER, GOOD.to_owned()).await,
 			Err(LoginError::Locked { .. })
 		));
+	}
+
+	/// 同時に送られても、締め出しまでに照合するのは決まった回数だけであること。
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn parallel_attempts_cannot_exceed_the_limit() {
+		let auth = Arc::new(auth());
+		let attempts: Vec<_> = (0..20)
+			.map(|_| {
+				let auth = Arc::clone(&auth);
+				tokio::spawn(async move { auth.login(PEER, "wrong".to_owned()).await })
+			})
+			.collect();
+		let mut tried = 0;
+		for attempt in attempts {
+			if attempt.await.unwrap() == Err(LoginError::WrongPassword) {
+				tried += 1;
+			}
+		}
+		assert_eq!(tried, FAILURES_BEFORE_LOCK);
 	}
 
 	#[tokio::test(start_paused = true)]
