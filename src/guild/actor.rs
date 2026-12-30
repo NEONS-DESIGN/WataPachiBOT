@@ -29,7 +29,7 @@ use tokio::task::{AbortHandle, Id, JoinSet};
 use tokio::time::Instant;
 
 use super::message::{
-	CommandContext, GuildMessage, LateResult, LookupKind, QueryResult, TickKind, VoiceLink,
+	CommandContext, GuildMessage, LateResult, LookupKind, QueryResult, VoiceLink,
 };
 use super::notices::{
 	counted, denial_notice, keys, lookup_failure_key, plain, spawn_notice_task, titled,
@@ -132,6 +132,7 @@ pub(crate) fn spawn(
 		connect_cancel: Arc::new(AtomicBool::new(false)),
 		startup: None,
 		linger: None,
+		preparing_in: None,
 		first_audio_from: None,
 		web_connect: false,
 		last_result: None,
@@ -230,6 +231,9 @@ struct GuildActor {
 	/// キューを流し終えた後に接続したまま待ち、退出する時刻 (`playback.linger_secs`)。待っている間だけ持つ。
 	/// - 待つ間の状態は Preparing で、今の曲は無い。`?p` で待ちを終えて同じ接続のまま次の曲へ進む
 	linger: Option<Instant>,
+	/// 準備中のメッセージを出したまま、結果の通知で置き換えていないテキストチャンネル。
+	/// 何も再生せずにキューが空になったとき、準備中のまま残さないために使う
+	preparing_in: Option<ChannelId>,
 	/// セッションを始めた時刻。最初の曲の再生を頼んでから、その曲の開始 (`TrackStarted`) を受けるまでの間だけ持つ
 	/// (最初の音までの時間をログに出す計測)。
 	first_audio_from: Option<Instant>,
@@ -309,7 +313,6 @@ impl GuildActor {
 	/// メッセージを種類ごとの処理へ振り分ける。
 	///
 	/// - コマンドは `on_command` (`commands.rs`) へ渡す
-	/// - 未対応のメッセージは debug ログに出して無視する
 	///
 	/// # 引数
 	/// - `message`: 届いたメッセージ
@@ -368,19 +371,10 @@ impl GuildActor {
 			}
 			GuildMessage::Operate { operation, reply } => self.on_operate(operation, reply).await,
 			GuildMessage::SettingsChanged => self.on_settings_changed().await,
-			GuildMessage::Tick(TickKind::Health) => self.check_health().await,
-			GuildMessage::Tick(TickKind::Position) => self.on_save_due().await,
 			GuildMessage::Restore(request) => self.on_restore(request).await,
 			GuildMessage::Shutdown { done } => {
 				self.on_shutdown(done).await;
 				return Flow::Stop;
-			}
-			other => {
-				tracing::debug!(
-					guild = self.guild.get(),
-					?other,
-					"未対応のメッセージを無視します"
-				);
 			}
 		}
 		Flow::Continue
@@ -439,7 +433,7 @@ impl GuildActor {
 	/// ```ignore
 	/// let Some(voice) = self.invoker_voice(&context) else { return; };
 	/// ```
-	fn invoker_voice(&self, context: &CommandContext) -> Option<ChannelId> {
+	fn invoker_voice(&mut self, context: &CommandContext) -> Option<ChannelId> {
 		if context.voice_channel.is_none() {
 			self.notify(context.text_channel, plain(keys::NOT_IN_VOICE));
 		}
@@ -449,7 +443,8 @@ impl GuildActor {
 	/// Idle なら、準備中を通知して再生のセッションを始める (`begin_session`)。
 	///
 	/// - キューを流し終えて待っている (`linger`) なら、待ちを終える。実行者が同じボイスチャンネルに居れば
-	///   接続をそのまま使い (`resume_from_linger`)、別のチャンネルなら知らせずに退出してから新しいセッションを始める
+	///   接続をそのまま使い (`resume_from_linger`)、別のチャンネルなら知らせずに新しいセッションを始める
+	///   (前の接続の切断は、新しい接続のタスクが先に行う)
 	/// - それ以外 (接続中・準備中・再生中など) は何もしない
 	///
 	/// # 引数
@@ -473,10 +468,14 @@ impl GuildActor {
 				guild = self.guild.get(),
 				"待ちの間に別のボイスチャンネルから ?p されたため、退出して入り直します"
 			);
-			self.leave().await;
+			// 切断は接続のタスクが先に行う (問い合わせを切断の分だけ遅らせないため)
+			let previous = self.voice.take();
+			self.reset_to_idle();
+			self.begin_session(SessionChannels { voice, text }, previous);
+			return;
 		}
 		if self.state == PlayerState::Idle {
-			self.begin_session(SessionChannels { voice, text });
+			self.begin_session(SessionChannels { voice, text }, None);
 		}
 	}
 
@@ -700,14 +699,19 @@ impl GuildActor {
 	///
 	/// # 引数
 	/// - `channels`: 接続するボイスチャンネルと、通知先のテキストチャンネル
+	/// - `previous`: 接続の前に切断するセッション。無ければ None
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// self.begin_session(SessionChannels { voice, text });
+	/// self.begin_session(SessionChannels { voice, text }, None);
 	/// ```
-	fn begin_session(&mut self, channels: SessionChannels) {
+	fn begin_session(
+		&mut self,
+		channels: SessionChannels,
+		previous: Option<Box<dyn VoiceSession>>,
+	) {
 		self.notify(channels.text, plain(keys::PREPARING));
-		self.open_session(channels);
+		self.open_session(channels, previous);
 	}
 
 	/// セッションを始め、接続を別タスクで始める。通知はしない (`?p` と復元の共通の部分)。
@@ -716,12 +720,13 @@ impl GuildActor {
 	///
 	/// # 引数
 	/// - `channels`: 接続するボイスチャンネルと、通知先のテキストチャンネル
+	/// - `previous`: 接続の前に切断するセッション。無ければ None
 	///
 	/// # 呼び出し例
 	/// ```ignore
-	/// self.open_session(SessionChannels { voice, text });
+	/// self.open_session(SessionChannels { voice, text }, None);
 	/// ```
-	fn open_session(&mut self, channels: SessionChannels) {
+	fn open_session(&mut self, channels: SessionChannels, previous: Option<Box<dyn VoiceSession>>) {
 		self.state = PlayerState::Connecting;
 		self.channels = Some(channels);
 		// Idle の間のコマンド (?loop、?vol) で読んだ設定を持ち越さず、セッションの始めに読み直す
@@ -733,7 +738,7 @@ impl GuildActor {
 			connected: None,
 		});
 		self.session += 1;
-		self.spawn_connect(channels.voice, None);
+		self.spawn_connect(channels.voice, previous);
 	}
 
 	/// ボイスチャンネルへの接続を別タスクで始める。結果は今のセッションの番号を添えた `Connected` で届く。
@@ -752,7 +757,7 @@ impl GuildActor {
 	///
 	/// # 引数
 	/// - `channel`: 接続するボイスチャンネル
-	/// - `previous`: 接続の前に切断するセッション (回復の再接続)。無ければ None
+	/// - `previous`: 接続の前に切断するセッション (回復の再接続、待ちの間の別のチャンネルからの `?p`)。無ければ None
 	///
 	/// # 呼び出し例
 	/// ```ignore
@@ -980,9 +985,9 @@ impl GuildActor {
 	/// - プレイリストは追加数と断った数を通知する。1 曲ならすぐ再生しない場合だけ追加を通知する。
 	///   復元の接続を待つ間 (`pending_restore`) は、保存されていた曲を先に再生するため、すぐ再生しない扱いにする
 	/// - 動画 URL の解決結果は先読みの状態へ預け、再生時に解決し直さない
-	/// - 接続を待つ間 (音声セッションが無い間) にすぐ再生する曲 (検索、プレイリストの 1 曲目) は、
-	///   接続の完了を待たずに解決を始める (`spawn_early_resolve`)。解決済みの曲 (動画 URL) は、
-	///   最初のチャンクを先に取り始める (`AudioBackend::warm_up`)
+	/// - 接続を待つ間 (音声セッションが無い間) は、接続の後に最初に再生する曲 (残っていたキューの先頭、
+	///   無ければ足した曲) の解決を、接続の完了を待たずに始める (`spawn_early_resolve`)。
+	///   すぐ再生する解決済みの曲 (動画 URL) は、最初のチャンクを先に取り始める (`AudioBackend::warm_up`)
 	/// - 動画 URL がライブ配信なら、キューに入れずに `error.live_unsupported` を通知する
 	/// - 添付は添付の順に入れる。1 つなら動画 URL と同じく知らせ、2 つ以上ならプレイリストと同じく知らせる
 	///   (名前は最初の添付の題名、URL は元のメッセージへのリンク)。最初の添付の解決結果は先読みの状態へ預ける
@@ -1056,11 +1061,15 @@ impl GuildActor {
 		};
 		let limit = self.settings().await.queue_limit;
 		let guild = self.guild;
-		let (appended, played_row) = match self
+		let store::Enqueued {
+			appended,
+			played_row,
+			first,
+		} = match self
 			.write(move |c| store::enqueue(c, guild, &items, limit))
 			.await
 		{
-			Ok(result) => (result.appended, result.played_row),
+			Ok(result) => result,
 			Err(error) => {
 				tracing::error!(guild = guild.get(), %error, "キューに追加できません");
 				self.notify_lookup(context.text_channel, plain(keys::LOOKUP_FAILED));
@@ -1072,7 +1081,6 @@ impl GuildActor {
 		// 次のセッションの最初に先頭へ戻って先に鳴るため、足した曲はすぐには再生しない
 		// (待機数は、その曲が今の曲になった後のキューの曲数のため数えない)
 		let leftover = self.current.is_none() && played_row;
-		let stashed = stash.is_some();
 		// 復元の接続を待つ間は、接続の後に保存されていた曲を先に再生するため、すぐには再生しない
 		let starts_now =
 			self.current.is_none() && before == 0 && !leftover && self.pending_restore.is_none();
@@ -1083,10 +1091,12 @@ impl GuildActor {
 			}
 			self.prefetch.stash(stream);
 		}
-		// 接続を待つ間は、すぐ再生する曲の解決を先に始める (接続の後の最初の音を早める)
-		let resolve_early = starts_now && appended.added > 0 && !stashed && self.voice.is_none();
-		if let Some(item) = first_item.as_ref().filter(|_| resolve_early) {
-			self.spawn_early_resolve(item.key.clone());
+		// 接続を待つ間は、接続の後に最初に再生する曲の解決を先に始める (最初の音を早める)。
+		// 前から残っていた曲があれば、足した曲でなくその曲になる
+		let resolve_early =
+			self.current.is_none() && self.pending_restore.is_none() && self.voice.is_none();
+		if let Some(key) = first.filter(|_| resolve_early) {
+			self.spawn_early_resolve(key);
 		}
 		let notice = if appended.added == 0 {
 			let notice = with_args(keys::QUEUE_FULL, [(keys::ARG_LIMIT, limit.to_string())]);
@@ -1469,6 +1479,8 @@ impl GuildActor {
 	/// - 待たずに退出したら、退出の後にセッションのテキストチャンネルへ `play.completed` を送る。待つときは待ち始めに送る。
 	///   ただし `completed` が false のとき、またはこのセッションで 1 曲も今の曲にしていないときは送らない
 	///   (例: 最初の `?p` の問い合わせの失敗、ライブ配信を断ったとき。失敗の通知はすでに出ている)
+	/// - 1 曲も今の曲にしていないのに準備中のメッセージが残っていれば (接続を待つ間に `?clear` されたなど)、
+	///   `error.queue_empty` で置き換える
 	///
 	/// # 引数
 	/// - `completed`: キューを読み切って空になったら true。取り出しが DB のエラーで失敗したら false
@@ -1482,6 +1494,13 @@ impl GuildActor {
 		if self.pending_lookups > 0 {
 			self.state = PlayerState::Preparing;
 			return;
+		}
+		// 接続や準備を待つ間にキューが空になり、何も再生しなかった。準備中のメッセージを残さない
+		if let Some(channel) = self
+			.preparing_in
+			.filter(|_| completed && !self.played_in_session)
+		{
+			self.notify_outcome(channel, plain(keys::QUEUE_EMPTY));
 		}
 		// 退出で消えるので、先に控える
 		let channels = self.channels;
@@ -2054,7 +2073,7 @@ impl GuildActor {
 	/// 接続を待つ間に、すぐ再生する曲の解決を別タスクで始める (先行の解決)。結果は `Prefetched` で届く。
 	///
 	/// - 優先度は `Priority::Interactive` (利用者が最初の音を待っているため)
-	/// - 同じ曲の先行の解決の最中、または解決済みなら始めない (`Prefetcher::begin_early`)
+	/// - 同じ曲の先行の解決の最中、解決済み、失敗した後なら始めない (`Prefetcher::begin_early`)
 	/// - 結果は今のセッションの番号で照合する。退出やセッションの終わりの後の結果は捨てる
 	///
 	/// # 引数
@@ -2397,6 +2416,7 @@ impl GuildActor {
 		self.pending_restore = None;
 		self.startup = None;
 		self.linger = None;
+		self.preparing_in = None;
 		self.first_audio_from = None;
 		self.web_connect = false;
 		self.abort_session_tasks();
@@ -2550,7 +2570,7 @@ impl GuildActor {
 	/// ```ignore
 	/// self.notify(channel, plain(keys::SLOW));
 	/// ```
-	fn notify(&self, channel: ChannelId, notice: Notice) {
+	fn notify(&mut self, channel: ChannelId, notice: Notice) {
 		self.send_notice(channel, notice, false);
 	}
 
@@ -2567,7 +2587,7 @@ impl GuildActor {
 	/// ```ignore
 	/// self.notify_outcome(channels.text, notice);
 	/// ```
-	pub(super) fn notify_outcome(&self, channel: ChannelId, notice: Notice) {
+	pub(super) fn notify_outcome(&mut self, channel: ChannelId, notice: Notice) {
 		self.send_notice(channel, notice, true);
 	}
 
@@ -2584,7 +2604,7 @@ impl GuildActor {
 	/// ```ignore
 	/// self.notify_lookup(context.text_channel, plain(keys::LOOKUP_FAILED));
 	/// ```
-	fn notify_lookup(&self, channel: ChannelId, notice: Notice) {
+	fn notify_lookup(&mut self, channel: ChannelId, notice: Notice) {
 		self.send_notice(channel, notice, self.current.is_none());
 	}
 
@@ -2615,6 +2635,8 @@ impl GuildActor {
 
 	/// 通知を通知のタスクへ渡す。`notify` と `notify_outcome` の本体。
 	///
+	/// - 準備中のメッセージを出した、または置き換えたことを `preparing_in` に記録する
+	///
 	/// # 引数
 	/// - `channel`: 送り先のテキストチャンネル
 	/// - `notice`: 通知
@@ -2624,7 +2646,12 @@ impl GuildActor {
 	/// ```ignore
 	/// self.send_notice(channel, notice, false);
 	/// ```
-	fn send_notice(&self, channel: ChannelId, notice: Notice, replaces_preparing: bool) {
+	fn send_notice(&mut self, channel: ChannelId, notice: Notice, replaces_preparing: bool) {
+		if matches!(notice.key, keys::PREPARING | keys::SLOW) {
+			self.preparing_in = Some(channel);
+		} else if replaces_preparing && self.preparing_in == Some(channel) {
+			self.preparing_in = None;
+		}
 		let queued = QueuedNotice {
 			channel,
 			notice,

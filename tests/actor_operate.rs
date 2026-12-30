@@ -17,10 +17,11 @@ use fake_audio::{AudioCall, AudioOp};
 use tokio::sync::oneshot;
 use watapachi_bot::audio::access::{AccessVerdict, Denial};
 use watapachi_bot::audio::backend::AudioError;
+use watapachi_bot::db::playback::{self, PlaybackState};
 use watapachi_bot::db::queue::{self, NewQueueItem};
 use watapachi_bot::domain::{ChannelId, TrackKey, UserId};
 use watapachi_bot::guild::message::{
-	GuildMessage, GuildSnapshot, OpOutcome, OpResult, Operation, RestoreRequest,
+	GuildCommand, GuildMessage, GuildSnapshot, OpOutcome, OpResult, Operation, RestoreRequest,
 };
 use watapachi_bot::guild::state::PlayerState;
 
@@ -115,8 +116,8 @@ async fn snapshot_reports_track_and_state() {
 	assert_eq!(shot.voice, Some(voice()));
 	let track = shot.track.expect("今の曲");
 	assert_eq!(
-		(track.key, track.duration_s, track.started),
-		(a, Some(10), true)
+		(track.title, track.duration_s, track.started),
+		(title(&a), Some(10), true)
 	);
 	// 位置を音声に問い合わせない
 	assert!(!env.audio.calls().contains(&AudioCall::Position));
@@ -385,4 +386,116 @@ async fn leaving_during_restore_keeps_the_saved_track() {
 	env.barrier().await;
 	assert_eq!(env.queue_ids(), vec![a, b]);
 	assert!(env.playback().is_empty());
+}
+
+/// 流し終えた後の待ちの間に再参加しても、入り直して結果を残すこと。
+#[tokio::test]
+async fn rejoin_during_linger_reports_late_result() {
+	let env = Env::with_config(|config| config.playback.linger_secs = 30);
+	let a = vid('a');
+	start(&env, &[&a]).await;
+	end_track(&env, &a).await;
+	wait_snapshot(&env, "待ち", |shot| shot.lingering).await;
+
+	env.audio.hold_connect();
+	assert_eq!(
+		operate(&env, Operation::Rejoin).await.outcome,
+		OpOutcome::Accepted
+	);
+	env.listeners(0);
+	env.barrier().await;
+	env.audio.release_connect();
+	let shot = wait_snapshot(&env, "再参加の結果", |shot| {
+		shot.last_result.is_some()
+	})
+	.await;
+	assert_eq!(shot.last_result.unwrap().notice.key, "control.rejoined");
+	assert_eq!(shot.state, PlayerState::Preparing);
+}
+
+/// 残ったキューから参加するとき、接続を待つ間に先頭の曲の解決を始めること。
+#[tokio::test]
+async fn join_resolves_the_queue_head_while_connecting() {
+	let env = Env::new();
+	let (a, b) = (vid('a'), vid('b'));
+	fill_queue(&env, &[&a, &b]).await;
+	env.audio.hold_connect();
+	assert_eq!(operate(&env, join()).await.outcome, OpOutcome::Accepted);
+	wait_until("接続を待つ間の解決", || {
+		env.resolver.resolve_count(&a) == 1
+	})
+	.await;
+	assert!(plays(&env.audio).is_empty());
+	env.audio.release_connect();
+	wait_until("再生の開始", || started(&env.audio, &a)).await;
+	assert_eq!(env.resolver.resolve_count(&a), 1, "解決を重ねない");
+}
+
+/// 残ったキューがあるときの `?p` は、接続を待つ間に、足した曲でなく先頭の曲の解決を始めること。
+#[tokio::test]
+async fn play_with_leftover_queue_resolves_the_head_while_connecting() {
+	let env = Env::new();
+	let (a, b) = (vid('a'), vid('b'));
+	fill_queue(&env, &[&a]).await;
+	env.set_videos(&[&b]);
+	env.audio.hold_connect();
+	env.play(&watch_url(&b));
+	wait_until("接続を待つ間の先頭の解決", || {
+		env.resolver.resolve_count(&a) == 1
+	})
+	.await;
+	env.audio.release_connect();
+	wait_until("先頭の曲の再生", || started(&env.audio, &a)).await;
+	assert_eq!(env.resolver.resolve_count(&a), 1, "解決を重ねない");
+}
+
+/// キューへ戻せず再生状態にだけ残った曲があれば、キューの先頭でなくその曲の解決を始めること。
+#[tokio::test]
+async fn join_resolves_the_leftover_track_first() {
+	let env = Env::new();
+	let (a, b) = (vid('a'), vid('b'));
+	fill_queue(&env, &[&a, &b]).await;
+	// a を再生状態へ移す (キューへ戻す書き込みに失敗した後の形)
+	env.write(|c| {
+		let head = queue::pop_front(c, guild())?.expect("先頭の曲");
+		playback::upsert(
+			c,
+			&PlaybackState {
+				guild_id: guild(),
+				voice_channel_id: voice(),
+				text_channel_id: text(),
+				item: head.item,
+				position_ms: 0,
+				paused: false,
+			},
+		)
+	})
+	.await;
+	env.audio.hold_connect();
+	assert_eq!(operate(&env, join()).await.outcome, OpOutcome::Accepted);
+	wait_until("接続を待つ間の解決", || {
+		env.resolver.resolve_count(&a) == 1
+	})
+	.await;
+	assert_eq!(env.resolver.resolve_count(&b), 0);
+	env.audio.release_connect();
+	wait_until("再生の開始", || started(&env.audio, &a)).await;
+}
+
+/// 消えた行の番号が次の曲に付いて、古い表示からの削除で別の曲を消さないこと。
+#[tokio::test]
+async fn remove_track_does_not_hit_a_later_track() {
+	let env = Env::new();
+	let (a, b, c) = (vid('a'), vid('b'), vid('c'));
+	start(&env, &[&a, &b, &c]).await;
+	let shown = queue::list(&env.conn(), guild(), 1, 1).unwrap()[0].id;
+	// 最後に足した c を今の曲にし、a が先頭へ戻る
+	env.send(GuildCommand::PlayNow { index: 2 });
+	wait_until("曲の入れ替え", || {
+		env.queue_ids() == vec![a.clone(), b.clone()]
+	})
+	.await;
+	let gone = operate(&env, Operation::RemoveTrack { id: shown }).await;
+	assert_eq!(gone.notice.key, "web.track_gone");
+	assert_eq!(env.queue_ids(), vec![a, b]);
 }

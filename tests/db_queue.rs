@@ -282,3 +282,43 @@ fn playback_state_round_trips() {
 	assert_eq!(playback::load_all(&c).unwrap().len(), 1);
 	assert_eq!(playback::load(&c, guild(1)).unwrap(), None);
 }
+
+/// 消した行の番号を、後から足した行に付けないこと (画面が古い番号で別の曲を指さないように)。
+#[test]
+fn removed_row_ids_are_not_reused() {
+	let c = conn();
+	let mut seen = std::collections::HashSet::new();
+	let mut check = |c: &Connection| {
+		for row in queue::list(c, guild(1), 0, 100).unwrap() {
+			assert!(seen.insert(row.id), "番号を使い回した: {}", row.id);
+		}
+		queue::clear(c, guild(1)).unwrap();
+	};
+	queue::append(&c, guild(1), &items(0..3), 100).unwrap();
+	check(&c);
+	queue::append(&c, guild(1), &items(3..5), 100).unwrap();
+	check(&c);
+	queue::push_front(&c, guild(1), &item(5)).unwrap();
+	check(&c);
+}
+
+/// 番号の付け方を変える前に書かれた行 (小さい番号) と、時計より先の番号の行があっても、足せて使い回さないこと。
+#[test]
+fn row_ids_follow_existing_rows() {
+	let c = conn();
+	let ahead = i64::MAX / 2;
+	for (id, position) in [(1, 1), (ahead, 2)] {
+		c.execute(
+			"INSERT INTO queue_items (id, guild_id, position, video_id, title, requester_id, added_at)
+			 VALUES (?1, 1, ?2, 'vid', 'title', 7, 0)",
+			[id, position],
+		)
+		.unwrap();
+	}
+	queue::append(&c, guild(1), &[item(1)], 100).unwrap();
+	let last = queue::list(&c, guild(1), 2, 1).unwrap()[0].id;
+	assert!(last > ahead);
+	queue::clear(&c, guild(1)).unwrap();
+	queue::append(&c, guild(1), &[item(2)], 100).unwrap();
+	assert!(queue::list(&c, guild(1), 0, 1).unwrap()[0].id > last);
+}

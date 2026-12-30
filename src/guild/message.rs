@@ -34,8 +34,6 @@ pub enum GuildMessage {
 	VoiceMembersChanged { listeners: u32 },
 	/// ギルドの設定が `?setting` で書き換えられた。アクターはキャッシュした設定を捨て、次に使うときに読み直す。
 	SettingsChanged,
-	/// 定期処理の合図。
-	Tick(TickKind),
 	/// 起動時の再生状態の復元。
 	Restore(RestoreRequest),
 	/// 終了の要求。処理を終えたら `done` へ送る。
@@ -139,8 +137,6 @@ pub struct GuildSnapshot {
 	pub state: PlayerState,
 	/// 接続中 (接続の途中を含む) のボイスチャンネル
 	pub voice: Option<ChannelId>,
-	/// 聞き手 (Bot 以外) の人数
-	pub listeners: u32,
 	/// キューを流し終えて、次の `?p` を待っているか
 	pub lingering: bool,
 	pub track: Option<TrackSnapshot>,
@@ -151,7 +147,6 @@ pub struct GuildSnapshot {
 /// 今の曲の写し。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackSnapshot {
-	pub key: TrackKey,
 	pub title: String,
 	pub duration_s: Option<u32>,
 	/// 位置の見積もり
@@ -237,17 +232,6 @@ pub enum GuildCommand {
 	Move,
 	Rejoin,
 	Leave,
-}
-
-/// 定期処理の種類。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TickKind {
-	/// 再生位置の保存。
-	Position,
-	/// 音声接続の健全性の確認。
-	Health,
-	/// 一人きりのときの自動退出の判定。
-	AloneTimeout,
 }
 
 /// `?clear [開始] [終了]` の範囲。番号は 1 始まりで、終了を含む。

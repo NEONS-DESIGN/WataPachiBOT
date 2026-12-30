@@ -471,11 +471,8 @@ impl GuildActor {
 	/// ```
 	pub(super) async fn current_position(&mut self) -> Option<Duration> {
 		let current = self.current.as_ref()?;
-		if current.is_preparing() {
-			return Some(current.start_at);
-		}
-		let estimate = current.clock.position(Instant::now());
-		if self.sup.broken {
+		let estimate = current.estimated_position(Instant::now());
+		if current.is_preparing() || self.sup.broken {
 			return Some(estimate);
 		}
 		match self.call_voice(|voice| voice.position()).await {
@@ -502,12 +499,7 @@ impl GuildActor {
 	/// ```
 	pub(super) async fn on_disconnected(&mut self, reason: DisconnectKind) {
 		match reason {
-			DisconnectKind::Lost => {
-				// キューを流し終えて待っている間は、入り直さずに知らせずに退出する
-				if !self.leave_if_lingering().await {
-					self.begin_recovery(Trigger::Auto(CAUSE_LOST)).await;
-				}
-			}
+			DisconnectKind::Lost => self.begin_recovery(Trigger::Auto(CAUSE_LOST)).await,
 			DisconnectKind::Kicked => {
 				let Some(channels) = self
 					.channels
@@ -612,6 +604,7 @@ impl GuildActor {
 	///
 	/// - 回復中なら何もしない (`?rejoin` には回復中を通知する)。再接続を二重に始めない
 	/// - 接続していなければ何もしない (`?rejoin` には未接続を通知する)
+	/// - キューを流し終えて待っている間の自動の回復は、入り直さずに知らせずに退出する。`?rejoin` は待ちをやめて入り直す
 	/// - 自動の回復は回数の制限を受け、超えたら一時停止して `?rejoin` を案内する
 	/// - Recovering に入り、今の位置を保存し、切断と同じボイスチャンネルへの接続を 1 つの別タスクで順に行う
 	///   (アクターは切断を待たない)。接続の結果は `Connected` で届き、`on_rejoined` か `on_rejoin_failed` へ進む
@@ -649,6 +642,9 @@ impl GuildActor {
 			return;
 		};
 		if let Trigger::Auto(cause) = trigger {
+			if self.leave_if_lingering().await {
+				return;
+			}
 			if !self.sup.limiter.try_acquire(Instant::now()) {
 				self.suspend_for_rejoin(channels.text, cause).await;
 				return;
@@ -656,6 +652,11 @@ impl GuildActor {
 			tracing::warn!(guild = self.guild.get(), cause, "音声の接続を回復します");
 		} else {
 			tracing::info!(guild = self.guild.get(), "?rejoin で音声の接続を回復します");
+			// 切断で届く聞き手 0 人の知らせや待ちの時刻で、入り直す途中に退出しないようにする。
+			// 待ちは再接続の後に始め直す (再生の終了は重ねて知らせない)
+			if self.linger.take().is_some() {
+				self.played_in_session = false;
+			}
 		}
 		let position = self.current_position().await;
 		let paused = self.persisted_paused();

@@ -15,7 +15,7 @@ use super::GuildActor;
 use crate::audio::backend::AudioError;
 use crate::domain::{ResolveError, TrackKey};
 use crate::guild::message::{CommandContext, GuildMessage, LookupKind, VoiceLink};
-use crate::guild::voice_call::with_timeout;
+use crate::guild::voice_call::disconnect_within;
 
 /// 起動した処理の種類。処理が panic したとき、代わりに失敗のメッセージを作るために持つ。
 /// - `session` は処理を起動したときのセッションの番号
@@ -162,9 +162,7 @@ impl GuildActor {
 				..
 			} = message
 			{
-				if let Err(error) = with_timeout(disconnect_limit, voice.disconnect()).await {
-					tracing::warn!(guild = guild.get(), %error, "捨てた接続を切断できません");
-				}
+				disconnect_within(guild, disconnect_limit, voice).await;
 			}
 		});
 		self.task_kinds.insert(handle.id(), (kind, handle));

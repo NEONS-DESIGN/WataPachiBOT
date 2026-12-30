@@ -4,6 +4,8 @@
 //! - `position` は並びだけを表す。連番でなくてよく、先頭への追加で負になる
 //! - 呼び出し: `writer.run(move |c| queue::append(c, guild, &items, limit)).await`
 
+use std::sync::atomic::{AtomicI64, Ordering};
+
 use rand::seq::SliceRandom;
 use rand::Rng;
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -58,7 +60,42 @@ fn row_to_item(row: &Row<'_>) -> rusqlite::Result<QueueItem> {
 	})
 }
 
-/// 1 行を挿入する。
+/// 最後に付けた行の番号。
+static LAST_ROW_ID: AtomicI64 = AtomicI64::new(0);
+/// 追加した時刻 (UNIX 秒) から行の番号の下限を作るときに掛ける数。
+const ROW_IDS_PER_SECOND: i64 = 1000;
+
+/// 新しい行の番号を決める。
+///
+/// - 消えた行の番号を付け直さない。SQLite に任せると、最大の番号の行が消えた後に同じ番号が次の行に付き、
+///   画面が古い番号で別の曲を指しうるため
+/// - 今までに付けた番号、表にある番号、時刻から作る下限のどれよりも大きい値にする
+///   (時刻の下限は、起動し直した後に前の番号と重ならないようにするため)
+///
+/// # 引数
+/// - `c`: 接続
+/// - `now`: 追加する時刻 (UNIX 秒)
+///
+/// # 戻り値
+/// 新しい行の番号
+///
+/// # エラー
+/// - SQLite のエラー
+///
+/// # 呼び出し例
+/// ```ignore
+/// let id = next_row_id(c, now_secs())?;
+/// ```
+fn next_row_id(c: &Connection, now: i64) -> Result<i64, DbError> {
+	let largest: i64 = c
+		.prepare_cached("SELECT COALESCE(MAX(id), 0) FROM queue_items")?
+		.query_row([], |row| row.get(0))?;
+	let floor = largest.max(now.saturating_mul(ROW_IDS_PER_SECOND));
+	LAST_ROW_ID.fetch_max(floor, Ordering::SeqCst);
+	Ok(LAST_ROW_ID.fetch_add(1, Ordering::SeqCst) + 1)
+}
+
+/// 1 行を挿入する。番号は `next_row_id` で決める。
 fn insert(
 	c: &Connection,
 	guild: GuildId,
@@ -67,10 +104,11 @@ fn insert(
 	now: i64,
 ) -> Result<(), DbError> {
 	c.prepare_cached(
-		"INSERT INTO queue_items (guild_id, position, video_id, title, duration_s, requester_id, added_at)
-		 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+		"INSERT INTO queue_items (id, guild_id, position, video_id, title, duration_s, requester_id, added_at)
+		 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
 	)?
 	.execute(params![
+		next_row_id(c, now)?,
 		guild.get() as i64,
 		position,
 		item.key.0,
