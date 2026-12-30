@@ -74,9 +74,25 @@ version = "0.6"
 default-features = false
 features = ["driver", "gateway", "twilight", "rustls", "tungstenite"]
 
+# 既定の機能のうち ape と id3v1 (末尾にあるタグの読み手) だけを外す。登録されていると、形式の判別の前に
+# 曲の末尾を読みに行き、再生の開始が末尾の取得の分だけ遅れ、先取りした最初のチャンクも使われなくなる
 [dependencies.symphonia]
 version = "0.6"
-features = ["aac", "isomp4", "mp3"]
+default-features = false
+features = [
+	"aac",
+	"adpcm",
+	"flac",
+	"id3v2",
+	"isomp4",
+	"mkv",
+	"mp3",
+	"ogg",
+	"opt-simd",
+	"pcm",
+	"vorbis",
+	"wav",
+]
 
 [dev-dependencies]
 axum = "0.8"

@@ -6,6 +6,8 @@
 mod http_client;
 #[path = "support/range_server.rs"]
 mod range_server;
+#[path = "support/wav.rs"]
+mod wav;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -16,7 +18,8 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use songbird::input::{AsyncAdapterStream, AsyncMediaSource, Compose};
+use songbird::input::codecs::{get_codec_registry, get_probe};
+use songbird::input::{AsyncAdapterStream, AsyncMediaSource, Compose, Input, LiveInput};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, ReadBuf};
 use watapachi_bot::audio::chunked::{
 	retry_delay, ChunkConfig, ChunkError, ChunkedRequest, ChunkedStream, InFlight, UrlRefresher,
@@ -1857,6 +1860,71 @@ async fn forbidden_first_chunk_refreshes_and_retries() {
 	assert_eq!(requests[0].range, Some((0, 249)));
 	assert_eq!(requests[1].path, "/b");
 	assert_eq!(requests[1].range, Some((0, 249)));
+}
+
+/// 預けた最初のチャンクの取得が一時的に失敗していても、再試行の間隔を置かずにすぐ取ること。
+#[tokio::test]
+async fn failed_first_chunk_is_fetched_again_at_once() {
+	let bytes = data(2500);
+	let server = RangeServer::start(bytes.clone()).await;
+	server.fail_status(500, 1);
+	let client = http_client::new_client();
+	let stream = resolved(server.url("/a"), 2500, None);
+	let first = FirstChunk::spawn(&client, &stream, &first_chunk_config()).unwrap();
+	assert!(wait_until(Duration::from_secs(3), || server.ranges() == vec![(0, 249)]).await);
+	let mut input = ChunkedRequest::new(
+		client,
+		stream,
+		FakeRefresher::new(None),
+		first_chunk_config(),
+	)
+	.with_first_chunk(Some(first))
+	.into_stream();
+	let began = Instant::now();
+	let mut out = vec![0u8; 10];
+	input.read_exact(&mut out).await.unwrap();
+	assert_eq!(out, bytes[..10]);
+	assert!(
+		began.elapsed() < retry_delay(0),
+		"再試行の間隔を置いた: {:?}",
+		began.elapsed()
+	);
+}
+
+/// 形式の判別が曲の末尾を取りに行かず、預けた最初のチャンクだけで最初のパケットを読めること。
+///
+/// - 末尾にあるタグを探す読み手が登録されていると、判別の前に末尾のチャンクを取り、開始が 1 往復分遅れる
+#[tokio::test]
+async fn opening_a_track_does_not_fetch_its_end() {
+	const CHUNK: u64 = 32 * 1024;
+	let bytes = wav::sine_wav(3.0);
+	let size = bytes.len() as u64;
+	assert!(size > CHUNK * 10);
+	let server = RangeServer::start(bytes).await;
+	let client = http_client::new_client();
+	let stream = resolved(server.url("/a"), size, None);
+	let first = FirstChunk::spawn(&client, &stream, &config(CHUNK)).unwrap();
+	let input: Input = ChunkedRequest::new(client, stream, FakeRefresher::new(None), config(CHUNK))
+		.with_first_chunk(Some(first))
+		.into();
+	let playable = input
+		.make_playable_async(get_codec_registry(), get_probe())
+		.await
+		.unwrap();
+	let Input::Live(LiveInput::Parsed(mut parsed), _) = playable else {
+		panic!("解析済みの入力にならなかった");
+	};
+	let packet = tokio::task::spawn_blocking(move || parsed.format_reader.next_packet())
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(packet.is_some());
+	let ranges = server.ranges();
+	assert_eq!(count_range(&server, (0, CHUNK - 1)), 1, "{ranges:?}");
+	assert!(
+		ranges.iter().all(|(start, _)| *start < CHUNK * 3),
+		"離れた位置を取った: {ranges:?}"
+	);
 }
 
 /// 預かりは曲と URL の両方が合うときだけ、1 回だけ返すこと。

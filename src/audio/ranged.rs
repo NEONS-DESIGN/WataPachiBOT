@@ -1155,7 +1155,10 @@ impl<B: RangeBackend> RangeCore<B> {
 			biased;
 			() = self.cancel.cancelled() => Err(ChunkError::Cancelled),
 			result = async {
-				sleep(delay).await;
+				// 0 の sleep もタイマーの次の刻みまで戻らないため、待ちが無いときは呼ばない
+				if !delay.is_zero() {
+					sleep(delay).await;
+				}
 				self.fetch_with_retry(start, end, prefetch).await
 			} => result,
 		}

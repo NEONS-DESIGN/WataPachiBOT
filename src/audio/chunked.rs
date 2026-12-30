@@ -325,7 +325,7 @@ impl ChunkedBackend {
 	///
 	/// - 使うのは開始が 0 で、終わりが預けた範囲と同じ取得だけ。合わなければ捨てる (取得も止まる)
 	/// - 1 回だけ使う (取り出した後は持たない)。結果が失敗なら、その失敗をこの試行の失敗として返す
-	///   (403 なら取り直し、一時的な失敗なら再試行の手順に乗る)
+	///   (403 なら取り直しの手順に乗る。一時的な失敗は `fetch_once` がすぐに取り直す)
 	/// - 取得のタスクが結果を残さずに終わっていたら None (通常の取得に任せる)
 	///
 	/// # 引数
@@ -520,12 +520,18 @@ impl RangeBackend for ChunkedBackend {
 
 	/// 範囲を 1 回だけ要求する (`fetch_range`)。預けた最初のチャンクが範囲に合えば、要求せずにその結果を使う。
 	///
+	/// - 預けた取得が一時的に失敗していれば、その場で要求する
+	///
 	/// # 例
 	/// `let data = backend.fetch_once(&(0, 1024)).await?;`
 	async fn fetch_once(&self, target: &Self::Target) -> Result<Bytes, ChunkError> {
 		let (start, end) = *target;
-		if let Some(result) = self.take_first_chunk(start, end).await {
-			return result;
+		match self.take_first_chunk(start, end).await {
+			// 先に終わっていた取得の一時的な失敗。間隔を置かずに取る (429 は続けて要求しない)
+			Some(Err(error))
+				if error.is_transient() && !matches!(error, ChunkError::Status(429)) => {}
+			Some(result) => return result,
+			None => {}
 		}
 		self.fetch_range(start, end).await
 	}
