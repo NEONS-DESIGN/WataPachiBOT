@@ -4,8 +4,8 @@
 //!   Scheduler
 //! - 復元は Dispatcher が `Ready` の後に行う。ここでは呼ばない
 //! - 管理画面 (`[web]`) は Discord への接続の後に始め、終了では最初に止める
-//! - 終了: 受付の停止と Scheduler への停止の合図 → アクター → DB → ワーカー → Scheduler の終わりを待つ →
-//!   Shard。全体で `shutdown.timeout_secs` を上限とし、各段は残りの時間で打ち切って次の段へ進む。
+//! - 終了: 受付の停止 → 管理画面 → Scheduler への停止の合図 → アクター → DB → ワーカー →
+//!   Scheduler の終わりを待つ → Shard。全体で `shutdown.timeout_secs` を上限とし、各段は残りの時間で打ち切って次の段へ進む。
 //!   アクターの段は `DB_STAGE_RESERVE` を残して打ち切る
 //!   (終了時の位置の保存は DbWriter に積むだけのため、DB の段で書き出せないと失われる)
 //! - Scheduler は入れ替えの途中なら、ワーカーの段 (プールの終了) で入れ替えが `Stopped` で終わるまで戻らない。
@@ -13,6 +13,7 @@
 //! - Ctrl+C、コンソールの窓を閉じる操作 (`CTRL_CLOSE_EVENT`)、サービスの停止 (`RunMode::Service`)、
 //!   外からの停止の命令 (`watapachi-bot stop`)、Shard の再接続しない終わり (`ShardExit::Fatal`) で終了する。
 //!   最後のものはエラーとして返す
+//! - 管理画面からの再起動の途中に停止の命令が届いたら、起動し直さずに終わる
 //! - サービスでは Ctrl+C と窓を閉じる操作を待たず、停止の合図と停止の命令だけを待つ
 //! - 停止の命令の受け口を作れなくても起動は続ける (命令が使えないだけ)
 //! - 窓を閉じたときは Windows が約 5 秒で強制終了するため、全体の期限を `CONSOLE_CLOSE_BUDGET` に縮める
@@ -123,6 +124,9 @@ const MEDIA_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// - 既定の 16 では全サーバーの通話が 1 本に載り、1 サーバーの停滞が他のサーバーの音と操作まで止める
 /// - 1 にしてサーバーごとにスレッドを分ける。同時再生は数件なので、スレッドが増える負担は小さい
 const MIXERS_PER_THREAD: std::num::NonZeroUsize = std::num::NonZeroUsize::MIN;
+
+/// 前の設定へ戻した日時をログに出すときの書式。
+const ROLLBACK_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 
 /// 終了の段の名前 (ログ用)。
 const STAGE_WEB: &str = "管理画面の終了";
@@ -316,7 +320,12 @@ async fn start_and_run(
 	apply_priorities(&config);
 
 	if let Some(rollback) = guard.rollback() {
-		tracing::warn!(reason = %rollback.reason, "画面から保存した設定を、前の設定へ戻しています");
+		// 利用者が画面で知らせを閉じるまで起動のたびに出るため、いつ戻したかを添える
+		tracing::warn!(
+			rolled_back_at = %rolled_back_at(rollback.at, jiff::tz::TimeZone::system()),
+			reason = %rollback.reason,
+			"画面から保存した設定を、前の設定へ戻しています"
+		);
 	}
 	let result = run_logged(
 		token,
@@ -365,6 +374,28 @@ fn restore_config_if_needed(guard: &ConfigGuard) {
 		Ok(Some(rollback)) => eprintln!("設定を前の内容へ戻しました: {}", rollback.reason),
 		Err(error) => eprintln!("設定の保存の記録を扱えません (このまま起動します): {error}"),
 	}
+}
+
+/// 前の設定へ戻した日時を、ログに出す文字列にする。
+///
+/// # 引数
+/// - `unix_secs`: 戻した UNIX 秒
+/// - `zone`: 表示に使う時間帯
+///
+/// # 戻り値
+/// `YYYY-MM-DD HH:MM:SS`。範囲の外の値なら UNIX 秒のまま
+///
+/// # 例
+/// `let at = rolled_back_at(rollback.at, jiff::tz::TimeZone::system());`
+fn rolled_back_at(unix_secs: i64, zone: jiff::tz::TimeZone) -> String {
+	jiff::Timestamp::from_second(unix_secs).map_or_else(
+		|_| unix_secs.to_string(),
+		|at| {
+			jiff::ZonedDateTime::new(at, zone)
+				.strftime(ROLLBACK_TIME_FORMAT)
+				.to_string()
+		},
+	)
 }
 
 /// ログの初期化の後の起動と、終了までの待ち。
@@ -511,11 +542,39 @@ async fn run_logged(
 	};
 	shutdown(running, deadline).await;
 
+	let stop_requested = stop_request
+		.as_ref()
+		.is_some_and(StopListener::was_requested);
+	run_end(reason, stop_requested)
+}
+
+/// 終了のきっかけから、実行の結果を決める。
+///
+/// - 再起動の終了処理の間に停止の命令が届いていたら、起動し直さずに終わる
+///   (命令を送った側は、Bot が止まったままになるものとして次へ進むため)
+///
+/// # 引数
+/// - `reason`: 終了のきっかけ
+/// - `stop_requested`: 停止の命令が届いているか
+///
+/// # 戻り値
+/// 止めるように頼まれて終えたら `RunEnd::Stopped`、起動し直すなら `RunEnd::Restart`
+///
+/// # エラー
+/// Shard の受信ループが先に終わったとき
+///
+/// # 例
+/// `run_end(StopReason::Restart, false)?;`
+fn run_end(reason: StopReason, stop_requested: bool) -> anyhow::Result<RunEnd> {
 	match reason {
 		StopReason::Signal
 		| StopReason::ConsoleClosed
 		| StopReason::ServiceStop
 		| StopReason::Requested => Ok(RunEnd::Stopped),
+		StopReason::Restart if stop_requested => {
+			tracing::info!("再起動の途中に停止の命令を受けたため、起動し直さずに終わります");
+			Ok(RunEnd::Stopped)
+		}
 		StopReason::Restart => Ok(RunEnd::Restart),
 		StopReason::ShardEnded(Ok(ShardExit::Fatal { close_code })) => {
 			tracing::error!(?close_code, "Gateway の接続が再接続しない形で終わりました");
@@ -1028,8 +1087,8 @@ fn watch_console_end<S: ConsoleEndSignal>(
 
 /// 終了の各段を、全体で `shutdown.timeout_secs` の期限の中で順に行う。
 ///
-/// - 順序: 受付の停止と Scheduler への停止の合図 → 全アクターの `Shutdown` → DB を空にして閉じる →
-///   ワーカーの終了 → Scheduler の終わりを待つ → Shard を閉じる (合図を送り、受信ループの終わりを待つ)
+/// - 順序: 受付の停止 → 管理画面の終了 (使っていれば。残りの接続は短い時間で切る) → Scheduler への停止の合図 →
+///   全アクターの `Shutdown` → DB を空にして閉じる → ワーカーの終了 → Scheduler の終わりを待つ → Shard を閉じる (合図を送り、受信ループの終わりを待つ)
 /// - アクターの段は `actors_deadline` の期限で打ち切り、DB の段に `DB_STAGE_RESERVE` を残す
 /// - 各段は `deadline` までの残りの時間で打ち切り、超えたら警告して次の段へ進む。
 ///   期限を過ぎた後の段も、合図を送るなどの即時の処理は行う
@@ -1294,4 +1353,50 @@ fn ensure_parent_dir(path: &Path) -> anyhow::Result<()> {
 		}
 	}
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// 再起動の途中に停止の命令が届いたら、起動し直さずに終わること。
+	#[test]
+	fn stop_request_wins_over_restart() {
+		assert_eq!(
+			run_end(StopReason::Restart, false).unwrap(),
+			RunEnd::Restart
+		);
+		assert_eq!(run_end(StopReason::Restart, true).unwrap(), RunEnd::Stopped);
+	}
+
+	/// 前の設定へ戻した日時を、指定の時間帯で出すこと。範囲の外でも落ちないこと。
+	#[test]
+	fn rollback_time_is_readable() {
+		let japan = || jiff::tz::TimeZone::fixed(jiff::tz::offset(9));
+		assert_eq!(
+			rolled_back_at(1_798_642_800, japan()),
+			"2026-12-31 00:00:00"
+		);
+		assert_eq!(rolled_back_at(i64::MAX, japan()), i64::MAX.to_string());
+	}
+
+	/// ほかのきっかけの終わり方は、停止の命令の有無で変わらないこと。
+	#[test]
+	fn other_reasons_ignore_stop_request() {
+		for stop_requested in [false, true] {
+			for reason in [
+				StopReason::Signal,
+				StopReason::ConsoleClosed,
+				StopReason::ServiceStop,
+				StopReason::Requested,
+			] {
+				assert_eq!(run_end(reason, stop_requested).unwrap(), RunEnd::Stopped);
+			}
+			let fatal = StopReason::ShardEnded(Ok(ShardExit::Fatal {
+				close_code: Some(4014),
+			}));
+			let error = run_end(fatal, stop_requested).unwrap_err();
+			assert!(error.to_string().contains("4014"), "{error}");
+		}
+	}
 }

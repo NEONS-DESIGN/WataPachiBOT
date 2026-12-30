@@ -106,4 +106,7 @@ try {
 } catch {
 	Write-Host "起動に失敗しました: $_" -ForegroundColor Red
 	exit 1
+} finally {
+	# 開いたままの端末から実行したとき、その端末で後から直に起動した Bot に引き継がせない
+	Remove-Item -LiteralPath "Env:$SupervisedEnv" -ErrorAction SilentlyContinue
 }

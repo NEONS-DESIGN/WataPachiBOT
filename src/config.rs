@@ -958,7 +958,12 @@ impl Config {
 	/// ```
 	pub fn validate(&self) -> Result<(), ConfigError> {
 		let bot = &self.bot;
-		check(!bot.prefix.is_empty(), "bot.prefix", "空にできません")?;
+		// Discord は本文の先頭の空白を落とすため、空白で始まる接頭辞には何も一致しない
+		check(
+			!bot.prefix.is_empty() && !bot.prefix.starts_with(char::is_whitespace),
+			"bot.prefix",
+			"空と、空白で始まる値にはできません",
+		)?;
 		check(
 			!bot.activity_name.trim().is_empty(),
 			"bot.activity_name",

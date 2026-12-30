@@ -15,7 +15,6 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use watapachi_bot::app::{self, AppPaths, Finished, RunEnd};
-use watapachi_bot::config::Config;
 use watapachi_bot::platform::priority;
 use watapachi_bot::platform::service::{self, InstallOptions};
 use watapachi_bot::platform::single_instance::{
@@ -73,8 +72,6 @@ const SERVICE_START_HINT: &str =
 	"登録しました。`sc start WataPachiBOT` で起動できます (次回の Windows 起動からは自動で起動します)";
 /// 解除後の案内。
 const SERVICE_UNINSTALLED: &str = "解除しました";
-/// 設定を読めないときに使う `shutdown.timeout_secs` の既定値 (秒)。
-const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 20;
 /// 解除で停止を待つ時間に、終了処理の上限へ足す余裕 (秒)。
 const UNINSTALL_WAIT_MARGIN_SECS: u64 = 10;
 /// `stop` で Bot が終わったときの表示。
@@ -340,9 +337,9 @@ fn service_command(args: &[String]) -> ExitCode {
 	}
 }
 
-/// カレントディレクトリの `shutdown.timeout_secs` を読む。読めなければ既定値。
+/// カレントディレクトリの設定から、停止を待つ側が使う終了処理の上限を求める (`service uninstall` と `stop`)。
 ///
-/// - `service uninstall` と `stop` が使う (設定が壊れていても行えるようにするため)。
+/// - 読めないときや短い値のときの扱いは `service::shutdown_timeout_secs` と同じ。
 ///   `service install` は設定を検証して、読めなければ登録しない
 ///
 /// # 戻り値
@@ -351,9 +348,7 @@ fn service_command(args: &[String]) -> ExitCode {
 /// # 例
 /// `let secs = shutdown_timeout_secs();`
 fn shutdown_timeout_secs() -> u64 {
-	Config::load(std::path::Path::new(app::CONFIG_PATH))
-		.map(|config| config.shutdown.timeout_secs)
-		.unwrap_or(DEFAULT_SHUTDOWN_TIMEOUT_SECS)
+	service::shutdown_timeout_secs(std::path::Path::new(app::CONFIG_PATH))
 }
 
 /// `service install`: カレントディレクトリを作業ディレクトリとして登録する。

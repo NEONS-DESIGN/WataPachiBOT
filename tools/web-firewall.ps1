@@ -1,6 +1,7 @@
 ﻿# 管理画面のための Windows ファイアウォールの規則を足す、または外す。
 # - 足す規則: config.toml の [web] の listen のポートへの TCP の受信を、同じサブネットからだけ許す
-# - 既にある規則は変えない。Bot の exe に範囲の広い許可が既にあれば知らせる
+# - このスクリプトが前に足した規則は、新しい規則を作れてから外す (設定を読めない、作れないときは前の規則が残る)
+# - ほかの規則は変えない。Bot の exe に範囲の広い許可が既にあれば知らせる
 #   (Windows の確認の窓で「許可」を押すと、すべての接続元からの許可が作られるため)
 # - 管理者の端末で実行する。Bot を止める必要は無い
 # 呼び出し方 (リポジトリの直下から):
@@ -22,7 +23,7 @@ $ExeRelativePath = 'bin\watapachi-bot.exe'
 function Get-WebListen {
 	<#
 	.SYNOPSIS
-	config.toml の [web] の節から listen のアドレスとポートを読む。
+	config.toml の [web] の節から listen のアドレスとポートを読む。値の引用符は " と ' のどちらでもよい。
 	.PARAMETER Path
 	config.toml のパス。
 	.OUTPUTS
@@ -35,8 +36,8 @@ function Get-WebListen {
 	foreach ($line in Get-Content -LiteralPath $Path -Encoding UTF8) {
 		if ($line -match '^\s*\[([^\]]+)\]') {
 			$inWeb = $Matches[1].Trim() -eq 'web'
-		} elseif ($inWeb -and $line -match '^\s*listen\s*=\s*"([0-9.]+):([0-9]+)"') {
-			return [pscustomobject]@{ Address = $Matches[1]; Port = [int]$Matches[2] }
+		} elseif ($inWeb -and $line -match '^\s*listen\s*=\s*(["''])([0-9.]+):([0-9]+)\1') {
+			return [pscustomobject]@{ Address = $Matches[2]; Port = [int]$Matches[3] }
 		}
 	}
 	return $null
@@ -44,8 +45,11 @@ function Get-WebListen {
 
 try {
 	$root = Split-Path -Parent $PSScriptRoot
-	Get-NetFirewallRule -DisplayName $RuleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+	$old = @(Get-NetFirewallRule -DisplayName $RuleName -ErrorAction SilentlyContinue)
 	if ($Remove) {
+		if ($old.Count) {
+			$old | Remove-NetFirewallRule
+		}
 		Write-Host "規則 $RuleName を外しました。"
 		exit 0
 	}
@@ -56,6 +60,9 @@ try {
 	}
 	New-NetFirewallRule -DisplayName $RuleName -Direction Inbound -Action Allow -Protocol TCP `
 		-LocalAddress $listen.Address -LocalPort $listen.Port -RemoteAddress $RemoteScope -Profile Any | Out-Null
+	if ($old.Count) {
+		$old | Remove-NetFirewallRule
+	}
 	Write-Host "規則 $RuleName を足しました: $($listen.Address):$($listen.Port) (同じサブネットからだけ)"
 
 	$exe = Join-Path $root $ExeRelativePath
