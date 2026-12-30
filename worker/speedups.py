@@ -3,7 +3,9 @@ yt-dlp の高速化。yt-dlp の内部 API に依存するため、どれが失�
 - apply: プロセス全体の差し替え (プレイヤーキャッシュ、Premium 判定の固定、プレイヤーの URL の補い、STS の記憶、
 	常駐 Deno の登録)。YoutubeDL の生成より前に呼ぶ
 - forget_player_url: 覚えたプレイヤーの URL を捨てる (版が原因かもしれない解決の失敗の後に呼ぶ)
-- refresh_player_url: 期限切れのまま使ったプレイヤーの URL を取り直す (応答の後と温めで、専用のスレッドから呼ぶ)
+- refresh_player_url: 期限切れのまま使ったプレイヤーの URL を取り直す (応答の後と温めで、専用のスレッドから呼ぶ)。
+	版が替わっていれば、STS と常駐 Deno の準備を済ませてから覚える
+- promote_prepared_player: 準備しておいた常駐 Deno へ切り替える (応答の後に呼ぶ)
 - current_player_url: 今の解決で使うプレイヤーの URL を返す (起動時の準備で使う)
 - stream_options: 解決用の YoutubeDL に足すオプション (Cookie があるときだけ web_music と player_skip)
 - fallback_options: 解決の失敗後に 1 回だけ使う予備設定 (extractor_args を外し、Chrome の TLS 偽装を付ける)
@@ -88,6 +90,9 @@ WARMUP_TIMEOUT_SECONDS = 3
 # 準備の間は標準入力を読まず、Rust 側は起動の ping への応答を worker.startup_timeout_secs (設定例では 60 秒) まで待つ。
 # Cookie の読み込みと接続の確立も同じ待ちに入るため、その上限より十分短くする
 RESIDENT_WARMUP_TIMEOUT_SECONDS = 10
+
+# 常駐 Deno のモジュールの名前。登録できたときだけ sys.modules にある
+RESIDENT_JSC_MODULE = "resident_jsc"
 
 # 標準エラーへ出す記録の接頭辞
 LOG_PREFIX = "[speedups]"
@@ -269,6 +274,21 @@ class PlayerUrlMemory:
 				self._due.add(key)
 				return url, True
 			return url, False
+
+	def has(self, key: tuple[str, ...]) -> bool:
+		"""
+		使ってよい URL を覚えているか (期限切れでも stale_limit まで) を返す。取り直しの印は付けない。
+
+		Args:
+			key: URL を組み立てる設定
+		Returns:
+			get が URL を返すなら True
+		Example:
+			memory.has(("", "")) -> True
+		"""
+		with self._lock:
+			entry = self._entries.get(key)
+			return entry is not None and self.clock() - entry[1] < self.stale_limit
 
 	def put(self, key: tuple[str, ...], url: str) -> None:
 		"""Args: key は URL を組み立てる設定、url は覚える URL。取り直しの印は外す"""
@@ -491,31 +511,74 @@ def player_url_refresh_due() -> bool:
 	return PLAYER_URLS.refresh_due()
 
 
-def player_url_refresh_needed(include_missing: bool = False) -> bool:
+def player_url_missing() -> bool:
 	"""
-	プレイヤーの URL を取り直すべきか (期限切れ、または覚えていない) を返す。通信しない。
+	使ってよいプレイヤーの URL を覚えていないか (次の解決が iframe_api を取ることになるか) を返す。通信しない。
+	- 期限切れでも、次の解決がそのまま使える間は False。取り直しの印も付けない
 
-	Args:
-		include_missing: True なら、覚えていないときも取り直すべきとする (温め)
 	Returns:
-		取り直すべきなら True。差し替えが無い場合は False
+		覚えていなければ True。差し替えが無い場合は False
 	Raises:
 		なし
 	Example:
-		speedups.player_url_refresh_needed(include_missing=True) -> False
+		speedups.player_url_missing() -> False
 	"""
-	if _original_extract_player_url is None:
-		return False
-	remembered, stale = PLAYER_URLS.get(IFRAME_PLAYER_KEY)
-	return stale or (remembered is None and include_missing)
+	return _original_extract_player_url is not None and not PLAYER_URLS.has(IFRAME_PLAYER_KEY)
+
+
+def _prepare_changed_player(ydl: Any, ie: Any, path: str) -> None:
+	"""
+	新しい版のプレイヤーの STS を求め、常駐 Deno に読み込ませる。refresh_player_url が、新しい URL を覚える前に呼ぶ。
+	- STS は、ディスクに覚えていなければプレイヤーの JS の取得 (通信 1 回) で求める。常駐 Deno にはその JS を渡し、取り直さない
+	- 失敗しても例外を送出しない (次の解決が求め直す)
+
+	Args:
+		ydl: 取り直しのスレッドが持つ YoutubeDL
+		ie: ydl の YouTube の extractor
+		path: _download_iframe_player_url の道筋
+	Returns:
+		なし
+	Raises:
+		なし (失敗は標準エラーへ記録する)
+	Example:
+		_prepare_changed_player(ydl, ie, "/s/player/32ecd6ef/player_ias.vflset/en_US/base.js")
+	"""
+	try:
+		player_url = _player_url_from(ie, path)
+		if not isinstance(player_url, str) or not player_url:
+			return
+		ie._extract_signature_timestamp(None, player_url, None, fatal=False)
+		# 登録できた (Deno があり、yt-dlp の内部構成が合う) ときだけ読み込まれている
+		resident_jsc = sys.modules.get(RESIDENT_JSC_MODULE)
+		if resident_jsc is not None:
+			resident_jsc.preload(ydl, player_url, RESIDENT_WARMUP_TIMEOUT_SECONDS)
+	except Exception as error:  # 準備できなくても、次の解決が求め直すだけ
+		log(f"player_prepare: {type(error).__name__}: {error}")
+
+
+def promote_prepared_player() -> None:
+	"""
+	準備しておいた常駐 Deno があれば、今のものと入れ替える。解決をしていないメインスレッドが、応答の後に呼ぶ。
+	- 新しいプレイヤーの解決が来れば自動で入れ替わる。来ない間に 2 つの Deno を動かし続けないために呼ぶ
+
+	Returns:
+		なし
+	Raises:
+		なし
+	Example:
+		speedups.promote_prepared_player()
+	"""
+	resident_jsc = sys.modules.get(RESIDENT_JSC_MODULE)
+	if resident_jsc is not None:
+		_attempt("player_promote", resident_jsc.promote)
 
 
 def refresh_player_url(ydl: Any, include_missing: bool = False, with_sts: bool = True) -> str:
 	"""
-	プレイヤーの URL が期限切れなら iframe_api から取り直して覚える。版が替わっていれば STS も求めておく。
+	プレイヤーの URL が期限切れなら iframe_api から取り直して覚える。版が替わっていれば、STS を求めて常駐 Deno に読み込ませてから覚える。
 	- 通信は iframe_api の 1 回
-	- 版が替わったときの STS は、ディスクに覚えていなければプレイヤーの JS の取得 (通信 1 回) で求める。
-		with_sts が False なら求めず、次の解決に任せる
+	- 新しい URL を覚えるのは準備 (_prepare_changed_player) の後。準備の間に来た解決は古い URL ですぐ通り、同じ JS を二重に取らない
+	- with_sts が False なら準備せずに覚え、次の解決に任せる
 	- 失敗しても覚えた URL はそのまま残す (次の解決はその URL を使い、印も残る)
 	- 時間の上限を持たない (止まれば socket_timeout × 取り直しの回数かかる)。要求に応える途中のスレッドで呼ばず、
 		専用のスレッドで呼ぶこと。ydl はそのスレッドで作ったもの (スレッド間で共有しないため)
@@ -523,7 +586,7 @@ def refresh_player_url(ydl: Any, include_missing: bool = False, with_sts: bool =
 	Args:
 		ydl: 解決用と同じ設定の YoutubeDL
 		include_missing: True なら、覚えていないときも取る (温め)。False なら期限切れのときだけ
-		with_sts: 版が替わったときに STS も求めるか
+		with_sts: 版が替わったときに STS と常駐 Deno も準備するか
 	Returns:
 		"fresh" (取り直す必要が無い)、"kept" (取り直したが版は同じ)、"changed" (新しい版、または覚えていなかった)、
 		"failed" (取れなかった)、
@@ -544,14 +607,10 @@ def refresh_player_url(ydl: Any, include_missing: bool = False, with_sts: bool =
 		if not path:
 			log("player_url_refresh: not found")
 			return "failed"
+		if path != before and with_sts:
+			_prepare_changed_player(ydl, ie, path)
 		PLAYER_URLS.put(IFRAME_PLAYER_KEY, path)
-		if path == before:
-			return "kept"
-		if with_sts:
-			player_url = _player_url_from(ie, path)
-			if isinstance(player_url, str) and player_url:
-				ie._extract_signature_timestamp(None, player_url, None, fatal=False)
-		return "changed"
+		return "kept" if path == before else "changed"
 	except Exception as error:  # 取り直せなくても、覚えた URL で解決を続ける
 		log(f"player_url_refresh: {type(error).__name__}: {error}")
 		return "failed"

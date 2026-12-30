@@ -10,7 +10,7 @@ yt-dlp 常駐ワーカー。
 - 一覧 (flat_playlist、search) は要素を 1 件ずつ読み、持ち時間の残りが少なくなったら途中までの一覧を返す
 	(長い再生リストのページの取得で持ち時間を超え、Rust 側にワーカーごと落とされないようにするため)
 - 起動時に高速化 (speedups) を適用し、成否を標準エラーへ記録する。失敗しても標準の動作で続ける
-- 温め (op が warm) は、放置の後の接続の張り直しと、期限切れのプレイヤーの URL の取り直しを、YouTube への要求 2 回までで行う
+- 温め (op が warm) は、放置の後の接続の張り直しと、覚えていないプレイヤーの URL の取得を、YouTube への要求 2 回までで行う
 - --request-budget-secs で 1 要求の持ち時間を受け取り、要求ごとに request_budget へ期限を置く。
 	予備設定と常駐 Deno の待ちを残りの秒数に収め、Rust 側に打ち切られる前に失敗の応答を返す
 
@@ -92,9 +92,9 @@ IDLE_RESET_SECONDS = 60.0
 IDLE_REWARM_LIMIT_SECONDS = 1.5
 
 # 温め (op が warm) で YouTube へ送る要求の上限の回数
-# (人が VC に入っただけで、まだ使われるとは限らない。プレイヤーの URL の取り直しと、解決・検索で使う接続の張り直しに充てる)
+# (人が VC に入っただけで、まだ使われるとは限らない。プレイヤーの URL の取得と、解決・検索で使う接続の張り直しに充てる)
 WARM_MAX_REQUESTS = 2
-# 温めでプレイヤーの URL を取り直すときの要求の回数 (iframe_api の 1 回。温めでは STS を求めず、次の解決に任せる)
+# 温めでプレイヤーの URL を取るときの要求の回数 (iframe_api の 1 回。温めでは STS を求めず、次の解決に任せる)
 WARM_PLAYER_REFRESH_REQUESTS = 1
 
 # プレイヤーの URL の取り直しを実行するスレッドの名前
@@ -1582,12 +1582,14 @@ class Worker:
 		- 温めの成否によらず、終えた時刻を「前の通信」とする (温めた直後の要求で再び張り直さない。
 			失敗しても次の要求は抽出時に接続し直すだけで、ping のたびに温め直さない)
 		- プレイヤーの URL の取り直しは、要求の中で期限切れの URL を使ったときだけ、専用のスレッドへ投げる
-			(iframe_api の 1 回。版が替わっていれば STS も求める)。メインスレッドは待たない (_start_player_refresh)
+			(iframe_api の 1 回。版が替わっていれば STS と常駐 Deno も準備する)。メインスレッドは待たない (_start_player_refresh)
+		- 前の取り直しが準備した常駐 Deno があれば、解決をしていないここで切り替える
 		- 例外は送出しない (失敗は標準エラーへ記録し、次の要求は通常どおり処理する)
 
 		Example:
 			out.write(encode_response(response)); out.flush(); worker.after_response()
 		"""
+		speedups.promote_prepared_player()
 		self._rewarm_after_idle()
 		if speedups.player_url_refresh_due():
 			self._start_player_refresh(include_missing=False, with_sts=True)
@@ -1603,7 +1605,7 @@ class Worker:
 
 		Args:
 			include_missing: 覚えていないときも取るか (温め)
-			with_sts: 版が替わったときに STS も求めるか
+			with_sts: 版が替わったときに STS と常駐 Deno も準備するか
 		Returns:
 			投げたら True
 		Raises:
@@ -1667,15 +1669,17 @@ class Worker:
 		待機中のワーカーを温める (op が warm)。Bot が待機中のギルドの VC に人が入ったときに Rust 側が送る。
 		- 放置の判定 (_idle) を満たせば、メインスレッドの接続をすべて閉じ、解決用と検索用の接続を張り直す
 			(Cookie があれば解決用は music.youtube.com の API のホスト)。形式を固定した分と一覧用は閉じるだけで、使うときに張る
-		- プレイヤーの URL が期限切れか、覚えていなければ、取り直しを専用のスレッドへ投げる (待たない。STS は求めない)
-		- YouTube への要求は WARM_MAX_REQUESTS 回まで。プレイヤーの URL の取り直しを先に数え、残りで接続を張る
+		- プレイヤーの URL を覚えていなければ、取得を専用のスレッドへ投げる (待たない。STS は求めない)
+		- 覚えた URL が期限切れなだけなら取り直さない。次の解決はその URL ですぐ通り、取り直しはその応答の後に行う
+			(ここで取り直すと、版が替わっていたときに、次の解決が新しいプレイヤーの取得と読み込みを待つことになる)
+		- YouTube への要求は WARM_MAX_REQUESTS 回まで。プレイヤーの URL の取得を先に数え、残りで接続を張る
 		- 何もすることが無ければ通信せずにすぐ返す
 		- 放置の後に温めたら「前の通信」を今にし、ping の後の温め (after_response) は次の要求まで行わない
 		- 接続の失敗は記録して続ける (使うときに接続し直すだけ)
 
 		Returns:
-			reconnected (接続を閉じて張り直したか)、player_url ("refreshing" 取り直しを投げた、"fresh" 取り直す必要が無い、
-			"skipped" 取り直しが実行中か失敗の直後で投げなかった)、requests (送る要求の回数の目安)、elapsed (秒) を含む辞書
+			reconnected (接続を閉じて張り直したか)、player_url ("refreshing" 取得を投げた、"fresh" 取る必要が無い、
+			"skipped" 取得が実行中か失敗の直後で投げなかった)、requests (送る要求の回数の目安)、elapsed (秒) を含む辞書
 		Raises:
 			なし
 		Example:
@@ -1687,7 +1691,7 @@ class Worker:
 			reset_connections(self._main_instances())
 		player = "fresh"
 		used = 0
-		if speedups.player_url_refresh_needed(include_missing=True):
+		if speedups.player_url_missing():
 			if self._start_player_refresh(include_missing=True, with_sts=False):
 				player = "refreshing"
 				used = WARM_PLAYER_REFRESH_REQUESTS

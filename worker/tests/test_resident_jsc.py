@@ -20,7 +20,7 @@ import pytest
 
 import request_budget
 import speedups
-from conftest import FakeDownloadError, install_fake_yt_dlp, wait_for
+from conftest import FakeCache, FakeDownloadError, install_fake_yt_dlp, wait_for
 from runner import BoundedRunner, FallbackTimeoutError
 
 
@@ -122,6 +122,28 @@ SLOW_DENO = [sys.executable, "-c", (
 	"\telse:\n"
 	"\t\ttime.sleep(message.get('delay', 0))\n"
 	"\t\treply = {'type': 'result', 'responses': []}\n"
+	"\tsys.stdout.write(json.dumps(reply) + '\\n')\n"
+	"\tsys.stdout.flush()\n"
+)]
+
+
+# プレイヤーを 1 つ保持し、保持していないプレイヤーの解読には missing と答える Deno の代わり。
+# プレイヤーを受け取る往復は環境変数 LOAD_DELAY の秒数かかり、応答に自分の pid を入れる
+PLAYER_DENO = [sys.executable, "-c", (
+	"import json, os, sys, time\n"
+	"held = None\n"
+	"for raw in sys.stdin:\n"
+	"\tmessage = json.loads(raw)\n"
+	"\tif message['type'] == 'init':\n"
+	"\t\treply = {'type': 'ok'}\n"
+	"\telif 'player' in message or 'preprocessed_player' in message:\n"
+	"\t\ttime.sleep(float(os.environ['LOAD_DELAY']))\n"
+	"\t\theld = message['player_url']\n"
+	"\t\treply = {'type': 'result', 'responses': [], 'pid': os.getpid(), 'preprocessed_player': 'done'}\n"
+	"\telif message['player_url'] == held:\n"
+	"\t\treply = {'type': 'result', 'responses': [], 'pid': os.getpid()}\n"
+	"\telse:\n"
+	"\t\treply = {'type': 'missing'}\n"
 	"\tsys.stdout.write(json.dumps(reply) + '\\n')\n"
 	"\tsys.stdout.flush()\n"
 )]
@@ -677,3 +699,135 @@ def test_warm_up_loads_the_player_used_for_resolving(monkeypatch):
 	ydl, _, solved = warm_up_ydl(resident_jsc)
 	assert resident_jsc.warm_up(ydl, 10, player_url_finder(None, [])) is False
 	assert solved == []
+
+
+class FakePlayerSource:
+	"""YoutubeIE の代用。取得済みのプレイヤーの JS (_code_cache) とディスクのキャッシュを持ち、取得の回数を数える"""
+
+	def __init__(self, resident_jsc: types.ModuleType, held: tuple[str, ...]) -> None:
+		"""Args: resident_jsc は読み込んだモジュール、held は JS を取得済みのプレイヤーの URL"""
+		self.provider = resident_jsc.ResidentDenoJCP()
+		self.provider.ie = self
+		self.provider.is_available = lambda: True
+		self.provider.runtime_info = types.SimpleNamespace(path="deno")
+		self.provider._lib_script = types.SimpleNamespace(code="lib", variant="deno")
+		self.provider._core_script = types.SimpleNamespace(code="core")
+		self.provider._get_env_options = lambda: dict(os.environ)
+		self.provider._CACHE_SECTION = "challenge-solver"
+		self.provider._ENABLE_PREPROCESSED_PLAYER_CACHE = True
+		self.provider._get_player = self._get_player
+		self._jsc_director = types.SimpleNamespace(providers={"resident": self.provider})
+		self._code_cache = {self._player_js_cache_key(url): "js" for url in held}
+		self.cache = FakeCache()
+		self.fetched: list[str] = []
+
+	def initialize(self) -> None:
+		"""初期化の代用 (何もしない)"""
+
+	def _player_js_cache_key(self, player_url: str) -> str:
+		"""Returns: プレイヤーの鍵 (URL の版)"""
+		return player_url.split("/s/player/")[1].split("/")[0]
+
+	def _get_player(self, video_id: Any, player_url: str) -> str:
+		"""Returns: プレイヤーの JS。取得済みでなければ取得したことにして fetched に入れる"""
+		if self._player_js_cache_key(player_url) not in self._code_cache:
+			self.fetched.append(player_url)
+		return "js"
+
+	def ydl(self) -> types.SimpleNamespace:
+		"""Returns: この extractor を返す YoutubeDL の代用"""
+		return types.SimpleNamespace(get_info_extractor=lambda key: self)
+
+
+@pytest.fixture
+def player_deno(monkeypatch):
+	"""常駐 Deno の代わりに PLAYER_DENO を起動する resident_jsc を返す。試験の後に子プロセスを止める"""
+	resident_jsc = import_resident_jsc(monkeypatch)
+	monkeypatch.setenv("LOAD_DELAY", "0")
+	monkeypatch.setattr(resident_jsc, "Popen", lambda command, **kwargs: subprocess.Popen(PLAYER_DENO, **kwargs))
+	yield resident_jsc
+	resident_jsc.shutdown()
+
+
+def test_preload_does_not_hold_up_the_current_player(monkeypatch, player_deno):
+	"""新しいプレイヤーを読み込ませる間も今のプレイヤーをすぐ解け、新しい版の解読が来たら読み込み済みの Deno へ切り替わる"""
+	resolving = FakePlayerSource(player_deno, (GOOD_PLAYER,))
+	refreshing = FakePlayerSource(player_deno, (BROKEN_PLAYER,))
+	first = resolving.provider._solve(GOOD_PLAYER, [])["pid"]
+	old = player_deno._servers.current
+
+	load_delay = 1.5
+	monkeypatch.setenv("LOAD_DELAY", str(load_delay))
+	loaded: list[bool] = []
+	loading = threading.Thread(target=lambda: loaded.append(player_deno.preload(refreshing.ydl(), BROKEN_PLAYER, 10)))
+	loading.start()
+	started = time.monotonic()
+	while loading.is_alive():
+		began = time.monotonic()
+		assert resolving.provider._solve(GOOD_PLAYER, [])["pid"] == first
+		assert time.monotonic() - began < load_delay / 2, "読み込みの終わりを待っている"
+		time.sleep(0.05)
+	loading.join()
+	assert time.monotonic() - started >= load_delay / 2, "試験の前提: 読み込みの間に解いた"
+	assert loaded == [True]
+
+	# 切り替わるまでは今の Deno で解く
+	assert resolving.provider._solve(GOOD_PLAYER, [])["pid"] == first
+	began = time.monotonic()
+	second = resolving.provider._solve(BROKEN_PLAYER, [])["pid"]
+	assert time.monotonic() - began < load_delay / 2, "読み込み直している"
+	assert second != first
+	# 前処理済みのプレイヤーは、ほかのワーカーのためにキャッシュへ入れる
+	assert refreshing.cache.stores == 1
+	assert resolving.fetched == refreshing.fetched == []
+	# 使い終えた Deno は止まり、残った参照からの要求でも起動しない
+	wait_for(lambda: old.pid is None and old._retired, 10.0)
+	with pytest.raises(player_deno._RetiredError):
+		old.request(["deno"], dict(os.environ), "script", {"type": "solve", "requests": []})
+	assert old.pid is None
+
+
+def test_promote_switches_to_the_preloaded_deno(player_deno):
+	"""解読が来なくても、promote で読み込み済みの Deno へ切り替え、古い方を止める。待たせたものが無ければ何もしない"""
+	source = FakePlayerSource(player_deno, (GOOD_PLAYER, BROKEN_PLAYER))
+	source.provider._solve(GOOD_PLAYER, [])
+	old = player_deno._servers.current
+	assert player_deno.promote() is False
+	assert player_deno._servers.current is old
+	assert player_deno.preload(source.ydl(), BROKEN_PLAYER, 10) is True
+	assert player_deno._servers.current is old
+	assert player_deno.promote() is True
+	assert player_deno._servers.current is not old
+	assert player_deno._servers.current.pid is not None
+	wait_for(lambda: old.pid is None and old._retired, 10.0)
+
+
+def test_preload_never_fetches_the_player(capsys, player_deno):
+	"""手元に無いプレイヤーは取得せずにやめ、今の Deno をそのまま使う。解けないと覚えたプレイヤーも読み込ませない"""
+	source = FakePlayerSource(player_deno, (GOOD_PLAYER,))
+	pid = source.provider._solve(GOOD_PLAYER, [])["pid"]
+	assert player_deno.preload(source.ydl(), BROKEN_PLAYER, 10) is False
+	assert source.fetched == []
+	assert "preload:" in capsys.readouterr().err
+	assert player_deno.promote() is False
+	assert source.provider._solve(GOOD_PLAYER, [])["pid"] == pid
+	assert player_deno._servers.current._failures == 0
+	# キャッシュに前処理済みのものがあれば、JS が手元に無くても読み込ませる
+	source.cache.store("challenge-solver", f"{speedups.PLAYER_CACHE_KEY_PREFIX}{BROKEN_PLAYER}", "done")
+	assert player_deno.preload(source.ydl(), BROKEN_PLAYER, 10) is True
+	assert source.fetched == []
+	player_deno._broken_players.remember(BROKEN_PLAYER)
+	assert player_deno.preload(source.ydl(), BROKEN_PLAYER, 10) is False
+
+
+def test_request_is_sent_again_when_the_deno_was_switched(monkeypatch, player_deno):
+	"""送る直前に別の Deno へ切り替わっていたら、使い終えた Deno を起動し直さず、今のものへ送り直す"""
+	source = FakePlayerSource(player_deno, (GOOD_PLAYER,))
+	retired = player_deno._ResidentDeno()
+	retired.retire()
+	original = player_deno._servers.for_player
+	handed: list[Any] = [retired]
+	monkeypatch.setattr(player_deno._servers, "for_player", lambda url: handed.pop() if handed else original(url))
+	assert source.provider._solve(GOOD_PLAYER, [])["type"] == "result"
+	assert handed == []
+	assert retired.pid is None
