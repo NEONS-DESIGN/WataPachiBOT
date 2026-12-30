@@ -13,6 +13,8 @@ YouTube の JS チャレンジ (n / sig) を、ワーカーに常駐させた De
 - 各往復の上限は、今の要求の持ち時間の残り (request_budget) で切り詰める。Rust 側にワーカーごと落とされる前に
 	このプロバイダが失敗を返し、失敗の数をワーカーの中に残す (落とされると数が消え、同じ待ちを繰り返す)
 - ロックも残りの秒数を上限に取る。打ち切られた予備設定のスレッドがロックを持っていても、次の要求は待ち過ぎない
+- プレイヤーの版が替わったら、別の Deno を起動して新しい版を読み込ませておき (preload)、その版の解読が来たときか、
+	応答の後 (promote) に切り替える。読み込みの間も今の Deno で解けるため、解決を待たせない
 - 持ち時間切れ (ロックが取れない、切り詰めた上限で応答が来ない) は Deno の失敗として数えず、Deno も止めない。
 	来なかった応答は次の往復の前に読み捨てる。本来の上限 (SOLVE_TIMEOUT_SECONDS など) までに答えなかった Deno だけを
 	監視が止める (読み込みスレッドが数えた行の数で、その往復の応答が来たかを見分ける)
@@ -147,6 +149,15 @@ class _SolverError(JsChallengeProviderError):
 
 	Example:
 		raise _SolverError("常駐 Deno での解読に失敗しました: ...")
+	"""
+
+
+class _RetiredError(JsChallengeProviderError):
+	"""
+	別の Deno へ切り替えた後の、使い終えた _ResidentDeno への要求。呼び出し側は今のもので送り直す。
+
+	Example:
+		raise _RetiredError("切り替え済みの常駐 Deno です")
 	"""
 
 
@@ -288,6 +299,8 @@ class _ResidentDeno:
 		# 今の Deno へ送った要求の数と、受け取った行の数 (起動のたびに数え直す)
 		self._sent = 0
 		self._received = _LineCount()
+		# 別の Deno へ切り替えて使い終えたか。以後の要求で起動し直さない
+		self._retired = False
 
 	@property
 	def pid(self) -> int | None:
@@ -328,6 +341,7 @@ class _ResidentDeno:
 		Raises:
 			_SolverError: 解読に失敗した場合 (Deno は残す)
 			_BudgetExhaustedError: 持ち時間の残りが足りない場合 (Deno は残し、失敗として数えない)
+			_RetiredError: 別の Deno へ切り替えて使い終えている場合 (起動しない)
 			JsChallengeProviderError: 異常終了、タイムアウト、想定外の応答の場合 (Deno を終了し、次の要求で起動し直す)
 		Example:
 			server.request(command, env, script, {"type": "solve", "player_url": url, "requests": []})
@@ -335,6 +349,8 @@ class _ResidentDeno:
 		script_hash = hashlib.sha256(script.encode()).hexdigest()
 		self._acquire()
 		try:
+			if self._retired:
+				raise _RetiredError("切り替え済みの常駐 Deno です")
 			try:
 				if self._unanswered and self.pid is None:
 					# 打ち切った往復に本来の上限まで答えず監視が止めた (または応答の前に終了した)。本当の失敗として数える
@@ -394,9 +410,20 @@ class _ResidentDeno:
 		Deno を終了する。ワーカーの終了時に呼ぶ。
 
 		Example:
-			_server.stop()
+			_servers.stop()
 		"""
 		with self._lock:
+			self._stop()
+
+	def retire(self) -> None:
+		"""
+		実行中の要求が終わるのを待って Deno を終了し、以後の要求を断る。別の Deno へ切り替えた後に呼ぶ。
+
+		Example:
+			threading.Thread(target=previous.retire, daemon=True).start()
+		"""
+		with self._lock:
+			self._retired = True
 			self._stop()
 
 	def _start(self, command: list[str], env: dict[str, str]) -> None:
@@ -619,7 +646,95 @@ class _ResidentDeno:
 					pipe.close()
 
 
-_server = _ResidentDeno()
+class _Servers:
+	"""
+	今使う常駐 Deno と、次のプレイヤーを読み込ませて待たせている常駐 Deno を持つ。
+	- 待たせている方は、そのプレイヤーの解読が来たとき (for_player) か promote で今のものと入れ替わる
+	- 入れ替えた古い方は、実行中の要求が終わってから裏で止める
+	- メインスレッド、予備設定のスレッド、取り直しのスレッドから使うため、ロックで守る (Deno との往復の間は持たない)
+
+	Example:
+		servers = _Servers()
+		servers.for_player(player_url).request(command, env, script, message)
+	"""
+
+	def __init__(self) -> None:
+		"""起動はしない。Example: _Servers()"""
+		self._lock = threading.Lock()
+		self._current = _ResidentDeno()
+		self._standby: tuple[str, _ResidentDeno] | None = None
+
+	@property
+	def current(self) -> _ResidentDeno:
+		"""Returns: 今使う常駐 Deno。Example: servers.current.available -> True"""
+		with self._lock:
+			return self._current
+
+	def for_player(self, player_url: str) -> _ResidentDeno:
+		"""
+		プレイヤーの解読に使う常駐 Deno を返す。待たせている方がそのプレイヤーを持っていれば、先に入れ替える。
+
+		Args:
+			player_url: プレイヤーの URL
+		Returns:
+			要求を送る常駐 Deno
+		Example:
+			servers.for_player(player_url)
+		"""
+		with self._lock:
+			if self._standby is not None and self._standby[0] == player_url:
+				self._swap()
+			return self._current
+
+	def promote(self) -> bool:
+		"""
+		待たせている常駐 Deno があれば、今のものと入れ替える。
+
+		Returns:
+			入れ替えたら True
+		Example:
+			servers.promote() -> False
+		"""
+		with self._lock:
+			if self._standby is None:
+				return False
+			self._swap()
+			return True
+
+	def set_standby(self, player_url: str, server: _ResidentDeno) -> None:
+		"""
+		プレイヤーを読み込ませた常駐 Deno を待たせる。前に待たせたものがあれば、使わずに止める。
+
+		Args:
+			player_url: 読み込ませたプレイヤーの URL
+			server: 待たせる常駐 Deno
+		Example:
+			servers.set_standby(player_url, standby)
+		"""
+		with self._lock:
+			unused, self._standby = self._standby, (player_url, server)
+		if unused is not None:
+			unused[1].retire()
+
+	def _swap(self) -> None:
+		"""待たせている方を今のものにし、古い方を別のスレッドで止める。ロックを持って、待たせている方があるときに呼ぶ。Example: self._swap()"""
+		if self._standby is None:
+			return
+		previous, self._current = self._current, self._standby[1]
+		self._standby = None
+		# 実行中の要求が終わるのと、プロセスの終了を待つため、呼び出したスレッドでは止めない
+		threading.Thread(target=previous.retire, name="resident-deno-retire", daemon=True).start()
+
+	def stop(self) -> None:
+		"""両方の Deno を終了する。ワーカーの終了時に呼ぶ。Example: servers.stop()"""
+		with self._lock:
+			current, standby, self._standby = self._current, self._standby, None
+		current.stop()
+		if standby is not None:
+			standby[1].stop()
+
+
+_servers = _Servers()
 # 解読スクリプトのエラーで解けなかったプレイヤー。常駐 Deno と標準のプロバイダの両方が引く
 _broken_players = _BrokenPlayers(BROKEN_PLAYER_MEMORY_SIZE, BROKEN_PLAYER_TTL_SECONDS)
 
@@ -641,7 +756,7 @@ class ResidentDenoJCP(DenoJCP):
 
 	def is_available(self) -> bool:
 		"""Returns: Deno が使え、常駐 Deno の通信の失敗が続いていなければ True。Example: provider.is_available() -> True"""
-		return _server.available and super().is_available()
+		return _servers.current.available and super().is_available()
 
 	def _real_bulk_solve(self, requests: list[JsChallengeRequest]) -> Iterator[JsChallengeProviderResponse]:
 		"""
@@ -692,6 +807,7 @@ class ResidentDenoJCP(DenoJCP):
 
 	def _solve(
 		self, player_url: str, requests: list[JsChallengeRequest], timeout: float | None = None,
+		*, server: _ResidentDeno | None = None, download: bool = True,
 	) -> dict[str, Any]:
 		"""
 		1 つのプレイヤーの要求を解く。まずプレイヤーを送らずに解かせ、Deno が保持していなければ、
@@ -701,10 +817,12 @@ class ResidentDenoJCP(DenoJCP):
 			player_url: プレイヤーの URL
 			requests: このプレイヤーの要求。空なら読み込ませるだけ
 			timeout: 各往復の上限秒数。None なら既定
+			server: 使う常駐 Deno。None なら今のもの
+			download: False なら、キャッシュにも extractor の中にも無いプレイヤーを取得せず、失敗にする
 		Returns:
 			yt-dlp-ejs の jsc() の出力
 		Raises:
-			JsChallengeProviderError: 解読や通信に失敗した場合
+			JsChallengeProviderError: 解読や通信に失敗した場合、download が False でプレイヤーが手元に無い場合
 		Example:
 			provider._solve(player_url, [])
 		"""
@@ -713,24 +831,31 @@ class ResidentDenoJCP(DenoJCP):
 			"player_url": player_url,
 			"requests": [{"type": request.type.value, "challenges": request.input.challenges} for request in requests],
 		}
-		output = self._request(message, timeout=timeout)
+		output = self._request(message, timeout=timeout, server=server)
 		if output["type"] != "missing":
 			return output
 		cache_key = f"{PLAYER_CACHE_KEY_PREFIX}{player_url}"
 		if self._ENABLE_PREPROCESSED_PLAYER_CACHE and (preprocessed := self.ie.cache.load(self._CACHE_SECTION, cache_key)):
-			return self._request({**message, "preprocessed_player": preprocessed}, new_player=True, timeout=timeout)
+			return self._request(
+				{**message, "preprocessed_player": preprocessed}, new_player=True, timeout=timeout, server=server)
+		if not download and self.ie._player_js_cache_key(player_url) not in self.ie._code_cache:
+			raise JsChallengeProviderError("プレイヤーが手元に無いため読み込ませません")
 		video_id = next((request.video_id for request in requests), None)
 		player = self._get_player(video_id, player_url)
 		output = self._request(
 			{**message, "player": player, "return_preprocessed": self._ENABLE_PREPROCESSED_PLAYER_CACHE},
 			new_player=True,
 			timeout=timeout,
+			server=server,
 		)
 		if preprocessed := output.pop("preprocessed_player", None):
 			self.ie.cache.store(self._CACHE_SECTION, cache_key, preprocessed)
 		return output
 
-	def _request(self, message: dict[str, Any], *, new_player: bool = False, timeout: float | None = None) -> dict[str, Any]:
+	def _request(
+		self, message: dict[str, Any], *, new_player: bool = False, timeout: float | None = None,
+		server: _ResidentDeno | None = None,
+	) -> dict[str, Any]:
 		"""
 		常駐 Deno に要求を送る。起動していなければ起動して解読スクリプトを評価させる。
 
@@ -738,6 +863,7 @@ class ResidentDenoJCP(DenoJCP):
 			message: solve の要求
 			new_player: message でプレイヤーを渡すなら True
 			timeout: 各往復の上限秒数。None なら既定
+			server: 使う常駐 Deno。None なら今のもの (送る直前に切り替わっていたら、新しい方へ送り直す)
 		Returns:
 			Deno の応答
 		Raises:
@@ -750,7 +876,14 @@ class ResidentDenoJCP(DenoJCP):
 		script = f"{self._lib_script.code}\n{SOLVER_LIB_BRIDGE}\n{self._core_script.code}\n{SOLVER_EXPORT}"
 		# 標準エラーをエラーの説明に添えるため、色付けの制御文字を出させない
 		env = {**self._get_env_options(), "NO_COLOR": "1"}
-		return _server.request(command, env, script, message, new_player=new_player, timeout=timeout)
+		if server is not None:
+			return server.request(command, env, script, message, new_player=new_player, timeout=timeout)
+		while True:
+			try:
+				return _servers.for_player(message["player_url"]).request(
+					command, env, script, message, new_player=new_player, timeout=timeout)
+			except _RetiredError:
+				continue
 
 
 def _standard_provider_allowed() -> bool:
@@ -913,6 +1046,26 @@ def _current_player_url(ie: Any, find: Callable[[Any], str | None]) -> str | Non
 	return url if isinstance(url, str) and url else None
 
 
+def _resident_provider(ydl: Any) -> tuple[Any, ResidentDenoJCP | None]:
+	"""
+	ydl の YouTube の extractor と、その常駐 Deno のプロバイダを返す。
+
+	Args:
+		ydl: YoutubeDL (呼び出したスレッドが持つもの)
+	Returns:
+		(初期化済みの extractor、プロバイダ) の組。プロバイダが無い、使えない場合は 2 番目が None
+	Raises:
+		Exception: yt-dlp の内部 API の失敗
+	Example:
+		ie, provider = _resident_provider(ydl)
+	"""
+	ie = ydl.get_info_extractor("Youtube")
+	ie.initialize()
+	provider = next(
+		(provider for provider in ie._jsc_director.providers.values() if isinstance(provider, ResidentDenoJCP)), None)
+	return ie, provider if provider is not None and provider.is_available() else None
+
+
 def warm_up(ydl: Any, timeout: float, find_player_url: Callable[[Any], str | None]) -> bool:
 	"""
 	常駐 Deno を起動し、今の解決で使うプレイヤーを読み込ませる (最初の解読の待ちを無くす)。
@@ -920,7 +1073,7 @@ def warm_up(ydl: Any, timeout: float, find_player_url: Callable[[Any], str | Non
 		キャッシュの最新の版は YouTube が今配る版と違うことがあり、そのときは最初の解読で Deno を起動し直していた
 	- 今の版がキャッシュに無ければ、プレイヤーを取得して前処理させ、キャッシュに入れる
 	- 失敗しても最初の解読で読み込ませ直すだけで、抽出には影響しない
-	- 失敗した場合は Deno を終了させる (_server が通信の失敗として扱う)
+	- 失敗した場合は Deno を終了させる (_ResidentDeno が通信の失敗として扱う)
 
 	Args:
 		ydl: 解決用の YoutubeDL
@@ -935,11 +1088,8 @@ def warm_up(ydl: Any, timeout: float, find_player_url: Callable[[Any], str | Non
 		warm_up(ydl, 10, speedups.current_player_url) -> True
 	"""
 	try:
-		ie = ydl.get_info_extractor("Youtube")
-		ie.initialize()
-		provider = next(
-			(provider for provider in ie._jsc_director.providers.values() if isinstance(provider, ResidentDenoJCP)), None)
-		if provider is None or not provider.is_available():
+		ie, provider = _resident_provider(ydl)
+		if provider is None:
 			return False
 		player_url = _current_player_url(ie, find_player_url) or _latest_cached_player_url(ydl)
 		if player_url is None:
@@ -951,6 +1101,51 @@ def warm_up(ydl: Any, timeout: float, find_player_url: Callable[[Any], str | Non
 	return True
 
 
+def preload(ydl: Any, player_url: str, timeout: float) -> bool:
+	"""
+	別の Deno を起動して新しい版のプレイヤーを読み込ませ、切り替えを待たせる (プレイヤーの版が替わった後の最初の解読の待ちを無くす)。
+	- 今の Deno は使わないため、読み込みの間に来た解読を待たせない。切り替えは、そのプレイヤーの解読が来たときか promote で起きる
+	- プレイヤーは、キャッシュか ydl の extractor が取得済みのものだけを使う。どちらにも無ければ取得せずにやめる
+	- 解けないと覚えたプレイヤーは読み込ませない
+	- 失敗しても今の Deno はそのまま (失敗としても数えない)。次の解読で読み込ませ直すだけ
+
+	Args:
+		ydl: 呼び出したスレッドが持つ YoutubeDL (他のスレッドのものを渡さない)
+		player_url: 読み込ませるプレイヤーの URL
+		timeout: 各往復の上限秒数
+	Returns:
+		待たせたら True。プロバイダが使えない、プレイヤーが手元に無い、失敗した場合は False
+	Raises:
+		なし (失敗は標準エラーへ記録する)
+	Example:
+		preload(ydl, player_url, 10) -> True
+	"""
+	standby = _ResidentDeno()
+	try:
+		_, provider = _resident_provider(ydl)
+		if provider is None or _broken_players.recall(player_url):
+			return False
+		provider._solve(player_url, [], timeout, server=standby, download=False)
+	except Exception as error:  # 準備の失敗は次の解読で読み込ませ直すだけ
+		print(f"[resident_jsc] preload: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+		standby.stop()
+		return False
+	_servers.set_standby(player_url, standby)
+	return True
+
+
+def promote() -> bool:
+	"""
+	preload で待たせた Deno があれば、今のものと入れ替える。
+
+	Returns:
+		入れ替えたら True
+	Example:
+		promote() -> False
+	"""
+	return _servers.promote()
+
+
 def shutdown() -> None:
 	"""
 	常駐 Deno を終了する。ワーカーの終了時に呼ぶ。
@@ -958,7 +1153,7 @@ def shutdown() -> None:
 	Example:
 		shutdown()
 	"""
-	_server.stop()
+	_servers.stop()
 
 
 @register_preference(ResidentDenoJCP)

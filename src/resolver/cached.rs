@@ -49,7 +49,7 @@ use crate::guild::query::{
 use crate::resolver::pool::WorkerClient;
 use crate::resolver::protocol::WorkerRequest;
 use crate::resolver::single_flight::{DispatchMark, SingleFlight};
-use crate::resolver::Resolver;
+use crate::resolver::{coded, Resolver};
 
 /// 動画 ID からワーカーへ渡す URL を作る接頭辞。YouTube 専用のため固定値にする。
 const WATCH_URL_PREFIX: &str = "https://www.youtube.com/watch?v=";
@@ -135,10 +135,7 @@ impl HttpStreamLength {
 /// # 例
 /// `return Err(internal("Content-Length がありません"));`
 fn internal(message: impl Into<String>) -> ResolveError {
-	ResolveError::Worker {
-		code: ResolveErrorCode::Internal,
-		message: message.into(),
-	}
+	coded(ResolveErrorCode::Internal, message)
 }
 
 /// `Content-Range` の値から全長を取り出す。
@@ -502,29 +499,21 @@ fn parse_stream(value: Value) -> Result<ParsedStream, ResolveError> {
 	})
 }
 
-/// 一覧の要素の `url` から Bandcamp の曲の鍵を作る。
-///
-/// - 鍵にできるのは Bandcamp の曲の URL だけ。添付や直リンクの鍵は、ワーカーの応答から作らない
+/// 一覧の要素の `url` を読む。
 ///
 /// # 引数
 /// - `map`: 一覧の要素
 ///
 /// # 戻り値
-/// 曲の鍵。`url` が無い、または Bandcamp の曲の URL でなければ None
+/// URL。`url` が無い、または URL として解釈できなければ None
 ///
 /// # エラー
 /// `url` が文字列でないとき `malformed` (`Internal`)
 ///
 /// # 例
-/// `let key = bandcamp_entry_key(&map)?;`
-fn bandcamp_entry_key(map: &Map<String, Value>) -> Result<Option<TrackKey>, ResolveError> {
-	let Some(text) = opt_str(map, "url")? else {
-		return Ok(None);
-	};
-	let Ok(url) = Url::parse(text) else {
-		return Ok(None);
-	};
-	Ok(normalize_bandcamp_track(&url))
+/// `let url = entry_url(&map)?;`
+fn entry_url(map: &Map<String, Value>) -> Result<Option<Url>, ResolveError> {
+	Ok(opt_str(map, "url")?.and_then(|text| Url::parse(text).ok()))
 }
 
 /// SoundCloud の曲の鍵から、題名が分かるまで表示する仮の題名を作る。
@@ -560,6 +549,7 @@ pub fn provisional_soundcloud_title(key: &TrackKey, loading: &str) -> String {
 /// 一覧の要素を `TrackMeta` にする。
 ///
 /// - SoundCloud の曲 (`url` が `normalize_soundcloud_track` を通る要素) だけ、題名が無くても受け付け、仮の題名で埋める
+/// - `url` から鍵にできるのはニコニコ動画・Bandcamp・SoundCloud の曲だけ。添付や直リンクの鍵は、ワーカーの応答から作らない
 ///
 /// # 引数
 /// - `value`: 一覧応答の `entries` の要素。消費する
@@ -579,17 +569,19 @@ fn parse_entry(value: Value, loading: &str) -> Result<TrackMeta, ResolveError> {
 		return Err(malformed("要素が連想配列ではありません"));
 	};
 	let id = take_required_string(&mut map, "id")?;
+	let url = entry_url(&map)?;
+	let url = url.as_ref();
 	// ニコニコ動画の ID は 11 文字になりうる (YouTube の動画 ID と同じ形) ため、URL の判定を先にする
-	let (key, provisional) = if let Some(key) = niconico_entry_key(&map)? {
+	let (key, provisional) = if let Some(key) = url.and_then(normalize_niconico_video) {
 		(key, None)
 	} else if let Some(key) = niconico_id_key(&id) {
 		// url の無い要素で、id がニコニコ動画の形 (sm + 9 桁は 11 文字) なら YouTube の鍵にしない
 		(key, None)
 	} else if is_video_id(&id) {
 		(TrackKey(id.clone()), None)
-	} else if let Some(key) = bandcamp_entry_key(&map)? {
+	} else if let Some(key) = url.and_then(normalize_bandcamp_track) {
 		(key, None)
-	} else if let Some(key) = soundcloud_entry_key(&map)? {
+	} else if let Some(key) = url.and_then(normalize_soundcloud_track) {
 		let title = provisional_soundcloud_title(&key, loading);
 		(key, Some(title))
 	} else {
@@ -605,30 +597,6 @@ fn parse_entry(value: Value, loading: &str) -> Result<TrackMeta, ResolveError> {
 	})
 }
 
-/// 一覧の要素の `url` からニコニコ動画の動画の鍵を得る。
-///
-/// # 引数
-/// - `map`: 一覧の要素
-///
-/// # 戻り値
-/// `url` がニコニコ動画の動画なら正規化した鍵 (`https://www.nicovideo.jp/watch/<ID>`)。
-/// `url` が無い、解釈できない、動画の形でないなら `None`
-///
-/// # エラー
-/// `url` が文字列でない (`malformed`)
-///
-/// # 例
-/// `let key = niconico_entry_key(&map)?;`
-fn niconico_entry_key(map: &Map<String, Value>) -> Result<Option<TrackKey>, ResolveError> {
-	let Some(text) = opt_str(map, "url")? else {
-		return Ok(None);
-	};
-	let Ok(url) = Url::parse(text) else {
-		return Ok(None);
-	};
-	Ok(normalize_niconico_video(&url))
-}
-
 /// 一覧の要素の `id` がニコニコ動画の動画 ID の形なら、その曲の鍵にそろえる。
 ///
 /// # 引数
@@ -642,29 +610,6 @@ fn niconico_entry_key(map: &Map<String, Value>) -> Result<Option<TrackKey>, Reso
 fn niconico_id_key(id: &str) -> Option<TrackKey> {
 	let lower = id.to_ascii_lowercase();
 	is_niconico_video_id(&lower).then(|| TrackKey(format!("{NICONICO_WATCH_PREFIX}{lower}")))
-}
-
-/// 一覧の要素の `url` から SoundCloud の曲の鍵を得る。
-///
-/// # 引数
-/// - `map`: 一覧の要素
-///
-/// # 戻り値
-/// `url` が SoundCloud の曲なら正規化した鍵。`url` が無い、解釈できない、曲でないなら `None`
-///
-/// # エラー
-/// `url` が文字列でない (`malformed`)
-///
-/// # 例
-/// `let key = soundcloud_entry_key(&map)?;`
-fn soundcloud_entry_key(map: &Map<String, Value>) -> Result<Option<TrackKey>, ResolveError> {
-	let Some(text) = opt_str(map, "url")? else {
-		return Ok(None);
-	};
-	let Ok(url) = Url::parse(text) else {
-		return Ok(None);
-	};
-	Ok(normalize_soundcloud_track(&url))
 }
 
 /// 解決結果を `resolve_cache` に書き、読む種類の曲か。
@@ -1026,10 +971,7 @@ impl Resolver for CachedResolver {
 			.entries
 			.into_iter()
 			.next()
-			.ok_or_else(|| ResolveError::Worker {
-				code: ResolveErrorCode::NotFound,
-				message: "検索結果がありません".to_string(),
-			})?;
+			.ok_or_else(|| coded(ResolveErrorCode::NotFound, "検索結果がありません"))?;
 		let to_store = meta.clone();
 		store_detached(&self.db.writer, "検索", move |c| {
 			cache::put_search(c, &key, &to_store, now_secs())

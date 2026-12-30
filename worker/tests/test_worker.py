@@ -772,7 +772,7 @@ def install_player_refresh(
 	Args:
 		monkeypatch: pytest の monkeypatch
 		state: refresh_player_url が返す結果 (kept、failed など)
-		needed: player_url_refresh_needed が返す値
+		needed: player_url_missing が返す値
 	Returns:
 		(include_missing、with_sts、呼んだスレッドの名前、ydl が Cookie を使うか) の記録の一覧 (取り直しのスレッドから追記される)
 	Example:
@@ -787,7 +787,7 @@ def install_player_refresh(
 		return state
 
 	monkeypatch.setattr(speedups, "refresh_player_url", refresh)
-	monkeypatch.setattr(speedups, "player_url_refresh_needed", lambda include_missing=False: needed)
+	monkeypatch.setattr(speedups, "player_url_missing", lambda: needed)
 	return refreshed
 
 
@@ -861,6 +861,26 @@ def test_warm_after_idle_reconnects_within_two_requests(monkeypatch, deno_on_pat
 		wait_for(lambda: len(refreshed) == 1, READ_TIMEOUT_SECS)
 		assert refreshed == [(True, False, worker_module.PLAYER_REFRESH_THREAD_NAME, False)]
 		assert result["player_url"] == "refreshing"
+
+
+def test_warm_leaves_a_stale_player_url_to_the_next_resolve(monkeypatch, deno_on_path):
+	"""覚えたプレイヤーの URL が期限切れなだけなら、温めでも応答の後でも取り直さない (次の解決がその URL ですぐ通るように)"""
+	worker, clock, opened = rewarm_worker(monkeypatch, "firefox")
+	refreshed: list[Any] = []
+	monkeypatch.setattr(speedups, "refresh_player_url", lambda *args, **kwargs: refreshed.append(args) or "kept")
+	monkeypatch.setattr(speedups, "_original_extract_player_url", lambda *args, **kwargs: None)
+	memory = speedups.PlayerUrlMemory(10.0, clock=lambda: clock[0])
+	monkeypatch.setattr(speedups, "PLAYER_URLS", memory)
+	memory.put(speedups.IFRAME_PLAYER_KEY, "/s/player/abcd1234/player_ias.vflset/en_US/base.js")
+	clock[0] += 11.0
+	result = worker.handle({"op": "warm"})
+	worker.after_response()
+	assert result["player_url"] == "fresh"
+	assert result["requests"] == 0
+	# 取り直しのスレッドが動いていないこと
+	assert worker._refresh_runner._tasks is None
+	assert refreshed == []
+	assert memory.get(speedups.IFRAME_PLAYER_KEY)[0] is not None
 
 
 def test_warm_after_idle_counts_as_the_rewarm(monkeypatch, deno_on_path):

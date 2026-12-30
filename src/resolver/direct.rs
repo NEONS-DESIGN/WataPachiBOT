@@ -26,6 +26,7 @@ use crate::domain::{sanitize_title, ResolveError, ResolveErrorCode, ResolvedStre
 use crate::gateway::attachments::{AttachmentSource, HistoryAccess};
 use crate::net::guard::{blocked_cause, GuardError, GuardedClient};
 use crate::resolver::cached::parse_content_range_total;
+use crate::resolver::coded;
 
 // 判定は直リンクと添付で共有するため domain に置き、ここからも使えるようにする
 pub use crate::domain::{classify_type, TypeClass};
@@ -450,24 +451,6 @@ fn send_error(url: &Url, error: reqwest::Error) -> ResolveError {
 		ResolveErrorCode::DirectUnreachable,
 		format!("{MSG_REQUEST_FAILED}: {}", error.without_url()),
 	)
-}
-
-/// 符号付きの解決の誤りを作る。
-///
-/// # 引数
-/// - `code`: 誤りの分類
-/// - `message`: 文言 (URL を含めない)
-///
-/// # 戻り値
-/// `ResolveError::Worker`
-///
-/// # 例
-/// `coded(ResolveErrorCode::NotAudio, MSG_NOT_AUDIO)`
-fn coded(code: ResolveErrorCode, message: impl Into<String>) -> ResolveError {
-	ResolveError::Worker {
-		code,
-		message: message.into(),
-	}
 }
 
 /// 断った接続先をログに出す。URL のクエリは出さない。

@@ -4,13 +4,13 @@ yt-dlp 常駐ワーカー。
 - 起動時に fd 1 を複製してプロトコル専用にし、fd 1 自体は標準エラーへ向ける
 	(yt-dlp や Deno などの子プロセスが標準出力へ書いても通信が壊れないようにするため)
 - 入出力はバイト列のまま UTF-8 で扱う。標準入力の EOF で終了する
-- YoutubeDL はスレッド間で共有しない。解決用と一覧用の 2 インスタンスを持つ (形式の固定と予備設定の分は別に持つ)
+- YoutubeDL はスレッド間で共有しない。解決用・一覧用・検索用の 3 インスタンスを持つ (形式の固定と予備設定の分は別に持つ)
 - 予備設定のインスタンスは専用のスレッドの中で作って使う (持ち時間で待ちを打ち切るため)。
 	起動の最後に、そのスレッドへインスタンスの作成と Cookie の読み込みを投げておく (最初の予備設定の待ちを減らす)
 - 一覧 (flat_playlist、search) は要素を 1 件ずつ読み、持ち時間の残りが少なくなったら途中までの一覧を返す
 	(長い再生リストのページの取得で持ち時間を超え、Rust 側にワーカーごと落とされないようにするため)
 - 起動時に高速化 (speedups) を適用し、成否を標準エラーへ記録する。失敗しても標準の動作で続ける
-- 温め (op が warm) は、放置の後の接続の張り直しと、期限切れのプレイヤーの URL の取り直しを、YouTube への要求 2 回までで行う
+- 温め (op が warm) は、放置の後の接続の張り直しと、覚えていないプレイヤーの URL の取得を、YouTube への要求 2 回までで行う
 - --request-budget-secs で 1 要求の持ち時間を受け取り、要求ごとに request_budget へ期限を置く。
 	予備設定と常駐 Deno の待ちを残りの秒数に収め、Rust 側に打ち切られる前に失敗の応答を返す
 
@@ -23,7 +23,6 @@ import contextlib
 import functools
 import json
 import os
-import re
 import sys
 import threading
 import time
@@ -37,14 +36,21 @@ import speedups
 # 予備設定の記憶と失敗の型は別のモジュールに置く。従来どおり worker からも参照できるようにする
 from fallback import FallbackFailedError, FallbackMemory, UnreliableNotFoundError
 from protocol import (
-	ALLOWED_HOSTS, UnsupportedUrlError, classify_error, cookie_failure, is_bot_check,
-	is_niconico_url, is_soundcloud_url, mask_soundcloud_text, soundcloud_log_label, validate_url,
+	UnsupportedUrlError, classify_error, cookie_failure, is_bot_check, mask_soundcloud_text, soundcloud_log_label,
+	validate_url,
 )
+# 応答の組み立ては別のモジュールに置く
+from results import niconico_hls_cookie, niconico_thumbnail, stream_result
 from runner import BoundedRunner
 # SoundCloud とニコニコ動画の共通の部品は別のモジュールに置く。従来どおり worker からも参照できるようにする
 from sites import (  # noqa: F401  NiconicoFailedError と SoundCloudFailedError は worker からも参照される
 	NiconicoFailedError, PreviewOnlyError, SiteFailedError, SiteInstances, SoundCloudFailedError, ensure_single_item,
 	raise_niconico_failure, raise_soundcloud_failure,
+)
+# URL の判定と読み取りは別のモジュールに置く。従来どおり worker からも参照できるようにする
+from urls import (
+	VIDEO_ID_PATTERN, first_mix_video_id, is_niconico_target, is_soundcloud_target, is_youtube_target, mix_playlist_id,
+	video_id_from_url,
 )
 
 # 既定の形式。opus を優先し、無ければ音声のみ、それも無ければ最良
@@ -92,9 +98,9 @@ IDLE_RESET_SECONDS = 60.0
 IDLE_REWARM_LIMIT_SECONDS = 1.5
 
 # 温め (op が warm) で YouTube へ送る要求の上限の回数
-# (人が VC に入っただけで、まだ使われるとは限らない。プレイヤーの URL の取り直しと、解決・検索で使う接続の張り直しに充てる)
+# (人が VC に入っただけで、まだ使われるとは限らない。プレイヤーの URL の取得と、解決・検索で使う接続の張り直しに充てる)
 WARM_MAX_REQUESTS = 2
-# 温めでプレイヤーの URL を取り直すときの要求の回数 (iframe_api の 1 回。温めでは STS を求めず、次の解決に任せる)
+# 温めでプレイヤーの URL を取るときの要求の回数 (iframe_api の 1 回。温めでは STS を求めず、次の解決に任せる)
 WARM_PLAYER_REFRESH_REQUESTS = 1
 
 # プレイヤーの URL の取り直しを実行するスレッドの名前
@@ -110,27 +116,11 @@ PLAYER_REFRESH_FAILED = "failed"
 # 覚えた動画は主経路を飛ばして予備設定へ直接回す (同じ動画で毎回 2 回解決するのを避ける)
 FALLBACK_MEMORY_SIZE = 256
 
-# YouTube の動画 ID の形 (11 文字)。予備設定へ直接回す動画を URL から見分けるのに使う
-VIDEO_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{11}")
-# パスの 2 番目が動画 ID になる YouTube のパスの接頭辞 (/shorts/<ID> など)
-VIDEO_ID_PATH_PREFIXES = ("shorts", "live", "embed", "v", "e")
-# 動画 ID をパスの先頭に持つ短縮 URL のホスト
-SHORT_URL_HOSTS = ("youtu.be",)
-
-# ミックス (YouTube Music のラジオなど、自動生成の再生リスト) の再生リスト ID の接頭辞
-# 動画 ID の無い URL (playlist?list=RD...) は YouTube が "This playlist type is unviewable" で拒むため、
-# 先頭の曲の動画 ID を付けた watch の URL に直してから一覧を取る (yt-dlp は watch ページからならミックスを取れる)
-MIX_PLAYLIST_PREFIX = "RD"
 # 先頭の曲を付けたミックスの URL の基底。後ろに v と list のクエリを付ける
 MIX_WATCH_URL = "https://www.youtube.com/watch"
 # ミックスの先頭の曲を求めるのに使う extractor と API (web クライアントの /next)
 MIX_EXTRACTOR_NAME = "YoutubeTab"
 MIX_NEXT_ENDPOINT = "next"
-# /next の応答で、ミックスの曲の一覧がある場所
-MIX_CONTENTS_PATH = ("contents", "twoColumnWatchNextResults", "playlist", "playlist", "contents")
-# 曲の一覧の各要素で、動画を表す部品の名前と、その中の動画 ID のキー
-MIX_VIDEO_RENDERER = "playlistPanelVideoRenderer"
-MIX_VIDEO_ID_KEY = "videoId"
 
 # 放置の判定と、予備設定へ直接回す動画の期限の判定に使う時計。試験で差し替える
 _now: Callable[[], float] = time.monotonic
@@ -216,18 +206,6 @@ SOUNDCLOUD_PREVIEW_MARK = "preview"
 NICONICO_FORMAT = "bestaudio[format_id^=audio-aac]/bestaudio"
 # 解決結果の availability がこれ (または未設定) なら誰でも再生できる。それ以外は有料・会員限定として断る
 PUBLIC_AVAILABILITY = "public"
-# 応答の hls_cookie に残す Cookie の名前。一覧と鍵の取得に要るのはこれだけで、他のログインの Cookie は渡さない
-NICONICO_HLS_COOKIE_NAME = "domand_bid"
-# ニコニコ動画のサムネイルとして選ぶ候補の id (yt-dlp の thumbnails の id)。前ほど優先する。
-# - ogp は使わない。投稿者が大きい画像を用意していない動画では、再生マークを焼き込んだ画像になる
-# - player は 960x540 で再生マークが無い。largeUrl 以降は小さく、古い動画には無いことがある
-NICONICO_THUMBNAIL_IDS = ("player", "largeUrl", "middleUrl", "url")
-# HLS の protocol 名。期限と大きさは Rust 側が一覧から決めるため、応答では None にする
-HLS_PROTOCOLS = ("m3u8", "m3u8_native")
-
-# Bandcamp の再生用 URL のホストの接尾辞と、期限 (unix 秒) を持つ問い合わせの鍵
-BANDCAMP_STREAM_HOST_SUFFIX = "bcbits.com"
-BANDCAMP_EXPIRY_PATTERN = re.compile(r"[?&]ts=(\d+)")
 
 # 応答のエラーメッセージの最大文字数
 MAX_ERROR_MESSAGE_CHARS = 500
@@ -265,12 +243,6 @@ FLAT_LIST_RESERVE_SECONDS = LIST_SOCKET_TIMEOUT_SECONDS * (EXTRACTOR_RETRIES + 1
 MAX_LIST_REDIRECTS = 3
 # 転送を表す yt-dlp の結果の種類
 LIST_REDIRECT_TYPES = ("url", "url_transparent")
-
-# 応答に含める項目 (formats などの巨大なデータは返さない)
-RESOLVE_KEYS = (
-	"id", "title", "duration", "thumbnail", "webpage_url", "url", "http_headers",
-	"ext", "acodec", "protocol", "format_id", "abr",
-)
 
 # 標準エラーへ出さない yt-dlp の警告 (本文にこの文字列を含むもの)
 # - "Missing required Data Sync ID": Cookie ありの web_music の解決で webpage の取得を省くと、要求のたびに出る。
@@ -417,6 +389,22 @@ def build_options(cachedir: str, cookies: str | None, user_agent: str | None) ->
 	return options
 
 
+def without_cookies(options: dict[str, Any]) -> dict[str, Any]:
+	"""
+	yt-dlp のオプションから、Cookie を読むもの (COOKIE_OPTION_KEYS) を除いた写しを返す。
+
+	Args:
+		options: YoutubeDL のオプション
+	Returns:
+		Cookie のオプションを除いた新しい辞書 (値は共有する)
+	Raises:
+		なし
+	Example:
+		without_cookies({"quiet": True, "cookiesfrombrowser": ("firefox",)}) -> {"quiet": True}
+	"""
+	return {key: value for key, value in options.items() if key not in COOKIE_OPTION_KEYS}
+
+
 def search_options(options: dict[str, Any]) -> dict[str, Any]:
 	"""
 	検索用の YoutubeDL のオプションを返す。一覧用と同じく要素を処理させず、Cookie を外して ytcfg の取得を省く。
@@ -433,7 +421,7 @@ def search_options(options: dict[str, Any]) -> dict[str, Any]:
 	Example:
 		search_options(build_options(".cache", "firefox", None))["extractor_args"] -> {"youtubetab": {"skip": ["webpage"]}}
 	"""
-	result = {key: value for key, value in options.items() if key not in COOKIE_OPTION_KEYS}
+	result = without_cookies(options)
 	result["extract_flat"] = "in_playlist"
 	result["noplaylist"] = False
 	result["extractor_args"] = {"youtubetab": {"skip": list(SEARCH_TAB_SKIP)}}
@@ -510,201 +498,6 @@ def make_runner(name: str) -> BoundedRunner:
 	return BoundedRunner(name, on_idle=reset_connections, idle_seconds=IDLE_RESET_SECONDS, clock=lambda: _now())
 
 
-def selected_available_at(info: dict[str, Any]) -> int | None:
-	"""
-	選ばれた形式の available_at (URL が使えるようになる UNIX 秒) を返す。
-	- requested_formats があれば、その音声の形式 (vcodec が none、無ければ先頭) を見る。無ければ info 本体を見る
-
-	Args:
-		info: yt-dlp の情報の辞書
-	Returns:
-		UNIX 秒の整数。無い、または数値でなければ None
-	Example:
-		selected_available_at({"available_at": 1793000123}) -> 1793000123
-	"""
-	source = info
-	requested = info.get("requested_formats")
-	if requested:
-		audio = [f for f in requested if isinstance(f, dict) and f.get("vcodec") in (None, "none")]
-		candidates = audio or [f for f in requested if isinstance(f, dict)]
-		if candidates:
-			source = candidates[0]
-	value = source.get("available_at")
-	if isinstance(value, bool) or not isinstance(value, (int, float)):
-		return None
-	return int(value)
-
-
-def video_id_from_url(url: str) -> str | None:
-	"""
-	動画の URL から動画 ID を取り出す。予備設定へ直接回す動画を見分けるのに使う。
-	- watch?v=<ID>、youtu.be/<ID>、/shorts/<ID> などの形に対応する。ホストの検査は validate_url で済ませておくこと
-	- ID の形 (VIDEO_ID_PATTERN) に合わなければ None (見分けられない URL は通常の経路で解決する)
-
-	Args:
-		url: 検査済みの動画の URL
-	Returns:
-		11 文字の動画 ID。取り出せなければ None
-	Raises:
-		なし
-	Example:
-		video_id_from_url("https://www.youtube.com/watch?v=jNQXAC9IVRw") -> "jNQXAC9IVRw"
-		video_id_from_url("https://youtu.be/jNQXAC9IVRw?t=1") -> "jNQXAC9IVRw"
-	"""
-	try:
-		parsed = urllib.parse.urlsplit(url)
-		host = (parsed.hostname or "").lower()
-	except ValueError:
-		return None
-	segments = [segment for segment in parsed.path.split("/") if segment]
-	if host in SHORT_URL_HOSTS:
-		candidate = segments[0] if segments else None
-	elif segments[:1] == ["watch"]:
-		candidate = next(iter(urllib.parse.parse_qs(parsed.query).get("v", [])), None)
-	elif len(segments) >= 2 and segments[0] in VIDEO_ID_PATH_PREFIXES:
-		candidate = segments[1]
-	else:
-		candidate = None
-	if candidate is None or not VIDEO_ID_PATTERN.fullmatch(candidate):
-		return None
-	return candidate
-
-
-def mix_playlist_id(url: str) -> str | None:
-	"""
-	動画 ID の無いミックスの URL なら、その再生リスト ID を返す。
-	- list の値が MIX_PLAYLIST_PREFIX で始まり、v が無い URL だけが対象 (v があれば yt-dlp がそのまま取れる)
-	- ホストの検査は validate_url で済ませておくこと
-
-	Args:
-		url: 検査済みの再生リストの URL
-	Returns:
-		ミックスの再生リスト ID。対象外なら None
-	Raises:
-		なし
-	Example:
-		mix_playlist_id("https://music.youtube.com/playlist?list=RDabc") -> "RDabc"
-		mix_playlist_id("https://www.youtube.com/playlist?list=PLabc") -> None
-	"""
-	try:
-		params = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
-	except ValueError:
-		return None
-	if params.get("v"):
-		return None
-	playlist_id = next(iter(params.get("list", [])), "")
-	return playlist_id if playlist_id.startswith(MIX_PLAYLIST_PREFIX) else None
-
-
-def first_mix_video_id(response: Any) -> str | None:
-	"""
-	/next API の応答から、ミックスの先頭の曲の動画 ID を取り出す。
-	- 曲の一覧 (MIX_CONTENTS_PATH) の中で、最初の MIX_VIDEO_RENDERER の動画 ID を返す (他の部品は飛ばす)
-	- 応答の形が想定と違う、または動画 ID の形 (VIDEO_ID_PATTERN) でなければ None (URL に入れないため)
-
-	Args:
-		response: /next API の応答 (JSON を読んだもの)
-	Returns:
-		11 文字の動画 ID。取り出せなければ None
-	Raises:
-		なし
-	Example:
-		first_mix_video_id(worker.flat.get_info_extractor("YoutubeTab")._extract_response(...)) -> "TPbZ3IQZ-68"
-	"""
-	node: Any = response
-	for key in MIX_CONTENTS_PATH:
-		if not isinstance(node, dict):
-			return None
-		node = node.get(key)
-	if not isinstance(node, list):
-		return None
-	for item in node:
-		renderer = item.get(MIX_VIDEO_RENDERER) if isinstance(item, dict) else None
-		if not isinstance(renderer, dict):
-			continue
-		video_id = renderer.get(MIX_VIDEO_ID_KEY)
-		return video_id if isinstance(video_id, str) and VIDEO_ID_PATTERN.fullmatch(video_id) else None
-	return None
-
-
-def bandcamp_expiry(stream_url: object) -> int | None:
-	"""
-	Bandcamp の再生用 URL (bcbits.com) の ts= を期限 (unix 秒) として読む。
-	- ホストが bcbits.com かそのサブドメインのときだけ読む。ほかのホストの ts= は期限にしない
-
-	Args:
-		stream_url: yt-dlp が返した再生用の URL
-	Returns:
-		期限の unix 秒。読めなければ None
-	Raises:
-		なし
-	Example:
-		bandcamp_expiry("https://t4.bcbits.com/stream/x?ts=1796035927&t=a") -> 1796035927
-	"""
-	if not isinstance(stream_url, str):
-		return None
-	try:
-		host = urllib.parse.urlparse(stream_url).hostname or ""
-	except ValueError:
-		return None
-	if host != BANDCAMP_STREAM_HOST_SUFFIX and not host.endswith("." + BANDCAMP_STREAM_HOST_SUFFIX):
-		return None
-	match = BANDCAMP_EXPIRY_PATTERN.search(stream_url)
-	return int(match.group(1)) if match else None
-
-
-def is_soundcloud_target(url: str) -> bool:
-	"""
-	検査済みの URL が SoundCloud のものか返す。
-
-	Args:
-		url: validate_url を通った URL
-	Returns:
-		SoundCloud の曲・プレイリストの URL なら True
-	Example:
-		is_soundcloud_target("https://soundcloud.com/forss/flickermood") -> True
-	"""
-	parsed = urllib.parse.urlparse(url)
-	return parsed.hostname is not None and is_soundcloud_url(parsed.hostname, parsed.path, parsed.query)
-
-
-def is_niconico_target(url: str) -> bool:
-	"""
-	検査済みの URL がニコニコ動画のものか返す。
-
-	Args:
-		url: validate_url を通した URL
-	Returns:
-		ニコニコ動画の動画・マイリストの URL なら True
-	Raises:
-		なし
-	Example:
-		is_niconico_target("https://www.nicovideo.jp/watch/sm9") -> True
-	"""
-	parsed = urllib.parse.urlparse(url)
-	return parsed.hostname is not None and is_niconico_url(parsed.hostname, parsed.path)
-
-
-def is_youtube_target(url: str) -> bool:
-	"""
-	検査済みの URL が YouTube のもの (ホストが ALLOWED_HOSTS) か返す。パスの形は見ない。
-
-	Args:
-		url: validate_url を通った URL
-	Returns:
-		YouTube の URL なら True。Bandcamp・SoundCloud と、解釈できない URL は False
-	Raises:
-		なし
-	Example:
-		is_youtube_target("https://youtu.be/jNQXAC9IVRw") -> True
-	"""
-	try:
-		host = urllib.parse.urlsplit(url).hostname
-	except ValueError:
-		return False
-	return host is not None and host in ALLOWED_HOSTS
-
-
 def forget_player_url_after(error: Exception) -> None:
 	"""
 	解決の失敗が、覚えたプレイヤーの版によるものかもしれないときだけ、プレイヤーの URL の記憶を捨てる。
@@ -766,54 +559,6 @@ def is_unreliable_not_found(error: Exception, url: str, cookies: bool) -> bool:
 	return cookies and classify_error(str(error)) == "not_found" and is_youtube_target(url)
 
 
-def expiry_from_url(stream_url: object) -> int | None:
-	"""
-	再生用 URL から期限 (unix 秒) を取り出す。YouTube の expire、無ければ Bandcamp の ts。
-
-	Args:
-		stream_url: 再生用の URL (文字列以外や None は期限なし)
-	Returns:
-		期限、取り出せなければ None
-	Example:
-		expiry_from_url("https://x.invalid/a?expire=99") -> 99
-	"""
-	match = re.search(r"[?&/]expire[=/](\d+)", stream_url if isinstance(stream_url, str) else "")
-	return int(match.group(1)) if match else bandcamp_expiry(stream_url)
-
-
-def stream_result(info: dict[str, Any], used_fallback: bool, length_from_list: bool = False) -> dict[str, Any]:
-	"""
-	yt-dlp の 1 曲の情報から resolve の応答の result を組み立てる。
-	- 概算 (filesize_approx) は使わない。Rust 側が byte 単位で Range を取るため、正確な値だけ返す。
-		正確な値が無ければ None を返し、Rust 側が Range 要求で全長を得る
-	- length_from_list が True で、プロトコルが HLS (HLS_PROTOCOLS) なら filesize と expires_at を None にする
-		(Rust 側が一覧から決める)
-
-	Args:
-		info: yt-dlp の情報の辞書 (1 曲)
-		used_fallback: 予備設定 (Cookie なしを含む) で取得したか。応答の fallback になる
-		length_from_list: HLS の長さと期限を一覧に任せるか (SoundCloud)
-	Returns:
-		RESOLVE_KEYS と filesize、expires_at、is_live、available_at、fallback、hls_cookie (常に None) を含む辞書
-	Raises:
-		なし
-	Example:
-		stream_result({"url": "https://x.invalid/a?expire=99", "protocol": "https"}, False)["expires_at"] -> 99
-	"""
-	result = {key: info.get(key) for key in RESOLVE_KEYS}
-	if length_from_list and info.get("protocol") in HLS_PROTOCOLS:
-		result["filesize"] = None
-		result["expires_at"] = None
-	else:
-		result["filesize"] = info.get("filesize") or None
-		result["expires_at"] = expiry_from_url(info.get("url"))
-	result["is_live"] = bool(info.get("is_live"))
-	result["available_at"] = selected_available_at(info)
-	result["fallback"] = used_fallback
-	result["hls_cookie"] = None
-	return result
-
-
 def collect_entries(raw: Any, limit: int) -> tuple[list[dict[str, Any]], bool]:
 	"""
 	yt-dlp の一覧の要素を 1 件ずつ読み、id、title、duration だけの辞書にする。
@@ -855,58 +600,6 @@ def collect_entries(raw: Any, limit: int) -> tuple[list[dict[str, Any]], bool]:
 				item["url"] = url
 			entries.append(item)
 	return entries, False
-
-
-def niconico_hls_cookie(cookies: object) -> str | None:
-	"""
-	ニコニコ動画の形式の cookies (Set-Cookie 風の 1 つの文字列) から、domand_bid だけを取り出す。
-	- ほかの Cookie (ログインの user_session など) と属性 (Domain、Path、Expires) は捨てる
-
-	Args:
-		cookies: yt-dlp の形式の cookies の値
-	Returns:
-		"domand_bid=<値>"。文字列でない、または domand_bid が無ければ None
-	Raises:
-		なし
-	Example:
-		niconico_hls_cookie("nicosid=a; Path=/; domand_bid=b; Expires=1") -> "domand_bid=b"
-	"""
-	if not isinstance(cookies, str):
-		return None
-	prefix = f"{NICONICO_HLS_COOKIE_NAME}="
-	for part in cookies.split(";"):
-		part = part.strip()
-		if part.startswith(prefix) and len(part) > len(prefix):
-			return part
-	return None
-
-
-def niconico_thumbnail(info: dict[str, Any]) -> Any:
-	"""
-	ニコニコ動画の解決結果から、カードに出すサムネイルの URL を選ぶ。
-	- thumbnails のうち id が NICONICO_THUMBNAIL_IDS にあり、url が文字列のものを、その並びの順に探す
-	- 1 つも無ければ yt-dlp が選んだ thumbnail (ogp) をそのまま返す
-
-	Args:
-		info: yt-dlp の情報の辞書 (ニコニコ動画の 1 本)
-	Returns:
-		サムネイルの URL。候補が無ければ info の thumbnail (None や文字列以外もありうる)
-	Raises:
-		なし
-	Example:
-		niconico_thumbnail({"thumbnails": [{"id": "player", "url": "https://a.invalid/p"}]}) -> "https://a.invalid/p"
-	"""
-	thumbnails = info.get("thumbnails")
-	if isinstance(thumbnails, list):
-		by_id = {
-			item.get("id"): item.get("url")
-			for item in thumbnails
-			if isinstance(item, dict) and isinstance(item.get("url"), str) and item.get("url")
-		}
-		for thumbnail_id in NICONICO_THUMBNAIL_IDS:
-			if thumbnail_id in by_id:
-				return by_id[thumbnail_id]
-	return info.get("thumbnail")
 
 
 class SoundCloudStderrLogger(StderrLogger):
@@ -954,7 +647,7 @@ class Worker:
 		# 検索用のインスタンス (Cookie なし、ytcfg の取得を省く)。メインスレッドだけが使う
 		self.searcher = yt_dlp.YoutubeDL(search_options(options))
 		# SoundCloud 用の設定。Cookie を含めない。インスタンスは最初の SoundCloud の要求で作る (メインスレッドだけが使う)
-		soundcloud_base = {key: value for key, value in options.items() if key not in COOKIE_OPTION_KEYS}
+		soundcloud_base = without_cookies(options)
 		# yt-dlp の失敗の文言や警告に限定公開の鍵が入るため、伏せるロガーに替える
 		if isinstance(soundcloud_base.get("logger"), StderrLogger):
 			soundcloud_base["logger"] = SoundCloudStderrLogger()
@@ -986,9 +679,7 @@ class Worker:
 		# Cookie 関連の失敗で使う、予備設定から Cookie を外した設定。Cookie を使っていなければ作らない
 		self._cookieless_base: dict[str, Any] | None = None
 		if self._fallback_base is not None and any(key in self._stream_base for key in COOKIE_OPTION_KEYS):
-			self._cookieless_base = {
-				key: value for key, value in self._fallback_base.items() if key not in COOKIE_OPTION_KEYS
-			}
+			self._cookieless_base = without_cookies(self._fallback_base)
 		self._cookieless_runner = make_runner(COOKIELESS_THREAD_NAME)
 		# プレイヤーの URL の取り直しは専用のスレッドで行い、メインスレッドは待たない (インスタンスはそのスレッドで作る)
 		self._refresh_runner = make_runner(PLAYER_REFRESH_THREAD_NAME)
@@ -1582,12 +1273,14 @@ class Worker:
 		- 温めの成否によらず、終えた時刻を「前の通信」とする (温めた直後の要求で再び張り直さない。
 			失敗しても次の要求は抽出時に接続し直すだけで、ping のたびに温め直さない)
 		- プレイヤーの URL の取り直しは、要求の中で期限切れの URL を使ったときだけ、専用のスレッドへ投げる
-			(iframe_api の 1 回。版が替わっていれば STS も求める)。メインスレッドは待たない (_start_player_refresh)
+			(iframe_api の 1 回。版が替わっていれば STS と常駐 Deno も準備する)。メインスレッドは待たない (_start_player_refresh)
+		- 前の取り直しが準備した常駐 Deno があれば、解決をしていないここで切り替える
 		- 例外は送出しない (失敗は標準エラーへ記録し、次の要求は通常どおり処理する)
 
 		Example:
 			out.write(encode_response(response)); out.flush(); worker.after_response()
 		"""
+		speedups.promote_prepared_player()
 		self._rewarm_after_idle()
 		if speedups.player_url_refresh_due():
 			self._start_player_refresh(include_missing=False, with_sts=True)
@@ -1603,7 +1296,7 @@ class Worker:
 
 		Args:
 			include_missing: 覚えていないときも取るか (温め)
-			with_sts: 版が替わったときに STS も求めるか
+			with_sts: 版が替わったときに STS と常駐 Deno も準備するか
 		Returns:
 			投げたら True
 		Raises:
@@ -1615,7 +1308,7 @@ class Worker:
 			return False
 		# iframe_api とプレイヤーの JS は Cookie によらないため外す (このスレッドで Firefox の Cookie を読み込まない)。
 		# プレイヤーの種類を選ぶ設定 (player_js_variant など) は解決用と同じになる
-		base = {key: value for key, value in self._stream_base.items() if key not in COOKIE_OPTION_KEYS}
+		base = without_cookies(self._stream_base)
 
 		def refresh(cache: dict[str | None, Any]) -> None:
 			"""取り直しのスレッドの中で取り直し、門に結果を返す。Args: cache はそのスレッドの辞書"""
@@ -1667,15 +1360,17 @@ class Worker:
 		待機中のワーカーを温める (op が warm)。Bot が待機中のギルドの VC に人が入ったときに Rust 側が送る。
 		- 放置の判定 (_idle) を満たせば、メインスレッドの接続をすべて閉じ、解決用と検索用の接続を張り直す
 			(Cookie があれば解決用は music.youtube.com の API のホスト)。形式を固定した分と一覧用は閉じるだけで、使うときに張る
-		- プレイヤーの URL が期限切れか、覚えていなければ、取り直しを専用のスレッドへ投げる (待たない。STS は求めない)
-		- YouTube への要求は WARM_MAX_REQUESTS 回まで。プレイヤーの URL の取り直しを先に数え、残りで接続を張る
+		- プレイヤーの URL を覚えていなければ、取得を専用のスレッドへ投げる (待たない。STS は求めない)
+		- 覚えた URL が期限切れなだけなら取り直さない。次の解決はその URL ですぐ通り、取り直しはその応答の後に行う
+			(ここで取り直すと、版が替わっていたときに、次の解決が新しいプレイヤーの取得と読み込みを待つことになる)
+		- YouTube への要求は WARM_MAX_REQUESTS 回まで。プレイヤーの URL の取得を先に数え、残りで接続を張る
 		- 何もすることが無ければ通信せずにすぐ返す
 		- 放置の後に温めたら「前の通信」を今にし、ping の後の温め (after_response) は次の要求まで行わない
 		- 接続の失敗は記録して続ける (使うときに接続し直すだけ)
 
 		Returns:
-			reconnected (接続を閉じて張り直したか)、player_url ("refreshing" 取り直しを投げた、"fresh" 取り直す必要が無い、
-			"skipped" 取り直しが実行中か失敗の直後で投げなかった)、requests (送る要求の回数の目安)、elapsed (秒) を含む辞書
+			reconnected (接続を閉じて張り直したか)、player_url ("refreshing" 取得を投げた、"fresh" 取る必要が無い、
+			"skipped" 取得が実行中か失敗の直後で投げなかった)、requests (送る要求の回数の目安)、elapsed (秒) を含む辞書
 		Raises:
 			なし
 		Example:
@@ -1687,7 +1382,7 @@ class Worker:
 			reset_connections(self._main_instances())
 		player = "fresh"
 		used = 0
-		if speedups.player_url_refresh_needed(include_missing=True):
+		if speedups.player_url_missing():
 			if self._start_player_refresh(include_missing=True, with_sts=False):
 				player = "refreshing"
 				used = WARM_PLAYER_REFRESH_REQUESTS
