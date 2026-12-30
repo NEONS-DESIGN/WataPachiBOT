@@ -4,10 +4,14 @@
 const POLL_MS = 2000; // サーバーの一覧を開いているときの更新の間隔
 const SLOW_POLL_MS = 10000; // ほかの画面を開いているときの間隔
 const LOG_POLL_MS = 5000; // ログの自動の更新の間隔
+const LOG_END_PX = 40; // 末尾を見ているとみなす、下端からの距離
 const TOAST_MS = 5000; // 知らせを出しておく時間
+const TOAST_MAX = 4; // 続けて出しておく知らせの数。超えたら一番下 (最も古いもの) から消す
+const TOAST_FADE_MS = 200; // 知らせが薄れて消えるまでの時間。app.css の .toast と合わせる
 const RESTART_CHECK_MS = 1500; // 再起動の後に、戻ったか確かめる間隔
 const RESTART_LIMIT_MS = 120000; // 再起動の後に、戻るのを待つ上限
 const LATE_RESULT_SECS = 60; // 受け付けた操作の結果を出しておく時間
+const VOLUME = { min: 1, max: 200, minor: 10, major: 50, normal: 100 }; // 音量の範囲、目盛りの間隔、標準の値 (百分率)
 
 const STATES = {
 	idle: ["未接続", ""],
@@ -19,7 +23,7 @@ const STATES = {
 	busy: ["応答待ち", "warn"],
 };
 
-const state = { csrf: null, overview: null, fetchedAt: 0, online: true, restarting: false, timer: 0, cards: new Map(), view: "", leaveView: null };
+const state = { csrf: null, overview: null, fetchedAt: 0, online: true, restarting: false, timer: 0, cards: new Map(), detail: null, view: "", leaveView: null };
 const $ = (id) => document.getElementById(id);
 
 /** 要素を作る。props の on で始まる名前は聞き手、ほかは属性かプロパティ。children の文字列は文字として入る。 */
@@ -72,11 +76,26 @@ async function api(path, body) {
 	return data;
 }
 
-/** 画面の隅に知らせを出す。 */
+/** 画面の中央の下に知らせを出す。新しいものほど上に積む。 */
 function toast(text, bad = false) {
+	const box = $("toasts");
+	if (document.querySelector("dialog[open]")) {
+		// 開いている窓より手前に出し直す
+		box.hidePopover();
+		box.showPopover();
+	}
 	const node = el("div", { class: bad ? "toast bad" : "toast" }, text);
-	$("toasts").append(node);
-	setTimeout(() => node.remove(), TOAST_MS);
+	box.append(node);
+	// 窓の外は読み上げられないため、窓の中にも同じ文を入れる
+	state.detail?.say(text);
+	const staying = [...box.children].filter((child) => !child.classList.contains("leaving"));
+	for (const old of staying.slice(0, Math.max(0, staying.length - TOAST_MAX))) dismiss(old);
+	setTimeout(() => dismiss(node), TOAST_MS);
+}
+
+function dismiss(node) {
+	node.classList.add("leaving");
+	setTimeout(() => node.remove(), TOAST_FADE_MS);
 }
 
 /** 失敗を知らせる。ログインの切れは、ログインの画面で分かるので出さない。 */
@@ -156,6 +175,7 @@ function setOnline(online) {
 	if (state.online === online) return;
 	state.online = online;
 	renderBanners();
+	state.detail?.setOnline(online);
 }
 
 function showLogin() {
@@ -196,6 +216,8 @@ async function login(event) {
 }
 
 async function start() {
+	$("toasts").showPopover();
+	setupDetail();
 	$("login-form").addEventListener("submit", login);
 	$("restart").addEventListener("click", () => restart().catch(report));
 	$("logout").addEventListener("click", async () => {
@@ -313,6 +335,7 @@ const VIEWS = { guilds: openGuilds, config: openConfig, logs: openLogs, status: 
 function openView(name) {
 	state.leaveView?.();
 	state.leaveView = null;
+	closeDetail();
 	state.view = name;
 	$("view").replaceChildren();
 }
@@ -352,51 +375,137 @@ function renderGuilds() {
 		return card.node;
 	});
 	for (const id of state.cards.keys()) if (!guilds.some((guild) => guild.id === id)) state.cards.delete(id);
-	const now = [...$("view").children];
-	// 並びが同じなら差し替えない (入力と開いた欄を保つ)
-	if (now.length === nodes.length && nodes.every((node, at) => node === now[at])) return;
-	$("view").replaceChildren(...(nodes.length ? nodes : [el("p", { class: "muted" }, "入っているサーバーがありません")]));
+	if (state.detail) {
+		const shownGuild = findGuild(state.detail.id);
+		if (shownGuild) state.detail.update(shownGuild);
+		else closeDetail();
+	}
+	const now = [...($("view").querySelector(".cards")?.children ?? [])];
+	// 並びが同じなら差し替えない (押しかけのボタンとフォーカスを保つ)
+	if (now.length && now.length === nodes.length && nodes.every((node, at) => node === now[at])) return;
+	$("view").replaceChildren(nodes.length ? el("div", { class: "cards" }, nodes) : el("p", { class: "muted" }, "入っているサーバーがありません"));
 }
+
+const findGuild = (id) => state.overview?.guilds.find((guild) => guild.id === id);
 
 /** 1 秒ごとに、再生中の位置を手元で進める。 */
 function tick() {
 	for (const card of state.cards.values()) card.tick();
+	state.detail?.tick();
 }
 
-function guildCard(id) {
-	let guild = null;
-	const path = `/api/guilds/${id}`;
-	const operate = async (body) => {
-		const result = await api(`${path}/operate`, body);
-		toast(result.message, result.outcome === "rejected");
-		await poll();
-	};
+/** サーバーへの操作を送り、結果を知らせて一覧を読み直す。 */
+async function operateGuild(id, body) {
+	const result = await api(`/api/guilds/${id}/operate`, body);
+	toast(result.message, result.outcome === "rejected");
+	await poll();
+}
 
+/** カードと詳細の両方に出す部分 (名前、状態、曲、よく使う操作、後から届く結果)。 */
+function guildBasics(id) {
+	let guild = null;
 	const name = el("h2");
 	const status = el("span", { class: "badge" });
-	const place = el("span", { class: "muted" });
+	const place = el("p", { class: "muted place" });
 	const title = el("p", { class: "track-title" });
-	const time = el("span", { class: "muted time" });
+	const time = el("p", { class: "muted time" });
 	const bar = el("progress", { max: 1, value: 0, "aria-label": "再生の位置" });
-	const track = el("div", { class: "track" }, title, el("div", { class: "row spread" }, time), bar);
+	const track = el("div", { class: "track" }, title, time, bar);
 	const late = el("p", { class: "result" });
+	const pause = button("一時停止", () => operateGuild(id, { op: "pause" }), {}, "pause");
+	const resume = button("再開", () => operateGuild(id, { op: "resume" }), {}, "play");
+	const skip = button("スキップ", () => operateGuild(id, { op: "skip" }), {}, "skip");
 
-	const pause = button("一時停止", () => operate({ op: "pause" }), {}, "pause");
-	const resume = button("再開", () => operate({ op: "resume" }), {}, "play");
-	const skip = button("スキップ", () => operate({ op: "skip" }), {}, "skip");
+	function showTime() {
+		const playing = guild?.track;
+		if (!playing) return;
+		const passed = guild.state === "playing" && playing.started ? (Date.now() - state.fetchedAt) / 1000 : 0;
+		const at = Math.min(playing.position_secs + passed, playing.duration_secs ?? Infinity);
+		time.textContent = playing.started ? `${duration(at)} / ${duration(playing.duration_secs)}` : "準備しています";
+		bar.hidden = !playing.duration_secs;
+		bar.value = playing.duration_secs ? at / playing.duration_secs : 0;
+	}
+
+	function update(next) {
+		guild = next;
+		name.textContent = guild.name;
+		badge(status, ...(guild.lingering ? ["次の曲を待っています", ""] : STATES[guild.state] ?? [guild.state, ""]));
+		place.textContent = guild.voice ? `${guild.voice.name} (${guild.voice.listeners}人)` : "";
+		track.hidden = !guild.track;
+		title.textContent = guild.track?.title ?? "";
+		showTime();
+		pause.hidden = guild.state !== "playing";
+		resume.hidden = guild.state !== "paused";
+		skip.hidden = !guild.track || guild.state === "recovering";
+		const result = guild.last_result;
+		const fresh = result && Date.now() / 1000 - result.at < LATE_RESULT_SECS;
+		late.hidden = !fresh;
+		late.className = `result ${result?.ok ? "ok" : "bad"}`;
+		late.textContent = fresh ? result.message : "";
+	}
+	return { name, status, place, track, late, transport: [pause, resume, skip], update, tick: showTime };
+}
+
+/** 一覧に並べるカード。詳しい操作は詳細の窓に置く。 */
+function guildCard(id) {
+	const basics = guildBasics(id);
+	const facts = el("p", { class: "muted" });
+	const more = el("button", { type: "button", class: "more", "aria-haspopup": "dialog", onclick: () => openDetail(id) }, icon("more"), el("span", {}, "詳細"));
+	const node = el("section", { class: "panel card" },
+		el("div", { class: "card-head" }, basics.name, basics.status),
+		basics.place, basics.track, basics.late,
+		el("div", { class: "card-foot" }, facts, el("div", { class: "row" }, basics.transport, more)));
+	const update = (guild) => {
+		basics.update(guild);
+		facts.textContent = `キュー ${guild.queue ?? 0}曲 ・ 音量 ${guild.volume_percent ?? 100}%${guild.loop ? " ・ ループ中" : ""}`;
+		more.setAttribute("aria-label", `${guild.name} の詳細`);
+	};
+	return { node, update, tick: basics.tick };
+}
+
+function openDetail(id) {
+	const guild = findGuild(id);
+	const dialog = $("detail");
+	if (!guild || dialog.open) return;
+	state.detail = guildDetail(id);
+	dialog.replaceChildren(state.detail.node);
+	state.detail.update(guild);
+	dialog.showModal();
+}
+
+function closeDetail() {
+	if ($("detail").open) $("detail").close();
+}
+
+/** 詳細の窓の開け閉めの準備。枠の外で押して離したときだけ閉じる (音量のつまみを枠の外で離しても閉じないように)。 */
+function setupDetail() {
+	const dialog = $("detail");
+	let pressedOutside = false;
+	dialog.addEventListener("pointerdown", (event) => { pressedOutside = event.target === dialog; });
+	dialog.addEventListener("click", (event) => { if (pressedOutside && event.target === dialog) dialog.close(); });
+	dialog.addEventListener("close", () => {
+		state.detail = null;
+		dialog.replaceChildren();
+	});
+}
+
+/** サーバーの詳細。上に再生と操作、下にキュー・履歴・設定のタブ。 */
+function guildDetail(id) {
+	let guild = null;
+	const path = `/api/guilds/${id}`;
+	const operate = (body) => operateGuild(id, body);
+	const basics = guildBasics(id);
+	basics.name.id = "detail-title";
+	const offline = el("p", { class: "error", hidden: state.online }, "Bot に接続できません。再接続しています");
+	const live = el("p", { class: "sr-only", role: "status" });
 	const loop = button("ループ", () => operate({ op: "loop" }), {}, "loop");
 	const rejoin = button("再参加", () => operate({ op: "rejoin" }));
 	const move = button("移動", () => chooseChannel("move"));
 	const join = button("参加", () => chooseChannel("join"), { class: "primary" });
 	const leave = button("退出", leaveGuild, {}, "leave");
-	const level = el("output");
-	const volume = el("input", {
-		type: "range", min: 1, max: 200, step: 1, "aria-label": "音量",
-		oninput: () => { level.textContent = `${volume.value}%`; },
-		onchange: () => operate({ op: "volume", percent: Number(volume.value) }).catch(report),
-	});
+	const volume = volumeControl((percent) => operate({ op: "volume", percent }));
 
-	const queue = pagedList("キュー", `${path}/queue`, (item, number, reload) => el("li", {},
+	const queue = pagedList(`${path}/queue`, (item, number, reload) => el("li", {},
 		el("span", { class: "number" }, String(number)),
 		el("span", { class: "grow" }, item.title, el("span", { class: "muted" }, ` ${duration(item.duration_secs)}${item.requester ? ` ・ ${item.requester}` : ""}`)),
 		button("削除", async () => {
@@ -414,17 +523,24 @@ function guildCard(id) {
 			await operate({ op: "clear" });
 			await queue.reload();
 		}, { class: "danger" }));
-	const past = pagedList("履歴", `${path}/history`, (item) => el("li", {},
+	const past = pagedList(`${path}/history`, (item) => el("li", {},
 		el("span", { class: "grow" }, item.title, el("span", { class: "muted" }, ` ${duration(item.duration_secs)}${item.requester ? ` ・ ${item.requester}` : ""}`)),
 		el("span", { class: "muted" }, when(item.played_at))), "履歴はありません");
 	const settings = guildSettings(path);
+	const tabs = tabView("サーバーの詳細の切り替え", [
+		{ label: "キュー", node: queue.node, load: queue.load },
+		{ label: "履歴", node: past.node, load: past.load },
+		{ label: "設定", node: settings.node, load: settings.load },
+	]);
 
-	const node = el("section", { class: "panel guild" },
-		el("div", { class: "row spread" }, name, el("div", { class: "row" }, place, status)),
-		track,
-		el("div", { class: "row" }, pause, resume, skip, loop, el("label", { class: "volume" }, "音量", volume, level)),
-		el("div", { class: "row" }, join, rejoin, move, leave),
-		late, queue.node, past.node, settings);
+	const close = el("button", { type: "button", onclick: closeDetail }, icon("close"), el("span", {}, "閉じる"));
+	const node = el("div", { class: "detail" },
+		el("div", { class: "detail-top" },
+			el("div", { class: "detail-head" }, el("div", { class: "detail-name" }, basics.name, basics.status), close),
+			offline, basics.place, basics.track,
+			el("div", { class: "row" }, basics.transport, loop, join, rejoin, move, leave),
+			volume.node, basics.late, live),
+		tabs.bar, ...tabs.panels);
 
 	async function leaveGuild() {
 		const answer = await ask({
@@ -473,87 +589,130 @@ function guildCard(id) {
 		await operate(op === "join" ? { op, voice: voice.value, text: text.value } : { op, voice: voice.value });
 	}
 
-	function showTime() {
-		const playing = guild.track;
-		if (!playing) return;
-		const passed = guild.state === "playing" && playing.started ? (Date.now() - state.fetchedAt) / 1000 : 0;
-		const at = Math.min(playing.position_secs + passed, playing.duration_secs ?? Infinity);
-		time.textContent = playing.started ? `${duration(at)} / ${duration(playing.duration_secs)}` : "準備しています";
-		bar.hidden = !playing.duration_secs;
-		bar.value = playing.duration_secs ? at / playing.duration_secs : 0;
-	}
-
 	function update(next) {
 		const before = guild;
 		guild = next;
-		name.textContent = guild.name;
-		badge(status, ...(guild.lingering ? ["次の曲を待っています", ""] : STATES[guild.state] ?? [guild.state, ""]));
-		place.textContent = guild.voice ? `${guild.voice.name} (${guild.voice.listeners}人)` : "";
-		track.hidden = !guild.track;
-		title.textContent = guild.track?.title ?? "";
-		showTime();
+		basics.update(guild);
 		const idle = guild.state === "idle";
-		const busy = guild.state === "busy";
-		pause.hidden = guild.state !== "playing";
-		resume.hidden = guild.state !== "paused";
-		skip.hidden = !guild.track || guild.state === "recovering";
 		join.hidden = !idle || !guild.queue;
 		rejoin.hidden = move.hidden = !["playing", "paused", "preparing"].includes(guild.state);
-		leave.hidden = idle || busy;
+		leave.hidden = idle || guild.state === "busy";
 		loop.classList.toggle("on", Boolean(guild.loop));
 		loop.setAttribute("aria-pressed", String(Boolean(guild.loop)));
-		if (document.activeElement !== volume) {
-			volume.value = guild.volume_percent ?? 100;
-			level.textContent = `${volume.value}%`;
-		}
-		const result = guild.last_result;
-		const fresh = result && Date.now() / 1000 - result.at < LATE_RESULT_SECS;
-		late.hidden = !fresh;
-		late.className = `result ${result?.ok ? "ok" : "bad"}`;
-		late.textContent = fresh ? result.message : "";
-		queue.count(guild.queue ?? 0);
-		if (before && (before.queue !== guild.queue || before.track?.title !== guild.track?.title)) {
-			queue.refresh();
-			past.refresh();
+		volume.update(guild.volume_percent ?? 100);
+		tabs.rename(0, `キュー ${guild.queue ?? 0}曲`);
+		if (!before) tabs.select(0);
+		else if (before.queue !== guild.queue || before.track?.title !== guild.track?.title) {
+			for (const list of [queue, past]) if (!list.node.hidden) list.reload().catch(report);
 		}
 	}
-	return { node, update, tick: showTime };
+	return {
+		id, node, update,
+		tick: basics.tick,
+		setOnline: (online) => { offline.hidden = online; },
+		say: (text) => { live.textContent = text; },
+	};
 }
 
-/** 開いたときに読み、50 件ずつ送る一覧。 */
-function pagedList(label, path, row, empty) {
-	const summary = el("summary", {}, label);
+/** 目盛りの付いた音量のバー。離したときに change へ百分率を渡す。 */
+function volumeControl(change) {
+	const level = el("output");
+	const input = el("input", {
+		type: "range", min: VOLUME.min, max: VOLUME.max, step: 1, "aria-label": "音量",
+		oninput: () => show(),
+		onchange: () => change(Number(input.value)).catch(report),
+	});
+	const ratio = (percent) => (percent - VOLUME.min) / (VOLUME.max - VOLUME.min);
+	const show = () => {
+		level.textContent = `${input.value}%`;
+		input.setAttribute("aria-valuetext", `${input.value}%`);
+		input.style.setProperty("--ratio", ratio(Number(input.value)));
+	};
+	const mark = (percent) => {
+		const major = percent === VOLUME.min || percent % VOLUME.major === 0;
+		const node = el("span", { class: `${major ? "major" : ""} ${percent === VOLUME.normal ? "normal" : ""}` }, major ? String(percent) : null);
+		// 要素の style 属性は CSP で効かないため、スクリプトから値を入れる
+		node.style.left = `${ratio(percent) * 100}%`;
+		return node;
+	};
+	const marks = [mark(VOLUME.min)];
+	for (let percent = VOLUME.minor; percent <= VOLUME.max; percent += VOLUME.minor) marks.push(mark(percent));
+	const node = el("div", { class: "volume" }, el("span", {}, "音量"),
+		el("div", { class: "slider" }, input, el("div", { class: "scale", "aria-hidden": "true" }, marks)), level);
+	return {
+		node,
+		update: (percent) => {
+			if (document.activeElement === input) return;
+			input.value = percent;
+			show();
+		},
+	};
+}
+
+/** タブの並び。選んだタブの中身だけを出し、選ぶたびに load で読み直す。左右の矢印と Home・End でも移れる。 */
+function tabView(label, items) {
+	const buttons = items.map((item, at) => el("button", {
+		type: "button", role: "tab", id: `detail-tab-${at}`, "aria-controls": `detail-panel-${at}`, onclick: () => select(at),
+	}, item.label));
+	const panels = items.map((item, at) => {
+		item.node.id = `detail-panel-${at}`;
+		item.node.setAttribute("role", "tabpanel");
+		item.node.setAttribute("aria-labelledby", `detail-tab-${at}`);
+		return item.node;
+	});
+	const bar = el("div", {
+		class: "detail-tabs", role: "tablist", "aria-label": label,
+		onkeydown: (event) => {
+			const now = buttons.indexOf(document.activeElement);
+			const last = buttons.length - 1;
+			const wanted = { ArrowRight: now === last ? 0 : now + 1, ArrowLeft: now === 0 ? last : now - 1, Home: 0, End: last }[event.key];
+			if (now < 0 || wanted === undefined) return;
+			event.preventDefault();
+			buttons[wanted].focus();
+			select(wanted);
+		},
+	}, buttons);
+	function select(wanted) {
+		buttons.forEach((node, at) => {
+			node.setAttribute("aria-selected", String(at === wanted));
+			node.tabIndex = at === wanted ? 0 : -1;
+			panels[at].hidden = at !== wanted;
+		});
+		items[wanted].load().catch(report);
+	}
+	return { bar, panels, select, rename: (at, text) => { buttons[at].textContent = text; } };
+}
+
+/** 50 件ずつ送る一覧。 */
+function pagedList(path, row, empty) {
 	const list = el("ul", { class: "list" });
 	const range = el("span", { class: "muted" });
 	const tools = el("div", { class: "row" });
-	let offset = 0;
 	const back = button("前へ", () => load(offset - page));
 	const next = button("次へ", () => load(offset + page));
+	let offset = 0;
 	let page = 50;
-	const node = el("details", { ontoggle: () => { if (node.open) load(0).catch(report); } }, summary,
-		el("div", { class: "stack" }, tools, list, el("div", { class: "row" }, back, next, range)));
+	const node = el("div", { class: "tab-panel" }, tools, list, el("div", { class: "row" }, back, next, range));
 
-	async function load(from) {
+	async function load(from = 0) {
+		const before = offset;
 		const data = await api(`${path}?offset=${Math.max(0, from)}`);
 		if (!data.items.length && data.total && data.offset) return load(data.offset - data.page);
 		({ offset, page } = data);
 		list.replaceChildren(...data.items.map((item, at) => row(item, offset + at + 1, () => load(offset))));
 		if (!data.items.length) list.append(el("li", { class: "muted" }, empty));
+		if (offset !== before) list.scrollTop = 0;
 		back.hidden = offset === 0;
 		next.hidden = offset + data.items.length >= data.total;
 		range.textContent = data.total ? `${offset + 1}〜${offset + data.items.length} / ${data.total}` : "";
 		tools.hidden = !data.total;
 	}
-	return {
-		node, tools,
-		reload: () => load(offset),
-		refresh: () => { if (node.open) load(offset).catch(report); },
-		count: (n) => { summary.textContent = `${label} ${n}曲`; },
-	};
+	return { node, tools, load: () => load(0), reload: () => load(offset) };
 }
 
+/** サーバーごとの設定の欄。load で今の値を読む。 */
 function guildSettings(path) {
-	const body = el("div", { class: "stack" });
+	const body = el("div", { class: "tab-panel fields" });
 	const save = async (item, value) => {
 		toast((await api(`${path}/settings`, { item, value })).message);
 		await load();
@@ -583,8 +742,7 @@ function guildSettings(path) {
 					if (admin.reportValidity()) await save("admin_add", admin.value.trim());
 				})))));
 	}
-	const node = el("details", { ontoggle: () => { if (node.open) load().catch(report); } }, el("summary", {}, "サーバーの設定"), body);
-	return node;
+	return { node: body, load };
 }
 
 // ---- 設定 ----
@@ -761,49 +919,127 @@ function configHistory() {
 
 // ---- ログ ----
 
+/** 前の行の並びの先頭をいくつ捨てれば、後の並びの頭に重なるか。重ならなければ -1。 */
+function droppedLines(before, after) {
+	for (let drop = 0; drop < before.length; drop += 1) {
+		const kept = before.length - drop;
+		if (kept <= after.length && before[drop] === after[0] && before.every((line, at) => at < drop || line === after[at - drop])) return drop;
+	}
+	return -1;
+}
+
 async function openLogs() {
 	const date = el("select", { "aria-label": "日付" });
 	const level = el("select", { "aria-label": "表示する行" },
 		el("option", { value: "" }, "すべて"), el("option", { value: "WARN" }, "警告とエラー"), el("option", { value: "ERROR" }, "エラーだけ"));
 	const word = el("input", { type: "search", placeholder: "文字で絞り込む", "aria-label": "文字で絞り込む" });
-	const auto = el("input", { type: "checkbox" });
-	const log = el("pre", { class: "log", tabIndex: 0 });
+	const auto = el("input", { type: "checkbox", checked: true });
+	const log = el("pre", { class: "log", tabIndex: 0, "aria-label": "ログの本文" });
+	const jump = el("button", { type: "button", class: "jump", hidden: true, onclick: () => { toEnd(); log.focus(); } }, icon("down"), el("span", {}, "最新へ"));
 	const note = el("p", { class: "muted" });
-	let lines = [];
+	let rows = []; // 出している行。{ line, kind, node }
+	let latest = true; // 一番新しい日付を選んでいるか
+	let open = true;
 	let timer = 0;
-	const kind = (line) => (/\sERROR\s/.test(line) ? "ERROR" : /\sWARN\s/.test(line) ? "WARN" : "");
-	const draw = () => {
-		const wanted = lines.filter((line) => (!level.value || kind(line) === level.value || (level.value === "WARN" && kind(line) === "ERROR")) && line.toLowerCase().includes(word.value.toLowerCase()));
-		const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
-		log.replaceChildren(...wanted.map((line) => el("span", { class: { ERROR: "bad", WARN: "warn" }[kind(line)] ?? "" }, `${line}\n`)));
-		note.textContent = `末尾の ${lines.length} 行のうち ${wanted.length} 行`;
-		if (atEnd) log.scrollTop = log.scrollHeight;
+	const kindOf = (line) => (/\sERROR\s/.test(line) ? "ERROR" : /\sWARN\s/.test(line) ? "WARN" : "");
+	const atEnd = () => log.scrollHeight - log.scrollTop - log.clientHeight < LOG_END_PX;
+	const showJump = () => { jump.hidden = atEnd(); };
+	const toEnd = () => {
+		log.scrollTop = log.scrollHeight;
+		showJump();
+	};
+	const filter = () => {
+		const stick = atEnd();
+		const text = word.value.toLowerCase();
+		let count = 0;
+		for (const row of rows) {
+			const wanted = (!level.value || row.kind === "ERROR" || row.kind === level.value) && row.line.toLowerCase().includes(text);
+			row.node.hidden = !wanted;
+			if (wanted) count += 1;
+		}
+		note.textContent = `末尾の ${rows.length} 行のうち ${count} 行`;
+		if (stick) toEnd();
+		else showJump();
+	};
+	const put = (lines) => {
+		const added = lines.map((line) => {
+			const kind = kindOf(line);
+			return { line, kind, node: el("span", { class: { ERROR: "bad", WARN: "warn" }[kind] ?? "" }, `${line}\n`) };
+		});
+		log.append(...added.map((row) => row.node));
+		rows.push(...added);
+	};
+	/** 増えた行だけを足し、消えた行だけを外す。上を読んでいるときは、見ている行の位置を保つ。 */
+	const apply = (lines) => {
+		const drop = droppedLines(rows.map((row) => row.line), lines);
+		if (drop < 0) {
+			log.replaceChildren();
+			rows = [];
+			put(lines);
+			filter();
+			toEnd();
+			return;
+		}
+		const top = log.getBoundingClientRect().top;
+		const anchor = atEnd() ? null : rows.slice(drop).find((row) => !row.node.hidden && row.node.getBoundingClientRect().bottom > top)?.node;
+		const from = anchor?.getBoundingClientRect().top;
+		const stick = atEnd();
+		for (const row of rows.splice(0, drop)) row.node.remove();
+		put(lines.slice(rows.length));
+		filter();
+		if (stick) toEnd();
+		else if (anchor) log.scrollTop += anchor.getBoundingClientRect().top - from;
 	};
 	const load = async () => {
-		if (!date.value) return;
-		({ lines } = await api(`/api/logs?date=${encodeURIComponent(date.value)}`));
-		draw();
+		const wanted = date.value;
+		if (!wanted) return;
+		const { lines } = await api(`/api/logs?date=${encodeURIComponent(wanted)}`);
+		// 読んでいる間に日付が替わったら、古い方の返事は捨てる
+		if (open && date.value === wanted) apply(lines);
+	};
+	/** 日付の一覧を読む。一番新しい日の末尾を見ているときは、日が替わったら新しい日へ移る。 */
+	const loadDates = async () => {
+		const { dates } = await api("/api/logs/dates");
+		const known = new Set([...date.options].map((option) => option.value));
+		const chosen = date.value;
+		date.prepend(...dates.filter((day) => !known.has(day)).map((day) => el("option", { value: day }, day)));
+		date.value = latest && atEnd() ? dates[0] ?? "" : chosen;
+		if (!dates.length) note.textContent = "ログはありません";
+	};
+	const refresh = async () => {
+		if (latest) await loadDates();
+		await load();
 	};
 	const loop = async () => {
-		if (auto.checked && !document.hidden) await load().catch(report);
-		timer = setTimeout(loop, LOG_POLL_MS);
+		if (auto.checked && !document.hidden) {
+			try {
+				await refresh();
+			} catch (error) {
+				// 5 秒ごとに知らせが積まれないよう、欄の上に出す
+				note.textContent = error.message;
+			}
+		}
+		if (open) timer = setTimeout(loop, LOG_POLL_MS);
 	};
-	state.leaveView = () => clearTimeout(timer);
-	date.addEventListener("change", () => load().catch(report));
-	level.addEventListener("change", draw);
-	word.addEventListener("input", draw);
+	state.leaveView = () => {
+		open = false;
+		clearTimeout(timer);
+	};
+	log.addEventListener("scroll", showJump);
+	date.addEventListener("change", () => {
+		latest = date.selectedIndex === 0;
+		load().catch(report);
+	});
+	level.addEventListener("change", filter);
+	word.addEventListener("input", filter);
 	$("view").append(el("section", { class: "panel stack" }, el("div", { class: "row" }, date, level, word,
-		el("label", { class: "row" }, auto, "自動で更新"), button("更新", load)), note, log));
+		el("label", { class: "row" }, auto, "自動で更新"), button("更新", refresh)), note, el("div", { class: "log-box" }, log, jump)));
 	try {
-		const { dates } = await api("/api/logs/dates");
-		date.append(...dates.map((day) => el("option", { value: day }, day)));
-		if (!dates.length) note.textContent = "ログはありません";
-		await load();
-		log.scrollTop = log.scrollHeight;
+		await refresh();
 	} catch (error) {
 		report(error);
 	}
-	if (state.view === "logs") timer = setTimeout(loop, LOG_POLL_MS);
+	if (open) timer = setTimeout(loop, LOG_POLL_MS);
 }
 
 // ---- 状態 ----
