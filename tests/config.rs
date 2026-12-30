@@ -628,16 +628,16 @@ fn durations_are_bounded() {
 
 #[test]
 fn actor_idle_timeout_must_exceed_voice_connect_limit() {
-	// 例の設定の接続のタスクの上限は (access 3 + 2) + (join 15 + call 10 × 4 + leave_confirm 2 + 2) = 64 秒
-	// (call × 4 は、前のセッションの切断の待ち × 2 と、イベントの登録と失敗した Call の削除。
+	// 例の設定の接続のタスクの上限は (access 3 + 2) + (join 15 + call 10 × 5 + leave_confirm 2 + 2) = 74 秒
+	// (call × 5 は、前のセッションの切断の待ち × 2 と、イベントの登録、参加の後のチャンネルの確かめ、失敗した Call の削除。
 	// leave_confirm は前の接続の退出の知らせの待ち)
 	let config = Config::load(&root("config.example.toml")).unwrap();
 	let limits = VoiceLimits::new(&config.voice);
-	assert_eq!(limits.connect().as_secs(), 59);
+	assert_eq!(limits.connect().as_secs(), 69);
 	// 再生と準備の上限は、PipeInput の起動と Call のロックの合計に余裕を足したもの
 	assert_eq!(limits.play().as_secs(), 22);
 	let connect = (limits.access() + limits.connect()).as_secs();
-	assert_eq!(connect, 64);
+	assert_eq!(connect, 74);
 	assert_eq!(
 		invalid_key(&replace_line("actor_idle_timeout_secs", connect)).as_deref(),
 		Some("limits.actor_idle_timeout_secs")

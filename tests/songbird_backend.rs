@@ -347,13 +347,13 @@ fn outer_voice_limits_cover_inner_steps() {
 	let join = Duration::from_secs(15);
 	assert_eq!(limits.call(), call);
 	assert_eq!(limits.join(), join);
-	// 接続: 前のセッションの切断の待ち (停止 → 削除) → 退出の知らせの待ち → 参加
-	// → (登録 → 削除) または (時間切れ → 削除)
+	// 接続: 前のセッションの切断の待ち (停止 → 削除) → 退出の知らせの待ち → 登録 → 参加
+	// → (チャンネルの確かめ → 削除) または (時間切れ → 削除)
 	let leave_confirm = Duration::from_millis(2000);
 	assert_eq!(limits.leave_confirm(), leave_confirm);
 	assert_eq!(
 		limits.connect(),
-		join + call * 4 + leave_confirm + OUTER_MARGIN
+		join + call * 5 + leave_confirm + OUTER_MARGIN
 	);
 	// 再生と準備: PipeInput の起動 → Call のロック
 	assert_eq!(limits.play(), call * 2 + OUTER_MARGIN);

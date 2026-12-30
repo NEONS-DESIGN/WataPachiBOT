@@ -1223,7 +1223,7 @@ impl Config {
 			Duration::from_secs(l.actor_idle_timeout_secs) > connect,
 			"limits.actor_idle_timeout_secs",
 			&format!(
-				"音声の接続を待つ上限 ({:.1} 秒 = voice.access_check_timeout_secs + voice.join_timeout_secs + voice.call_timeout_secs × 4 + voice.leave_confirm_timeout_ms ÷ 1000 + {} 秒 × 2) より長い値",
+				"音声の接続を待つ上限 ({:.1} 秒 = voice.access_check_timeout_secs + voice.join_timeout_secs + voice.call_timeout_secs × 5 + voice.leave_confirm_timeout_ms ÷ 1000 + {} 秒 × 2) より長い値",
 				connect.as_secs_f64(),
 				OUTER_MARGIN.as_secs()
 			),

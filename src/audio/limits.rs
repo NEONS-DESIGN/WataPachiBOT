@@ -91,12 +91,13 @@ impl VoiceLimits {
 	/// アクターが `AudioBackend::connect` を待つ上限。
 	///
 	/// - 内側の最長: 前のセッションの切断の待ち (`call` × 2) → 退出の知らせの待ち (`leave_confirm`)
-	///   → 参加 (`join`) → 接続のイベントの登録 (`call`) → 失敗した Call の削除 (`call`)
+	///   → 接続のイベントの登録 (`call`) → 参加 (`join`) → 参加の後のチャンネルの確かめ (`call`)
+	///   → 確かめに失敗した Call の削除 (`call`)
 	///
 	/// # 呼び出し例
 	/// `timeout(limits.connect(), audio.connect(guild, channel, events)).await`
 	pub fn connect(&self) -> Duration {
-		self.join + self.call * 4 + self.leave_confirm + OUTER_MARGIN
+		self.join + self.call * 5 + self.leave_confirm + OUTER_MARGIN
 	}
 
 	/// アクターが `VoiceSession::play` と `VoiceSession::preload` を待つ上限。
