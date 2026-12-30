@@ -22,12 +22,20 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
 use crate::resolver::pool::RollingRestartError;
 use crate::update::envs::{EnvError, EnvRecord, EnvStore};
+
+/// 新しい環境が使用中のとき、消し直しを続ける上限。
+///
+/// - 元の環境へ戻した直後や検査に落ちた直後は、新しい環境のワーカーが裏で終わる途中のことがある。
+///   終わるのを待つ上限 (自発的な終了の 5 秒と、強制終了の後の 5 秒) に合わせる
+const DISCARD_RETRY_LIMIT: Duration = Duration::from_secs(10);
+/// 使用中の環境を消し直す間隔。
+const DISCARD_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 /// 更新の手順の失敗。
 #[derive(Debug, thiserror::Error)]
@@ -344,14 +352,27 @@ impl Updater {
 	}
 
 	/// 新しい環境を消す。失敗はログだけにする (次回の片付けで消し直す)。
+	///
+	/// - 使用中なら、終わる途中のワーカーを待って `DISCARD_RETRY_LIMIT` まで消し直す
+	///
+	/// # 引数
+	/// - `name`: 環境の名前
+	///
+	/// # 例
+	/// `self.discard(&name).await;`
 	async fn discard(&self, name: &str) {
-		let store = self.store.clone();
-		let target = name.to_owned();
-		match tokio::task::spawn_blocking(move || store.discard(&target)).await {
-			Ok(Ok(())) => {}
-			Ok(Err(error)) => tracing::warn!(env = %name, %error, "新しい環境を消せませんでした"),
-			Err(error) => {
-				tracing::warn!(env = %name, %error, "新しい環境を消す処理が異常終了しました")
+		let deadline = Instant::now() + DISCARD_RETRY_LIMIT;
+		loop {
+			let target = name.to_owned();
+			match self.blocking(move |store| store.discard(&target)).await {
+				Ok(()) => return,
+				Err(EnvError::InUse(_)) if Instant::now() < deadline => {
+					tokio::time::sleep(DISCARD_RETRY_INTERVAL).await;
+				}
+				Err(error) => {
+					tracing::warn!(env = %name, %error, "新しい環境を消せませんでした");
+					return;
+				}
 			}
 		}
 	}

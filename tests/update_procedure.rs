@@ -4,6 +4,7 @@
 //! - 本物の uv を使う試験 (`real_uv_creates_and_checks`) は `#[ignore]`。ネットワークが要る
 
 use std::fs;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -107,6 +108,34 @@ impl WorkerSwitch for FakeSwitch {
 	async fn switch(&self, python: Option<PathBuf>) -> Result<(), RollingRestartError> {
 		self.seen.lock().unwrap().push(python);
 		self.result.clone()
+	}
+}
+
+/// 新しい環境を少しの間使用中にしてから、元へ戻した失敗を返す `WorkerSwitch` (裏で閉じる途中のワーカーの代わり)。
+struct ClosingSwitch {
+	/// 失敗を返した後、使用中のままにする時間
+	busy: Duration,
+}
+
+#[async_trait]
+impl WorkerSwitch for ClosingSwitch {
+	async fn switch(&self, python: Option<PathBuf>) -> Result<(), RollingRestartError> {
+		/// 他の開き手に読み取りだけを許す共有の指定 (FILE_SHARE_READ)。書き込みで開くと共有違反になる。
+		const SHARE_READ: u32 = 1;
+		let file = fs::OpenOptions::new()
+			.read(true)
+			.share_mode(SHARE_READ)
+			.open(python.expect("新しい環境の python"))
+			.unwrap();
+		let busy = self.busy;
+		tokio::spawn(async move {
+			tokio::time::sleep(busy).await;
+			drop(file);
+		});
+		Err(RollingRestartError::Failed {
+			slot: 1,
+			not_restored: vec![],
+		})
 	}
 }
 
@@ -317,6 +346,29 @@ async fn switch_failure_restored_discards_new_env() {
 		slot: 1,
 		not_restored: vec![],
 	}));
+	let updater = Updater::new(store.clone(), Arc::new(tools), true);
+
+	let outcome = updater.run(Some(&switch), now()).await;
+
+	assert!(matches!(
+		outcome,
+		UpdateOutcome::Failed {
+			stage: UpdateStage::Switch,
+			..
+		}
+	));
+	assert!(!store.python_of(NEW_NAME).parent().unwrap().exists());
+	assert_eq!(store.read_current().unwrap().unwrap(), old_record(&store));
+}
+
+/// 元へ戻した直後、新しい環境のワーカーがまだ閉じる途中でも、閉じ終わるのを待って新しい環境を消すこと。
+#[tokio::test]
+async fn switch_failure_waits_for_the_closing_worker_before_discarding() {
+	let (_dir, store) = setup_with_old();
+	let (tools, _calls) = FakeTools::new(NEW_VERSION);
+	let switch = ClosingSwitch {
+		busy: Duration::from_millis(700),
+	};
 	let updater = Updater::new(store.clone(), Arc::new(tools), true);
 
 	let outcome = updater.run(Some(&switch), now()).await;
