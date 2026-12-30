@@ -35,7 +35,7 @@ use windows_sys::Win32::System::Threading::{
 	WaitForSingleObject, EVENT_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE,
 };
 
-use super::to_wide_nul;
+use super::{to_wide_nul, OwnedHandle};
 
 /// 停止の命令のイベント名。製品名の固定値。設定にしない。
 pub const STOP_EVENT_NAME: &str = "Global\\WataPachiBOT-Stop";
@@ -85,22 +85,6 @@ pub struct StopListener {
 	receiver: Option<oneshot::Receiver<()>>,
 	/// イベントのハンドル (待ちのスレッドのものとは別)。破棄で閉じる
 	event: OwnedHandle,
-}
-
-/// 1 度だけ閉じるハンドル。破棄で閉じる。
-#[derive(Debug)]
-struct OwnedHandle(HANDLE);
-
-// イベントのハンドルは待つ・閉じるだけで、どのスレッドから扱っても安全。
-unsafe impl Send for OwnedHandle {}
-unsafe impl Sync for OwnedHandle {}
-
-impl Drop for OwnedHandle {
-	/// ハンドルを閉じる。
-	fn drop(&mut self) {
-		// SAFETY: self.0 は作成か複製で得た有効なハンドルで、ここで 1 度だけ閉じる
-		unsafe { CloseHandle(self.0) };
-	}
 }
 
 impl StopListener {

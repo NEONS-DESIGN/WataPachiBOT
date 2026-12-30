@@ -120,9 +120,7 @@ impl ServiceError {
 	/// OS のエラーに由来するなら Some
 	fn win32_code(&self) -> Option<u32> {
 		match self {
-			ServiceError::Windows(windows_service::Error::Winapi(error)) => error
-				.raw_os_error()
-				.and_then(|code| u32::try_from(code).ok()),
+			ServiceError::Windows(error) => win32_code(error),
 			_ => None,
 		}
 	}
@@ -283,7 +281,7 @@ pub fn install(options: &InstallOptions) -> Result<(), ServiceError> {
 	)?;
 	match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
 		Ok(_) => return Err(ServiceError::AlreadyInstalled),
-		Err(error) if is_win32(&error, ERROR_SERVICE_DOES_NOT_EXIST) => {}
+		Err(error) if win32_code(&error) == Some(ERROR_SERVICE_DOES_NOT_EXIST) => {}
 		Err(error) => return Err(error.into()),
 	}
 	grant_service_logon_right(&options.account)?;
@@ -350,7 +348,7 @@ pub fn uninstall(wait: Duration) -> Result<(), ServiceError> {
 		ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
 	) {
 		Ok(service) => service,
-		Err(error) if is_win32(&error, ERROR_SERVICE_DOES_NOT_EXIST) => {
+		Err(error) if win32_code(&error) == Some(ERROR_SERVICE_DOES_NOT_EXIST) => {
 			return Err(ServiceError::NotInstalled)
 		}
 		Err(error) => return Err(error.into()),
@@ -360,7 +358,7 @@ pub fn uninstall(wait: Duration) -> Result<(), ServiceError> {
 		match service.stop() {
 			Ok(_) => {}
 			// 確認の後に止まった場合
-			Err(error) if is_win32(&error, ERROR_SERVICE_NOT_ACTIVE) => {}
+			Err(error) if win32_code(&error) == Some(ERROR_SERVICE_NOT_ACTIVE) => {}
 			Err(error) => return Err(error.into()),
 		}
 		let started = Instant::now();
@@ -375,20 +373,22 @@ pub fn uninstall(wait: Duration) -> Result<(), ServiceError> {
 	Ok(())
 }
 
-/// Windows のエラーコードが一致するか。
+/// windows-service のエラーから、元の Win32 のエラーコードを取り出す。
 ///
 /// # 引数
 /// - `error`: windows-service のエラー
-/// - `code`: 比べる Win32 のエラーコード
 ///
 /// # 戻り値
-/// OS のエラーで、コードが一致すれば true
-fn is_win32(error: &windows_service::Error, code: u32) -> bool {
+/// OS のエラーに由来するなら Some
+///
+/// # 例
+/// `if win32_code(&error) == Some(ERROR_SERVICE_NOT_ACTIVE) { /* 既に止まっている */ }`
+fn win32_code(error: &windows_service::Error) -> Option<u32> {
 	match error {
 		windows_service::Error::Winapi(inner) => {
-			inner.raw_os_error().and_then(|raw| u32::try_from(raw).ok()) == Some(code)
+			inner.raw_os_error().and_then(|raw| u32::try_from(raw).ok())
 		}
-		_ => false,
+		_ => None,
 	}
 }
 

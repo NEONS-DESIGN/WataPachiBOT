@@ -4,6 +4,7 @@
 //! - 既定値は config.example.toml が持つ。コードに既定値を重ねて持たない
 
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -946,7 +947,7 @@ impl Config {
 
 	/// 値の範囲を検査する。
 	///
-	/// - 最初に見つかった不正を返す
+	/// - 節の順に調べ、最初に見つかった不正を返す
 	/// - 0 を許さない項目は、ループの停止やゼロ割りを避けるために拒否する
 	///
 	/// # エラー
@@ -957,6 +958,28 @@ impl Config {
 	/// config.validate()?;
 	/// ```
 	pub fn validate(&self) -> Result<(), ConfigError> {
+		self.validate_bot()?;
+		self.validate_defaults_and_limits()?;
+		self.validate_worker()?;
+		self.validate_update_and_paths()?;
+		self.validate_playback()?;
+		self.validate_health()?;
+		self.validate_voice()?;
+		self.validate_cache_and_db()?;
+		self.validate_shutdown_and_restore()?;
+		self.validate_ui()?;
+		self.validate_direct()?;
+		self.validate_soundcloud()?;
+		self.validate_niconico()?;
+		self.validate_gateway()?;
+		if self.web.enabled {
+			self.web.parse()?;
+		}
+		Ok(())
+	}
+
+	/// `validate` のうち、`[bot]` の検査。
+	fn validate_bot(&self) -> Result<(), ConfigError> {
 		let bot = &self.bot;
 		// Discord は本文の先頭の空白を落とすため、空白で始まる接頭辞には何も一致しない
 		check(
@@ -976,8 +999,11 @@ impl Config {
 			),
 			"bot.log_level",
 			"error / warn / info / debug / trace のいずれか",
-		)?;
+		)
+	}
 
+	/// `validate` のうち、`[defaults]` と `[limits]` の検査。
+	fn validate_defaults_and_limits(&self) -> Result<(), ConfigError> {
 		let d = &self.defaults;
 		let l = &self.limits;
 		check(
@@ -1009,8 +1035,11 @@ impl Config {
 			l.actor_idle_timeout_secs,
 			1,
 			"limits.actor_idle_timeout_secs",
-		)?;
+		)
+	}
 
+	/// `validate` のうち、`[worker]` の検査。
+	fn validate_worker(&self) -> Result<(), ConfigError> {
 		let w = &self.worker;
 		check(
 			(1..=MAX_WORKER_COUNT).contains(&w.worker_count),
@@ -1060,8 +1089,11 @@ impl Config {
 			matches!(w.youtube_premium.as_str(), "yes" | "no" | "auto"),
 			"worker.youtube_premium",
 			"yes / no / auto のいずれか",
-		)?;
+		)
+	}
 
+	/// `validate` のうち、`[update]` と、更新で使う `[paths]` の検査。
+	fn validate_update_and_paths(&self) -> Result<(), ConfigError> {
 		check(
 			self.update.time.is_empty() || is_hhmm(&self.update.time),
 			"update.time",
@@ -1094,8 +1126,11 @@ impl Config {
 			"空にできません",
 		)?;
 		check_secs(u.install_timeout_secs, 1, "update.install_timeout_secs")?;
-		check_secs(u.check_timeout_secs, 1, "update.check_timeout_secs")?;
+		check_secs(u.check_timeout_secs, 1, "update.check_timeout_secs")
+	}
 
+	/// `validate` のうち、`[playback]` の検査。
+	fn validate_playback(&self) -> Result<(), ConfigError> {
 		let p = &self.playback;
 		check(
 			p.chunk_size_bytes >= 1,
@@ -1148,8 +1183,11 @@ impl Config {
 			1,
 			"playback.skip_streak_reset_secs",
 		)?;
-		check_secs(p.linger_secs, 0, "playback.linger_secs")?;
+		check_secs(p.linger_secs, 0, "playback.linger_secs")
+	}
 
+	/// `validate` のうち、`[health]` の検査。
+	fn validate_health(&self) -> Result<(), ConfigError> {
 		let h = &self.health;
 		check_secs(h.check_interval_secs, 1, "health.check_interval_secs")?;
 		check_secs(h.dave_grace_secs, 0, "health.dave_grace_secs")?;
@@ -1158,9 +1196,13 @@ impl Config {
 			h.auto_rejoin_window_secs,
 			1,
 			"health.auto_rejoin_window_secs",
-		)?;
+		)
+	}
 
+	/// `validate` のうち、`[voice]` と、それに左右される limits.actor_idle_timeout_secs の検査。
+	fn validate_voice(&self) -> Result<(), ConfigError> {
 		let v = &self.voice;
+		let l = &self.limits;
 		check_secs(v.call_timeout_secs, 1, "voice.call_timeout_secs")?;
 		check_secs(v.join_timeout_secs, 1, "voice.join_timeout_secs")?;
 		check_secs(
@@ -1185,8 +1227,11 @@ impl Config {
 				connect.as_secs_f64(),
 				OUTER_MARGIN.as_secs()
 			),
-		)?;
+		)
+	}
 
+	/// `validate` のうち、`[cache]` と `[db]` の検査。
+	fn validate_cache_and_db(&self) -> Result<(), ConfigError> {
 		// 検索と解決のキャッシュは track_meta と結合して引くため、track_meta が先に消えると
 		// 検索のキャッシュが残っていても当たらず、毎回ワーカーで検索し直す
 		let cache = &self.cache;
@@ -1207,8 +1252,11 @@ impl Config {
 			(1..=MAX_CHANNEL_CAPACITY).contains(&db.writer_queue),
 			"db.writer_queue",
 			&format!("1 以上 {MAX_CHANNEL_CAPACITY} 以下"),
-		)?;
+		)
+	}
 
+	/// `validate` のうち、`[shutdown]` と `[restore]` の検査。
+	fn validate_shutdown_and_restore(&self) -> Result<(), ConfigError> {
 		check(
 			(1..=MAX_SHUTDOWN_TIMEOUT_SECS).contains(&self.shutdown.timeout_secs),
 			"shutdown.timeout_secs",
@@ -1218,8 +1266,11 @@ impl Config {
 			self.restore.stagger_ms <= MAX_RESTORE_STAGGER_MS,
 			"restore.stagger_ms",
 			&format!("{MAX_RESTORE_STAGGER_MS} 以下"),
-		)?;
+		)
+	}
 
+	/// `validate` のうち、`[ui]` の検査。
+	fn validate_ui(&self) -> Result<(), ConfigError> {
 		let ui = &self.ui;
 		check(
 			ui.thumbnail_url.contains(UI_ID_PLACEHOLDER),
@@ -1243,8 +1294,11 @@ impl Config {
 			ui.image_recheck_secs <= MAX_IMAGE_RECHECK_SECS,
 			"ui.image_recheck_secs",
 			&format!("0 以上 {MAX_IMAGE_RECHECK_SECS} 以下"),
-		)?;
+		)
+	}
 
+	/// `validate` のうち、`[direct]` の検査。
+	fn validate_direct(&self) -> Result<(), ConfigError> {
 		let d = &self.direct;
 		check_secs(d.probe_timeout_secs, 1, "direct.probe_timeout_secs")?;
 		check_secs(
@@ -1256,8 +1310,11 @@ impl Config {
 			d.max_redirects <= MAX_REDIRECTS_LIMIT,
 			"direct.max_redirects",
 			&format!("0 以上 {MAX_REDIRECTS_LIMIT} 以下"),
-		)?;
+		)
+	}
 
+	/// `validate` のうち、`[soundcloud]` の検査。
+	fn validate_soundcloud(&self) -> Result<(), ConfigError> {
 		let s = &self.soundcloud;
 		check_secs(s.index_timeout_secs, 1, "soundcloud.index_timeout_secs")?;
 		check_secs(
@@ -1265,50 +1322,30 @@ impl Config {
 			1,
 			"soundcloud.short_link_timeout_secs",
 		)?;
-		check(
-			(MIN_SOUNDCLOUD_HEADER_BYTES..=MAX_SOUNDCLOUD_HEADER_BYTES).contains(&s.header_bytes),
-			"soundcloud.header_bytes",
-			&format!("{MIN_SOUNDCLOUD_HEADER_BYTES} 以上 {MAX_SOUNDCLOUD_HEADER_BYTES} 以下"),
-		)?;
-		check(
-			(1..=MAX_SOUNDCLOUD_INDEX_CONCURRENCY).contains(&s.index_concurrency),
-			"soundcloud.index_concurrency",
-			&format!("1 以上 {MAX_SOUNDCLOUD_INDEX_CONCURRENCY} 以下"),
-		)?;
-		check(
-			(1..=MAX_SOUNDCLOUD_MAX_SEGMENTS).contains(&s.max_segments),
-			"soundcloud.max_segments",
-			&format!("1 以上 {MAX_SOUNDCLOUD_MAX_SEGMENTS} 以下"),
-		)?;
-		check(
-			!s.segment_hosts.is_empty() && s.segment_hosts.iter().all(|host| is_lowercase_hostname(host)),
-			"soundcloud.segment_hosts",
-			"1 件以上の小文字のホスト名 (英小文字・数字・`-` でできた区切りを `.` でつないだもの。空の区切り、先頭と末尾の `.`、`-` で始まるか終わる区切りを含まない)",
-		)?;
+		check_hls_source(
+			"soundcloud",
+			&HlsSourceConfig::from(s),
+			MIN_SOUNDCLOUD_HEADER_BYTES..=MAX_SOUNDCLOUD_HEADER_BYTES,
+			MAX_SOUNDCLOUD_INDEX_CONCURRENCY,
+			MAX_SOUNDCLOUD_MAX_SEGMENTS,
+		)
+	}
 
+	/// `validate` のうち、`[niconico]` の検査。
+	fn validate_niconico(&self) -> Result<(), ConfigError> {
 		let n = &self.niconico;
 		check_secs(n.index_timeout_secs, 1, "niconico.index_timeout_secs")?;
-		check(
-			(MIN_NICONICO_HEADER_BYTES..=MAX_NICONICO_HEADER_BYTES).contains(&n.header_bytes),
-			"niconico.header_bytes",
-			&format!("{MIN_NICONICO_HEADER_BYTES} 以上 {MAX_NICONICO_HEADER_BYTES} 以下"),
-		)?;
-		check(
-			(1..=MAX_NICONICO_INDEX_CONCURRENCY).contains(&n.index_concurrency),
-			"niconico.index_concurrency",
-			&format!("1 以上 {MAX_NICONICO_INDEX_CONCURRENCY} 以下"),
-		)?;
-		check(
-			(1..=MAX_NICONICO_MAX_SEGMENTS).contains(&n.max_segments),
-			"niconico.max_segments",
-			&format!("1 以上 {MAX_NICONICO_MAX_SEGMENTS} 以下"),
-		)?;
-		check(
-			!n.segment_hosts.is_empty() && n.segment_hosts.iter().all(|host| is_lowercase_hostname(host)),
-			"niconico.segment_hosts",
-			"1 件以上の小文字のホスト名 (英小文字・数字・`-` でできた区切りを `.` でつないだもの。空の区切り、先頭と末尾の `.`、`-` で始まるか終わる区切りを含まない)",
-		)?;
+		check_hls_source(
+			"niconico",
+			&HlsSourceConfig::from(n),
+			MIN_NICONICO_HEADER_BYTES..=MAX_NICONICO_HEADER_BYTES,
+			MAX_NICONICO_INDEX_CONCURRENCY,
+			MAX_NICONICO_MAX_SEGMENTS,
+		)
+	}
 
+	/// `validate` のうち、`[gateway]` の検査。
+	fn validate_gateway(&self) -> Result<(), ConfigError> {
 		let g = &self.gateway;
 		check_secs(g.ready_wait_secs, 1, "gateway.ready_wait_secs")?;
 		check(
@@ -1320,11 +1357,7 @@ impl Config {
 			g.event_send_timeout_secs,
 			1,
 			"gateway.event_send_timeout_secs",
-		)?;
-		if self.web.enabled {
-			self.web.parse()?;
-		}
-		Ok(())
+		)
 	}
 }
 
@@ -1345,6 +1378,49 @@ fn check_secs(value: u64, min: u64, key: &str) -> Result<(), ConfigError> {
 		(min..=MAX_DURATION_SECS).contains(&value),
 		key,
 		&format!("{min} 以上 {MAX_DURATION_SECS} 以下"),
+	)
+}
+
+/// HLS の配信元 (SoundCloud・ニコニコ動画) に共通の項目を検査する。`index_timeout_secs` は呼び出し側が先に調べる。
+///
+/// # 引数
+/// - `section`: 節の名前 (`soundcloud` など)。誤りの項目名に使う
+/// - `source`: 検査する値
+/// - `header_bytes`: `header_bytes` の範囲
+/// - `max_concurrency`: `index_concurrency` の上限
+/// - `max_segments`: `max_segments` の上限
+///
+/// # エラー
+/// 範囲外、またはホスト名が不正なとき `ConfigError::Invalid`。
+///
+/// # 例
+/// `check_hls_source("niconico", &HlsSourceConfig::from(n), 1024..=65536, 64, 10000)?;`
+fn check_hls_source(
+	section: &str,
+	source: &HlsSourceConfig,
+	header_bytes: RangeInclusive<u32>,
+	max_concurrency: u32,
+	max_segments: u32,
+) -> Result<(), ConfigError> {
+	check(
+		header_bytes.contains(&source.header_bytes),
+		&format!("{section}.header_bytes"),
+		&format!("{} 以上 {} 以下", header_bytes.start(), header_bytes.end()),
+	)?;
+	check(
+		(1..=max_concurrency).contains(&source.index_concurrency),
+		&format!("{section}.index_concurrency"),
+		&format!("1 以上 {max_concurrency} 以下"),
+	)?;
+	check(
+		(1..=max_segments).contains(&source.max_segments),
+		&format!("{section}.max_segments"),
+		&format!("1 以上 {max_segments} 以下"),
+	)?;
+	check(
+		!source.segment_hosts.is_empty() && source.segment_hosts.iter().all(|host| is_lowercase_hostname(host)),
+		&format!("{section}.segment_hosts"),
+		"1 件以上の小文字のホスト名 (英小文字・数字・`-` でできた区切りを `.` でつないだもの。空の区切り、先頭と末尾の `.`、`-` で始まるか終わる区切りを含まない)",
 	)
 }
 

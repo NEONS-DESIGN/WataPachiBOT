@@ -454,7 +454,6 @@ impl Dispatcher {
 				}
 			}
 			Route::ParseError(error) => {
-				let guild = incoming.guild_id;
 				tokio::spawn(async move { this.reply_parse_error(guild, channel, error).await });
 			}
 			Route::Command(ParsedCommand::Guild(command)) => {
@@ -622,17 +621,15 @@ impl Dispatcher {
 	) -> Result<Option<Reply>, DbError> {
 		let messages = self.messages_for(guild);
 		let ui = &self.config.ui;
+		let prefix = self.config.bot.prefix.as_str();
 		let reply = match (kind, guild) {
 			(PageKind::Help, _) => {
-				let prefix = self.config.bot.prefix.as_str();
 				help_page(messages, ui, &self.config.limits, prefix, page, issued_at).await
 			}
 			(PageKind::Queue, Some(guild)) => {
-				let prefix = self.config.bot.prefix.as_str();
 				queue_page(&self.db, messages, ui, prefix, guild, page, issued_at).await?
 			}
 			(PageKind::History, Some(guild)) => {
-				let prefix = self.config.bot.prefix.as_str();
 				history_page(&self.db, messages, ui, prefix, guild, page, issued_at).await?
 			}
 			(PageKind::Queue | PageKind::History, None) => return Ok(None),
