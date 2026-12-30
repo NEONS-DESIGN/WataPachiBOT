@@ -422,7 +422,7 @@ async fn disconnecting_early_does_not_escape_the_lockout() {
 		tokio::time::sleep(Duration::from_millis(500)).await;
 	}
 	assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-	let count = |body: &Value| body["entries"].as_array().unwrap().len();
+	let count = |body: &Value| body["total"].as_u64().unwrap();
 	let before = count(&site.ok(&user, "/api/audit", None).await);
 	for _ in 0..20 {
 		send("wrong").send().await.unwrap();
@@ -574,7 +574,7 @@ async fn joining_plays_the_queue_and_empty_channels_are_refused() {
 	let paused = site.ok(&user, &operate, Some(json!({"op": "pause"}))).await;
 	assert_eq!(paused["outcome"], "done");
 	let audit = site.ok(&user, "/api/audit", None).await;
-	let actions: Vec<&str> = audit["entries"]
+	let actions: Vec<&str> = audit["items"]
 		.as_array()
 		.unwrap()
 		.iter()
@@ -582,6 +582,19 @@ async fn joining_plays_the_queue_and_empty_channels_are_refused() {
 		.collect();
 	assert_eq!(actions[0], "一時停止");
 	assert!(actions.contains(&"ログイン"));
+	assert_eq!(audit["items"][0]["target"], HTML);
+
+	// サーバーの名前と操作の名前で絞り込める (全角の空白でも区切れる)
+	let mut url = reqwest::Url::parse("http://x/api/audit").unwrap();
+	url.query_pairs_mut()
+		.append_pair("q", &format!("{HTML}\u{3000}一時停止"));
+	let path = format!("{}?{}", url.path(), url.query().unwrap());
+	let found = site.ok(&user, &path, None).await;
+	assert_eq!(found["total"], 1);
+	assert_eq!(found["items"][0]["action"], "一時停止");
+	let past_the_end = site.ok(&user, &format!("{path}&offset=50"), None).await;
+	assert_eq!(past_the_end["total"], 1);
+	assert_eq!(past_the_end["items"], json!([]));
 }
 
 #[tokio::test]

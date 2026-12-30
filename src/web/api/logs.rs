@@ -15,14 +15,18 @@ use time::macros::format_description;
 use time::Date;
 
 use super::{ApiError, ApiResult};
+use crate::domain::GuildId;
 use crate::logging::{FILE_PREFIX, FILE_SUFFIX};
+use crate::web::audit::AuditEntry;
 use crate::web::tail::tail;
 use crate::web::WebState;
 
 /// 一度に返す行の数の上限。
 const MAX_LINES: usize = 1000;
-/// 一度に返す操作の記録の数。
-const AUDIT_LIMIT: usize = 200;
+/// 操作の記録の 1 ページの件数。
+const AUDIT_PAGE: usize = 50;
+/// 検索の文字の長さの上限。
+const MAX_QUERY_CHARS: usize = 100;
 
 /// ログの要求。
 #[derive(Deserialize)]
@@ -92,17 +96,116 @@ pub(super) async fn lines(
 	}
 }
 
+/// 操作の記録の要求。
+#[derive(Deserialize)]
+pub(super) struct AuditQuery {
+	#[serde(default)]
+	offset: usize,
+	/// 空白で区切った、すべてを含む記録だけを返す語
+	#[serde(default)]
+	q: String,
+}
+
+/// 記録の対象がサーバーなら、その名前。ほかの対象と、もう入っていないサーバーは None。
+fn target_name(state: &WebState, target: &str) -> Option<String> {
+	let guild = target.parse().ok().and_then(GuildId::new_checked)?;
+	state
+		.cache
+		.guild(guild)
+		.map(|found| found.name().to_owned())
+}
+
+/// 画面に出す文字のどこかに、すべての語があるか。
+///
+/// - `words` は小文字にしておくこと
+fn matches(entry: &AuditEntry, name: Option<&str>, words: &[String]) -> bool {
+	if words.is_empty() {
+		return true;
+	}
+	let text = [
+		entry.at.as_str(),
+		&entry.ip.to_string(),
+		&entry.action,
+		name.unwrap_or(&entry.target),
+		if entry.ok { "成功" } else { "失敗" },
+		&entry.detail,
+	]
+	.join("\n")
+	.to_lowercase();
+	words.iter().all(|word| text.contains(word))
+}
+
 /// 操作の記録を新しい順に返す。
-pub(super) async fn audit(State(state): State<Arc<WebState>>) -> ApiResult {
-	let entries = tokio::task::spawn_blocking(move || state.audit.recent(AUDIT_LIMIT))
-		.await
-		.map_err(|error| ApiError::internal(&error, "操作の記録を読めません"))?;
-	Ok(Json(json!({ "entries": entries })))
+pub(super) async fn audit(
+	State(state): State<Arc<WebState>>,
+	Query(query): Query<AuditQuery>,
+) -> ApiResult {
+	if query.q.chars().count() > MAX_QUERY_CHARS {
+		return Err(ApiError::new(
+			StatusCode::BAD_REQUEST,
+			"検索の文字が長すぎます",
+		));
+	}
+	let words: Vec<String> = query
+		.q
+		.to_lowercase()
+		.split_whitespace()
+		.map(str::to_owned)
+		.collect();
+	let offset = query.offset;
+	let (total, items) = tokio::task::spawn_blocking(move || {
+		let (total, found) = state.audit.search(offset, AUDIT_PAGE, |entry| {
+			matches(entry, target_name(&state, &entry.target).as_deref(), &words)
+		});
+		let items: Vec<_> = found
+			.into_iter()
+			.map(|entry| {
+				let name = target_name(&state, &entry.target);
+				json!({
+					"at": entry.at,
+					"ip": entry.ip,
+					"action": entry.action,
+					"target": name.unwrap_or(entry.target),
+					"ok": entry.ok,
+					"detail": entry.detail,
+				})
+			})
+			.collect();
+		(total, items)
+	})
+	.await
+	.map_err(|error| ApiError::internal(&error, "操作の記録を読めません"))?;
+	Ok(Json(
+		json!({ "total": total, "offset": offset, "page": AUDIT_PAGE, "items": items }),
+	))
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn records_match_only_when_every_word_is_shown() {
+		let entry = AuditEntry {
+			at: "2026-12-30 23:04:30".to_owned(),
+			ip: std::net::Ipv4Addr::new(192, 168, 0, 2),
+			action: "音量".to_owned(),
+			target: "123".to_owned(),
+			ok: false,
+			detail: "Volume 25%".to_owned(),
+		};
+		let hit = |name, words: &[&str]| {
+			let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+			matches(&entry, name, &words)
+		};
+		assert!(hit(None, &[]));
+		assert!(hit(
+			Some("広場"),
+			&["12-30", "0.2", "音量", "広場", "失敗", "volume"]
+		));
+		assert!(hit(None, &["123"]));
+		assert!(!hit(Some("広場"), &["音量", "成功"]));
+	}
 
 	#[test]
 	fn only_dates_are_accepted() {

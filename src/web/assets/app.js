@@ -5,6 +5,8 @@ const POLL_MS = 2000; // サーバーの一覧を開いているときの更新�
 const SLOW_POLL_MS = 10000; // ほかの画面を開いているときの間隔
 const LOG_POLL_MS = 5000; // ログの自動の更新の間隔
 const LOG_END_PX = 40; // 末尾を見ているとみなす、下端からの距離
+const TOP_BUTTON_PX = 300; // これより下へ進んだら、上へ戻るボタンを出す
+const SEARCH_WAIT_MS = 300; // 検索の文字を打ち終えたとみなすまでの時間
 const TOAST_MS = 5000; // 知らせを出しておく時間
 const TOAST_MAX = 4; // 続けて出しておく知らせの数。超えたら一番下 (最も古いもの) から消す
 const TOAST_FADE_MS = 200; // 知らせが薄れて消えるまでの時間。app.css の .toast と合わせる
@@ -337,12 +339,14 @@ function openView(name) {
 	state.leaveView = null;
 	closeDetail();
 	state.view = name;
+	document.body.dataset.view = name;
 	$("view").replaceChildren();
 }
 
 function route() {
 	if (!state.csrf) return;
-	const wanted = location.hash.slice(1);
+	// 「#config/bot」のように、画面の名前の後に画面の中の場所が付くことがある
+	const [wanted] = location.hash.slice(1).split("/");
 	const name = Object.hasOwn(VIEWS, wanted) ? wanted : "guilds";
 	if (name === state.view) return;
 	if (state.view === "config" && configDirty() && !confirm("保存していない変更があります。破棄しますか?")) {
@@ -505,7 +509,7 @@ function guildDetail(id) {
 	const leave = button("退出", leaveGuild, {}, "leave");
 	const volume = volumeControl((percent) => operate({ op: "volume", percent }));
 
-	const queue = pagedList(`${path}/queue`, (item, number, reload) => el("li", {},
+	const queue = pagedList("キュー", `${path}/queue`, (item, number, reload) => el("li", {},
 		el("span", { class: "number" }, String(number)),
 		el("span", { class: "grow" }, item.title, el("span", { class: "muted" }, ` ${duration(item.duration_secs)}${item.requester ? ` ・ ${item.requester}` : ""}`)),
 		button("削除", async () => {
@@ -523,7 +527,7 @@ function guildDetail(id) {
 			await operate({ op: "clear" });
 			await queue.reload();
 		}, { class: "danger" }));
-	const past = pagedList(`${path}/history`, (item) => el("li", {},
+	const past = pagedList("履歴", `${path}/history`, (item) => el("li", {},
 		el("span", { class: "grow" }, item.title, el("span", { class: "muted" }, ` ${duration(item.duration_secs)}${item.requester ? ` ・ ${item.requester}` : ""}`)),
 		el("span", { class: "muted" }, when(item.played_at))), "履歴はありません");
 	const settings = guildSettings(path);
@@ -683,31 +687,82 @@ function tabView(label, items) {
 	return { bar, panels, select, rename: (at, text) => { buttons[at].textContent = text; } };
 }
 
-/** 50 件ずつ送る一覧。 */
-function pagedList(path, row, empty) {
-	const list = el("ul", { class: "list" });
-	const range = el("span", { class: "muted" });
-	const tools = el("div", { class: "row" });
-	const back = button("前へ", () => load(offset - page));
-	const next = button("次へ", () => load(offset + page));
+/** ページ番号の並び。now は 1 から。0 は「…」を表す。最大で 7 つ。 */
+function pageNumbers(now, last) {
+	if (last <= 7) return Array.from({ length: last }, (_, at) => at + 1);
+	if (now <= 4) return [1, 2, 3, 4, 5, 0, last];
+	if (now >= last - 3) return [1, 0, last - 4, last - 3, last - 2, last - 1, last];
+	return [1, 0, now - 1, now, now + 1, 0, last];
+}
+
+/**
+ * 一覧のページ送り。pathAt は offset から要求先を作る関数、draw は読んだ 1 ページ分を描く関数。
+ * draw の 2 つ目の引数は、ページを移ったかどうか。
+ */
+function pagination(label, pathAt, draw) {
+	const node = el("nav", { class: "row pager", "aria-label": label });
 	let offset = 0;
-	let page = 50;
-	const node = el("div", { class: "tab-panel" }, tools, list, el("div", { class: "row" }, back, next, range));
+	let newest = 0;
+	let moving = false;
 
 	async function load(from = 0) {
-		const before = offset;
-		const data = await api(`${path}?offset=${Math.max(0, from)}`);
-		if (!data.items.length && data.total && data.offset) return load(data.offset - data.page);
-		({ offset, page } = data);
-		list.replaceChildren(...data.items.map((item, at) => row(item, offset + at + 1, () => load(offset))));
-		if (!data.items.length) list.append(el("li", { class: "muted" }, empty));
-		if (offset !== before) list.scrollTop = 0;
-		back.hidden = offset === 0;
-		next.hidden = offset + data.items.length >= data.total;
-		range.textContent = data.total ? `${offset + 1}〜${offset + data.items.length} / ${data.total}` : "";
-		tools.hidden = !data.total;
+		const turn = newest += 1;
+		const data = await api(pathAt(from));
+		// 後から頼んだ読み取りがあれば、古い方の返事は捨てる
+		if (turn !== newest) return;
+		const end = Math.max(0, Math.ceil(data.total / data.page) - 1) * data.page;
+		// 読む間に減って範囲の外になったら、最後のページを出す
+		if (!data.items.length && from > end) {
+			await load(end);
+			return;
+		}
+		const moved = data.offset !== offset;
+		offset = data.offset;
+		draw(data, moved);
+		show(data);
 	}
-	return { node, tools, load: () => load(0), reload: () => load(offset) };
+
+	function show({ total, page, items }) {
+		const now = Math.floor(offset / page) + 1;
+		const last = Math.max(1, Math.ceil(total / page));
+		const held = moving || node.contains(document.activeElement);
+		moving = false;
+		const go = (text, to, props = {}) => button(text, async () => {
+			moving = true;
+			try {
+				await load((to - 1) * page);
+			} finally {
+				moving = false;
+			}
+		}, props);
+		const numbers = pageNumbers(now, last).map((number) => (number === 0
+			? el("span", { class: "muted", "aria-hidden": "true" }, "…")
+			: go(String(number), number, { class: "page", "aria-label": `${number} ページ目`, "aria-current": number === now ? "page" : null })));
+		node.replaceChildren(
+			...(last > 1 ? [go("前へ", now - 1, { disabled: now === 1 }), ...numbers, go("次へ", now + 1, { disabled: now === last })] : []),
+			el("span", { class: "muted" }, total ? `${offset + 1}〜${offset + items.length} / ${total}` : ""));
+		// 押したボタンは作り直しで無くなるため、キーボードの位置を今のページへ移す
+		if (held) node.querySelector("[aria-current]")?.focus({ preventScroll: true });
+	}
+	return { node, load, reload: () => load(offset) };
+}
+
+/** 詳細の窓の、ページに分けた一覧。 */
+function pagedList(label, path, row, empty) {
+	const list = el("ul", { class: "list" });
+	const tools = el("div", { class: "row" });
+	const pages = pagination(`${label}のページ`, (offset) => `${path}?offset=${offset}`, (data, moved) => {
+		list.replaceChildren(...data.items.map((item, at) => row(item, data.offset + at + 1, pages.reload)));
+		if (!data.items.length) list.append(el("li", { class: "muted" }, empty));
+		if (moved) {
+			list.scrollTop = 0;
+			// 高さの低い画面では、一覧でなく窓の全体がスクロールしている
+			node.scrollIntoView();
+		}
+		tools.hidden = !data.total;
+	});
+	const node = el("div", { class: "tab-panel" }, tools, list, pages.node);
+	return { node, tools, load: () => pages.load(0), reload: pages.reload };
 }
 
 /** サーバーごとの設定の欄。load で今の値を読む。 */
@@ -755,16 +810,43 @@ async function openConfig() {
 	view.append(el("p", { class: "muted" }, "読み込んでいます"));
 	const warn = (event) => { if (configDirty()) event.preventDefault(); };
 	window.addEventListener("beforeunload", warn);
+	window.addEventListener("scroll", showToTop, { passive: true });
 	state.leaveView = () => {
 		window.removeEventListener("beforeunload", warn);
+		window.removeEventListener("scroll", showToTop);
 		config = null;
 	};
 	try {
 		const data = await api("/api/config");
-		if (state.view === "config") renderConfig(data);
+		if (state.view !== "config") return;
+		renderConfig(data);
+		const place = document.getElementById(location.hash.slice(1));
+		if (place) {
+			openSection(place);
+			place.scrollIntoView();
+		}
 	} catch (error) {
 		view.replaceChildren(el("p", { class: "error" }, error.message));
 	}
+}
+
+/** 上へ戻るボタンを、下へ進んだときだけ出す。 */
+function showToTop() {
+	const node = $("to-top");
+	if (node) node.hidden = window.scrollY < TOP_BUTTON_PX;
+}
+
+/** 畳んである節なら開く。 */
+function openSection(node) {
+	if (node.tagName === "DETAILS") node.open = true;
+}
+
+/** 設定の目次。項目は、節の id への普通のリンク。 */
+function configToc(basic, advanced) {
+	const link = (node, label) => el("li", {}, el("a", { href: `#${node.id}`, onclick: () => openSection(node) }, label));
+	return el("nav", { class: "toc", "aria-label": "設定の目次" },
+		el("h2", {}, "目次"), el("ul", {}, basic.map(([node, label]) => link(node, label))),
+		el("h3", {}, "詳細"), el("ul", {}, advanced.map(([node, label]) => link(node, label))));
 }
 
 function renderConfig(data) {
@@ -780,16 +862,31 @@ function renderConfig(data) {
 	};
 	const panel = (section) => {
 		const fields = section.items.map((item) => configField(item));
-		return section.advanced
-			? el("details", { class: "panel" }, el("summary", {}, section.label), ...fields)
-			: el("section", { class: "panel" }, el("h2", {}, section.label), ...fields);
+		const props = { class: "panel", id: `config/${section.name}` };
+		return [section.advanced
+			? el("details", props, el("summary", {}, section.label), ...fields)
+			: el("section", props, el("h2", {}, section.label), ...fields), section.label];
 	};
-	$("view").replaceChildren(
-		el("p", { class: "muted" }, "変更は、保存した後に Bot を再起動すると反映されます。サーバーごとの設定は「サーバー」の画面で変えられます。"),
-		...data.sections.filter((section) => !section.advanced).map(panel),
-		el("h2", {}, "詳細 (ふだんは変えなくてよい項目)"),
-		...data.sections.filter((section) => section.advanced).map(panel),
-		configHistory(), bar);
+	const basic = data.sections.filter((section) => !section.advanced).map(panel);
+	const advanced = data.sections.filter((section) => section.advanced).map(panel);
+	const past = configHistory();
+	const toTop = el("button", {
+		type: "button", id: "to-top", hidden: true,
+		onclick: () => {
+			window.scrollTo({ top: 0 });
+			// ボタンが隠れてもキーボードの位置を失わないように、目次へ移す
+			document.querySelector(".toc a")?.focus({ preventScroll: true });
+		},
+	}, icon("up"), el("span", {}, "上へ戻る"));
+	$("view").replaceChildren(el("div", { class: "with-toc" },
+		configToc(basic, [...advanced, [past, "設定の履歴"]]),
+		el("div", { class: "toc-body" },
+			el("p", { class: "muted" }, "変更は、保存した後に Bot を再起動すると反映されます。サーバーごとの設定は「サーバー」の画面で変えられます。"),
+			...basic.map(([node]) => node),
+			el("h2", {}, "詳細 (ふだんは変えなくてよい項目)"),
+			...advanced.map(([node]) => node),
+			past, bar)), toTop);
+	showToTop();
 }
 
 function configField(item) {
@@ -912,7 +1009,7 @@ function configHistory() {
 			}))));
 		if (!items.length) list.append(el("li", { class: "muted" }, "履歴はありません"));
 	}
-	const node = el("details", { class: "panel", ontoggle: () => { if (node.open) load().catch(report); } },
+	const node = el("details", { class: "panel", id: "config/history", ontoggle: () => { if (node.open) load().catch(report); } },
 		el("summary", {}, "設定の履歴"), el("p", { class: "muted" }, "画面から保存する前の内容です。新しい 30 件を残します。"), list);
 	return node;
 }
@@ -1047,8 +1144,26 @@ async function openLogs() {
 async function openStatus() {
 	const facts = el("dl", { class: "facts" });
 	const audit = el("tbody");
+	const word = el("input", { type: "search", maxLength: 100, placeholder: "操作の記録を検索", "aria-label": "操作の記録を検索" });
+	const pages = pagination("操作の記録のページ", (offset) => `/api/audit?${new URLSearchParams({ offset, q: word.value })}`, ({ items }, moved) => {
+		audit.replaceChildren(...items.map((entry) => el("tr", {},
+			el("td", {}, entry.at), el("td", {}, entry.ip), el("td", {}, entry.action), el("td", {}, entry.target),
+			el("td", {}, el("span", { class: `badge ${entry.ok ? "ok" : "bad"}` }, entry.ok ? "成功" : "失敗"), " ", entry.detail))));
+		if (!items.length) audit.append(el("tr", {}, el("td", { colSpan: 5, class: "muted" }, word.value.trim() ? "見つかりません" : "記録はありません")));
+		if (moved && items.length) records.scrollIntoView();
+	});
+	let typing = 0;
+	word.addEventListener("input", () => {
+		clearTimeout(typing);
+		typing = setTimeout(() => pages.load(0).catch(report), SEARCH_WAIT_MS);
+	});
+	state.leaveView = () => clearTimeout(typing);
+	const records = el("section", { class: "panel stack" }, el("div", { class: "row spread" }, el("h2", {}, "操作の記録"), word),
+		el("p", { class: "muted" }, "日時、接続元、操作、サーバーの名前、結果から探します。空白で区切ると、すべてを含む記録に絞ります。"),
+		el("div", { class: "scroll" }, el("table", { class: "records" },
+			el("thead", {}, el("tr", {}, ["日時", "接続元", "操作", "対象", "結果"].map((name) => el("th", {}, name)))), audit)), pages.node);
 	const load = async () => {
-		const [now, { entries }] = await Promise.all([api("/api/status"), api("/api/audit")]);
+		const [now] = await Promise.all([api("/api/status"), pages.reload()]);
 		const mark = (text, kind) => el("span", { class: `badge ${kind}` }, text);
 		const fact = (name, ...value) => [el("dt", {}, name), el("dd", {}, ...value)];
 		facts.replaceChildren(
@@ -1062,15 +1177,10 @@ async function openStatus() {
 			...fact("自動更新", now.update_time ? `毎日 ${now.update_time}` : "しない"),
 			...fact("証明書", now.cert_days_left < 30 ? mark(`あと ${now.cert_days_left} 日。web-setup で作り直してください`, "warn") : `あと ${now.cert_days_left} 日`),
 			...fact("証明書の指紋", el("span", { class: "muted" }, now.cert_fingerprint)));
-		audit.replaceChildren(...entries.map((entry) => el("tr", {},
-			el("td", {}, entry.at), el("td", {}, entry.ip), el("td", {}, entry.action),
-			el("td", {}, state.overview?.guilds.find((guild) => guild.id === entry.target)?.name ?? entry.target),
-			el("td", {}, el("span", { class: `badge ${entry.ok ? "ok" : "bad"}` }, entry.ok ? "成功" : "失敗"), " ", entry.detail))));
 	};
 	$("view").append(
 		el("section", { class: "panel stack" }, el("div", { class: "row spread" }, el("h2", {}, "Bot の状態"), button("更新", load)), facts),
-		el("section", { class: "panel stack" }, el("h2", {}, "操作の記録"), el("div", { class: "scroll" }, el("table", {},
-			el("thead", {}, el("tr", {}, ["日時", "接続元", "操作", "対象", "結果"].map((name) => el("th", {}, name)))), audit))));
+		records);
 	await load().catch(report);
 }
 

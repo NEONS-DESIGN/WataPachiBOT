@@ -140,16 +140,36 @@ summary { cursor: pointer; padding: .3rem 0; font-weight: 600; }
 .fixed { overflow-wrap: anywhere; color: var(--muted); }
 .unit { white-space: nowrap; color: var(--muted); font-size: .875rem; }
 
+/* 目次は画面に貼り付け、本文だけを流す */
+.with-toc { display: grid; grid-template-columns: 190px minmax(0, 1fr); gap: 1.25rem; align-items: start; }
+.toc-body { display: grid; gap: 1rem; min-width: 0; }
+.toc-body > .panel { scroll-margin-top: 1rem; }
+.toc { position: sticky; top: 1rem; max-height: calc(100dvh - 2rem); overflow-y: auto; display: grid; gap: .35rem; }
+.toc h2, .toc h3 { font-size: .875rem; color: var(--muted); }
+.toc h3 { margin-top: .5rem; }
+.toc ul { list-style: none; margin: 0; padding: 0; }
+.toc a { display: block; padding: .3rem .6rem; border-left: 3px solid var(--line); color: var(--text); font-size: .9rem; text-decoration: none; }
+.toc a:hover { border-color: var(--accent); background: var(--soft); }
+.toc a:focus-visible { outline-offset: -3px; }
+#to-top { position: fixed; right: 1rem; bottom: 1rem; border-radius: 999px; border-color: var(--accent); color: var(--accent); box-shadow: 0 4px 16px rgb(0 0 0 / .25); }
+
 .savebar { position: sticky; bottom: 0; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: .75rem 1rem; display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center; justify-content: space-between; box-shadow: 0 -4px 16px rgb(0 0 0 / .12); }
 
 table { width: 100%; border-collapse: collapse; font-size: .9rem; }
 th, td { text-align: left; padding: .45rem .6rem; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
 th { color: var(--muted); font-weight: 600; white-space: nowrap; }
 .scroll { overflow-x: auto; }
-.log-box { position: relative; }
+/* 狭い画面では、文字を折らずに表を横へ流す */
+.records { min-width: 640px; }
+.records td:nth-child(-n+3) { white-space: nowrap; }
+/* 画面の残りの高さにログの欄を合わせ、画面そのものはスクロールさせない */
+body[data-view="logs"] #app { height: 100dvh; display: flex; flex-direction: column; }
+body[data-view="logs"] #view { flex: 1; min-height: 0; width: 100%; padding-bottom: 1rem; grid-template-rows: minmax(0, 1fr); }
+body[data-view="logs"] #view > .panel { display: flex; flex-direction: column; min-height: 0; }
+.log-box { position: relative; flex: 1; min-height: 200px; }
 .jump { position: absolute; left: 50%; bottom: .9rem; transform: translateX(-50%); border-radius: 999px; border-color: var(--accent); color: var(--accent); box-shadow: 0 4px 16px rgb(0 0 0 / .25); }
 /* 位置の保持は app.js で行うため、ブラウザの自動の補正は切る (二重にずれるのを防ぐ) */
-.log { overflow-anchor: none; background: var(--soft); border-radius: 8px; padding: .75rem; margin: 0; max-height: 65vh; overflow: auto; font: .8rem/1.5 Consolas, "Cascadia Mono", monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.log { overflow-anchor: none; background: var(--soft); border-radius: 8px; padding: .75rem; margin: 0; height: 100%; overflow: auto; font: .8rem/1.5 Consolas, "Cascadia Mono", monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 .log .warn { color: var(--warn); }
 .log .bad { color: var(--bad); }
 
@@ -174,6 +194,8 @@ dialog form { display: grid; gap: 1rem; }
 .tab-panel .list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .tab-panel.fields { display: block; overflow-y: auto; overscroll-behavior: contain; }
 .tab-panel.fields .list { overflow: visible; }
+.pager .page { min-width: 40px; padding: .35rem .5rem; font-variant-numeric: tabular-nums; }
+.pager .page[aria-current] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 dialog .actions { display: flex; flex-wrap: wrap; gap: .5rem; justify-content: flex-end; }
 dialog label { display: grid; gap: .25rem; }
@@ -181,11 +203,18 @@ dialog label { display: grid; gap: .25rem; }
 /* 一番下が最も古い。押せる物は無いため、下にあるボタンを塞がないようにする */
 #toasts { position: fixed; inset: auto auto 1rem 50%; transform: translateX(-50%); width: max-content; max-width: min(92vw, 480px); margin: 0; padding: 0; border: 0; background: none; overflow: visible; pointer-events: none; }
 #toasts:popover-open { display: flex; flex-direction: column-reverse; align-items: center; gap: .5rem; }
-body:has(.savebar:not([hidden])) #toasts { bottom: 10rem; }
+body:has(.savebar:not([hidden])) :is(#toasts, #to-top) { bottom: 10rem; }
 .toast { background: var(--text); color: var(--bg); border-radius: 8px; padding: .6rem 1rem; box-shadow: 0 4px 16px rgb(0 0 0 / .25); overflow-wrap: anywhere; }
 .toast.leaving { opacity: 0; }
 .toast.bad { background: light-dark(#8c1d18, #ffb4ab); color: light-dark(#ffffff, #3b0906); }
 
+/* 幅が足りなければ、目次は本文の上に横に並べる */
+@media (max-width: 860px) {
+	.with-toc { grid-template-columns: minmax(0, 1fr); }
+	.toc { position: static; max-height: none; }
+	.toc ul { display: flex; flex-wrap: wrap; gap: .25rem; }
+	.toc a { border: 1px solid var(--line); border-radius: 999px; }
+}
 @media (max-width: 640px) {
 	.field { grid-template-columns: 1fr; }
 	.field .error { grid-column: 1; }
@@ -200,6 +229,7 @@ body:has(.savebar:not([hidden])) #toasts { bottom: 10rem; }
 	.tab-panel .list, .tab-panel.fields { overflow: visible; }
 }
 @media (prefers-reduced-motion: no-preference) {
+	html { scroll-behavior: smooth; }
 	button { transition: background-color .12s; }
 	.toast { transition: opacity .2s; }
 }

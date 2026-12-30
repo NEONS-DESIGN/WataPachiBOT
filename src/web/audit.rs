@@ -107,16 +107,28 @@ impl Audit {
 		}
 	}
 
-	/// 新しい順に `limit` 件までを読む。解釈できない行は飛ばす。
+	/// 残っている記録から、条件に合うものを新しい順に読む。解釈できない行は飛ばす。
+	///
+	/// - 1 日分は、ファイルの末尾の 2MB までを読む (ログの読み取りの上限と同じ)
 	///
 	/// # 引数
-	/// - `limit`: 最大の件数
+	/// - `offset`: 飛ばす件数
+	/// - `limit`: 返す最大の件数
+	/// - `wanted`: 条件に合えば真を返す関数
+	///
+	/// # 戻り値
+	/// 条件に合う全体の件数と、`offset` からの `limit` 件まで
 	///
 	/// # 例
-	/// `let entries = audit.recent(200);`
-	pub fn recent(&self, limit: usize) -> Vec<AuditEntry> {
+	/// `let (total, entries) = audit.search(0, 50, |entry| !entry.ok);`
+	pub fn search(
+		&self,
+		offset: usize,
+		limit: usize,
+		wanted: impl Fn(&AuditEntry) -> bool,
+	) -> (usize, Vec<AuditEntry>) {
 		let Ok(entries) = fs::read_dir(&self.dir) else {
-			return Vec::new();
+			return (0, Vec::new());
 		};
 		let mut names: Vec<String> = entries
 			.flatten()
@@ -126,24 +138,25 @@ impl Audit {
 			})
 			.collect();
 		names.sort_unstable_by(|a, b| b.cmp(a));
+		let mut total = 0;
 		let mut found = Vec::new();
 		for name in names {
-			let Ok(lines) = tail(&self.dir.join(name), limit) else {
+			let Ok(lines) = tail(&self.dir.join(name), usize::MAX) else {
 				continue;
 			};
-			let left = limit - found.len();
-			found.extend(
-				lines
-					.iter()
-					.rev()
-					.filter_map(|line| serde_json::from_str(line).ok())
-					.take(left),
-			);
-			if found.len() >= limit {
-				break;
+			for entry in lines
+				.iter()
+				.rev()
+				.filter_map(|line| serde_json::from_str(line).ok())
+				.filter(|entry| wanted(entry))
+			{
+				if total >= offset && found.len() < limit {
+					found.push(entry);
+				}
+				total += 1;
 			}
 		}
-		found
+		(total, found)
 	}
 }
 
@@ -171,10 +184,33 @@ mod tests {
 		for n in 0..5 {
 			audit.record(ip, "skip", &n.to_string(), n % 2 == 0, "改行\nを含む");
 		}
-		let found = audit.recent(3);
+		let (total, found) = audit.search(0, 3, |_| true);
+		assert_eq!(total, 5);
 		let targets: Vec<&str> = found.iter().map(|entry| entry.target.as_str()).collect();
 		assert_eq!(targets, ["4", "3", "2"]);
 		assert_eq!((found[0].ok, found[1].ok), (true, false));
 		assert_eq!(found[0].detail, "改行\nを含む");
+	}
+	#[test]
+	fn search_counts_matches_across_days_and_pages_through_them() {
+		let dir = tempfile::tempdir().unwrap();
+		let line = |target: &str, ok: bool| {
+			format!(
+				r#"{{"at":"x","ip":"192.168.0.2","action":"skip","target":"{target}","ok":{ok},"detail":""}}"#
+			)
+		};
+		let old = format!("{}\n壊れた行\n{}\n", line("1", true), line("2", false));
+		let new = format!("{}\n{}\n", line("3", true), line("4", true));
+		fs::write(dir.path().join("web-audit.2026-01-01.log"), old).unwrap();
+		fs::write(dir.path().join("web-audit.2026-01-02.log"), new).unwrap();
+		let audit = Audit::open(dir.path(), 0).unwrap();
+		let read = |offset, limit| {
+			let (total, found) = audit.search(offset, limit, |entry| entry.ok);
+			let targets: Vec<String> = found.into_iter().map(|entry| entry.target).collect();
+			(total, targets)
+		};
+		assert_eq!(read(0, 2), (3, vec!["4".to_owned(), "3".to_owned()]));
+		assert_eq!(read(2, 2), (3, vec!["1".to_owned()]));
+		assert_eq!(read(4, 2), (3, vec![]));
 	}
 }
